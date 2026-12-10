@@ -280,10 +280,59 @@ impl FcntlCmd {
 
 /// Linux `O_CLOEXEC` flag bit (identical on `x86_64` and `aarch64`).
 pub const O_CLOEXEC: u32 = 0o200_0000;
+/// Linux `O_APPEND` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_APPEND: u32 = 0o000_2000;
 /// Linux `O_NONBLOCK` flag bit (identical on `x86_64` and `aarch64`).
 pub const O_NONBLOCK: u32 = 0o000_4000;
+/// Linux `O_ACCMODE` mask (`O_RDONLY = 0`, `O_WRONLY = 1`, `O_RDWR = 2`).
+pub const O_ACCMODE: u32 = 0o3;
+/// Linux `O_RDONLY`.
+pub const O_RDONLY: u32 = 0;
+/// Linux `O_WRONLY`.
+pub const O_WRONLY: u32 = 1;
+/// Linux `O_RDWR`.
+pub const O_RDWR: u32 = 2;
 /// Linux `FD_CLOEXEC` descriptor flag for `F_GETFD`/`F_SETFD`.
 pub const FD_CLOEXEC: usize = 1;
+
+// Redox `syscall::flag::O_*` bit positions (for `F_GETFL`/`F_SETFL` translation).
+const REDOX_O_RDONLY: u32 = 0x0001_0000;
+const REDOX_O_WRONLY: u32 = 0x0002_0000;
+const REDOX_O_RDWR: u32 = 0x0003_0000;
+const REDOX_O_ACCMODE: u32 = REDOX_O_RDONLY | REDOX_O_WRONLY | REDOX_O_RDWR;
+const REDOX_O_NONBLOCK: u32 = 0x0004_0000;
+const REDOX_O_APPEND: u32 = 0x0008_0000;
+
+/// Translates Redox open/status flags (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
+/// `O_NONBLOCK`, `O_APPEND`) into Linux `fcntl(F_GETFL)` flags.
+pub const fn redox_status_flags_to_linux(redox_flags: u32) -> u32 {
+    let mut out = match redox_flags & REDOX_O_ACCMODE {
+        REDOX_O_WRONLY => O_WRONLY,
+        REDOX_O_RDWR => O_RDWR,
+        _ => O_RDONLY,
+    };
+    if redox_flags & REDOX_O_NONBLOCK != 0 {
+        out |= O_NONBLOCK;
+    }
+    if redox_flags & REDOX_O_APPEND != 0 {
+        out |= O_APPEND;
+    }
+    out
+}
+
+/// Applies Linux `fcntl(F_SETFL)` status flags (`O_NONBLOCK`, `O_APPEND`) onto
+/// an existing Redox open-flags word, preserving access mode and other Redox
+/// bits that `F_SETFL` must not alter.
+pub const fn apply_linux_setfl_to_redox(current_redox: u32, linux_flags: u32) -> u32 {
+    let mut updated = current_redox & !(REDOX_O_NONBLOCK | REDOX_O_APPEND);
+    if linux_flags & O_NONBLOCK != 0 {
+        updated |= REDOX_O_NONBLOCK;
+    }
+    if linux_flags & O_APPEND != 0 {
+        updated |= REDOX_O_APPEND;
+    }
+    updated
+}
 
 /// Architecture-aware `O_DIRECTORY` bit (`x86_64` and `aarch64` differ!).
 ///
@@ -343,5 +392,31 @@ mod tests {
         assert_eq!(ClockId::from_raw(0), Some(ClockId::Realtime));
         assert_eq!(ClockId::from_raw(1), Some(ClockId::Monotonic));
         assert_eq!(ClockId::from_raw(99), None);
+    }
+
+    #[test]
+    fn fcntl_status_flags_translate_between_redox_and_linux() {
+        let base = REDOX_O_RDWR;
+        assert_eq!(redox_status_flags_to_linux(base), O_RDWR);
+
+        let with_nb = apply_linux_setfl_to_redox(base, O_NONBLOCK | O_APPEND);
+        assert_eq!(with_nb, REDOX_O_RDWR | REDOX_O_NONBLOCK | REDOX_O_APPEND);
+        assert_eq!(
+            redox_status_flags_to_linux(with_nb),
+            O_RDWR | O_NONBLOCK | O_APPEND
+        );
+
+        // Clearing O_NONBLOCK keeps O_RDWR and O_APPEND intact.
+        let cleared = apply_linux_setfl_to_redox(with_nb, O_APPEND);
+        assert_eq!(cleared, REDOX_O_RDWR | REDOX_O_APPEND);
+        assert_eq!(redox_status_flags_to_linux(cleared), O_RDWR | O_APPEND);
+
+        // F_SETFL must ignore access mode bits in the Linux argument.
+        let kept_mode = apply_linux_setfl_to_redox(REDOX_O_RDONLY, O_RDWR | O_NONBLOCK);
+        assert_eq!(kept_mode, REDOX_O_RDONLY | REDOX_O_NONBLOCK);
+        assert_eq!(
+            redox_status_flags_to_linux(kept_mode),
+            O_RDONLY | O_NONBLOCK
+        );
     }
 }

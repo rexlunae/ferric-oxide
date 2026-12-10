@@ -121,111 +121,14 @@ pub fn futex(
             if let Some(timeout) = &timeout_opt {
                 crate::time::check_timespec(timeout)?;
             }
-
-            let target_physaddr = {
-                // FUTEX_WAKE holds this same lock. The comparison and waiter insertion
-                // must be one critical section, or a wake between them is lost.
-                let mut futexes_lock = FUTEXES.lock(token.token());
-                let (futexes, mut token) = futexes_lock.token_split();
-                let context_lock = context::current();
-                let mut lock_token = token.token();
-                let addr_space_guard = current_addrsp.acquire_read(lock_token.downgrade());
-                let target_physaddr =
-                    validate_and_translate_virt(&addr_space_guard, target_virtaddr)
-                        .ok_or(Error::new(EFAULT))?;
-
-                let (fetched, expected) = if op == FUTEX_WAIT {
-                    // Must be aligned, otherwise it could cross a page boundary and mess up the
-                    // (simpler) validation we did in the first place.
-                    if !addr.is_multiple_of(4) {
-                        return Err(Error::new(EINVAL));
-                    }
-
-                    // TODO: On systems where virtual memory is not abundant, we might instead
-                    // add an atomic usercopy function.
-                    let accessible_addr = crate::memory::RmmA::phys_to_virt(target_physaddr).data();
-
-                    (
-                        u64::from(unsafe {
-                            (*(accessible_addr as *const AtomicU32)).load(Ordering::SeqCst)
-                        }),
-                        u64::from(val as u32),
-                    )
-                } else {
-                    #[cfg(target_has_atomic = "64")]
-                    {
-                        use core::sync::atomic::AtomicU64;
-
-                        // op == FUTEX_WAIT64
-                        if !addr.is_multiple_of(8) {
-                            return Err(Error::new(EINVAL));
-                        }
-
-                        // TODO: On systems where virtual memory is not abundant, we might instead
-                        // add an atomic usercopy function.
-                        let accessible_addr =
-                            crate::memory::RmmA::phys_to_virt(target_physaddr).data();
-
-                        (
-                            unsafe {
-                                (*(accessible_addr as *const AtomicU64)).load(Ordering::SeqCst)
-                            },
-                            val as u64,
-                        )
-                    }
-                    #[cfg(not(target_has_atomic = "64"))]
-                    {
-                        return Err(Error::new(crate::syscall::error::EOPNOTSUPP));
-                    }
-                };
-                if fetched != expected {
-                    return Err(Error::new(EAGAIN));
-                }
-
-                drop(addr_space_guard);
-
-                let mut context = context_lock.write(token.token());
-                if let Some((tctl, pctl, _)) = context.sigcontrol()
-                    && tctl.currently_pending_unblocked(pctl) != 0
-                {
-                    return Err(Error::new(EINTR));
-                }
-                // Ferric Oxide: a thread killed on its way here does not wait (#200).
-                if context.killed_before_wait() {
-                    return Err(Error::new(EINTR));
-                }
-                context.wake = timeout_opt.map(|time| time.to_nanos());
-                context.block("futex");
-
-                futexes
-                    .entry(target_physaddr)
-                    .or_insert_with(Vec::new)
-                    .push(FutexEntry {
-                        context_lock: Arc::downgrade(&context_lock),
-                    });
-                crate::trace::trace_event!(
-                    ferric_trace::kernel::SCHED_FUTEX_WAIT,
-                    target_physaddr.data(),
-                    addr,
-                    context.debug_id,
-                    if op == FUTEX_WAIT { 32 } else { 64 },
-                    expected,
-                    context.wake.is_some(),
-                );
-                target_physaddr
-            };
-
-            context::switch(context::ScheduleReason::Block, token);
-
-            let result = finish_wait(target_physaddr, timeout_opt.is_some(), token);
-            crate::trace::trace_event!(
-                ferric_trace::kernel::SCHED_FUTEX_RESUME,
-                target_physaddr.data(),
+            futex_wait_with_deadline(
+                &current_addrsp,
                 addr,
-                context::current().read(token.token()).debug_id,
-                Error::mux(result),
-            );
-            result
+                op,
+                val,
+                timeout_opt.map(|time| time.to_nanos()),
+                token,
+            )
         }
         FUTEX_WAKE => {
             let mut woken = 0;
@@ -321,4 +224,147 @@ fn finish_wait(
 
     // Not woken up by FUTEX_WAKE, likely by signal
     Err(Error::new(EINTR))
+}
+
+/// Waits on a 32-bit futex word with an optional absolute monotonic deadline
+/// in nanoseconds. Used by the Linux ABI dispatcher after converting Linux's
+/// relative `FUTEX_WAIT` timeout into an absolute monotonic deadline.
+#[cfg(feature = "linux_abi")]
+pub(crate) fn futex_wait_deadline(
+    addr: usize,
+    val: usize,
+    deadline_ns: Option<u128>,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    let target_virtaddr = VirtualAddress::new(addr);
+    let page = Page::containing_address(target_virtaddr);
+    let current_addrsp = AddrSpace::current()?;
+
+    let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
+    let needs_correction = match addr_space_guard.grants.contains(page) {
+        Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
+        None => false,
+    };
+    drop(addr_space_guard);
+    if needs_correction {
+        crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
+            .map_err(|err| match err {
+                crate::context::memory::PfError::Oom => Error::new(ENOMEM),
+                crate::context::memory::PfError::Segv => Error::new(EFAULT),
+                _ => Error::new(EFAULT),
+            })?;
+    }
+
+    futex_wait_with_deadline(&current_addrsp, addr, FUTEX_WAIT, val, deadline_ns, token)
+}
+
+fn futex_wait_with_deadline(
+    current_addrsp: &Arc<crate::context::memory::AddrSpaceWrapper>,
+    addr: usize,
+    op: usize,
+    val: usize,
+    deadline_ns: Option<u128>,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    let target_virtaddr = VirtualAddress::new(addr);
+    let target_physaddr = {
+        // FUTEX_WAKE holds this same lock. The comparison and waiter insertion
+        // must be one critical section, or a wake between them is lost.
+        let mut futexes_lock = FUTEXES.lock(token.token());
+        let (futexes, mut token) = futexes_lock.token_split();
+        let context_lock = context::current();
+        let mut lock_token = token.token();
+        let addr_space_guard = current_addrsp.acquire_read(lock_token.downgrade());
+        let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
+            .ok_or(Error::new(EFAULT))?;
+
+        let (fetched, expected) = if op == FUTEX_WAIT {
+            // Must be aligned, otherwise it could cross a page boundary and mess up the
+            // (simpler) validation we did in the first place.
+            if !addr.is_multiple_of(4) {
+                return Err(Error::new(EINVAL));
+            }
+
+            // TODO: On systems where virtual memory is not abundant, we might instead
+            // add an atomic usercopy function.
+            let accessible_addr = crate::memory::RmmA::phys_to_virt(target_physaddr).data();
+
+            (
+                u64::from(unsafe {
+                    (*(accessible_addr as *const AtomicU32)).load(Ordering::SeqCst)
+                }),
+                u64::from(val as u32),
+            )
+        } else {
+            #[cfg(target_has_atomic = "64")]
+            {
+                use core::sync::atomic::AtomicU64;
+
+                // op == FUTEX_WAIT64
+                if !addr.is_multiple_of(8) {
+                    return Err(Error::new(EINVAL));
+                }
+
+                // TODO: On systems where virtual memory is not abundant, we might instead
+                // add an atomic usercopy function.
+                let accessible_addr = crate::memory::RmmA::phys_to_virt(target_physaddr).data();
+
+                (
+                    unsafe { (*(accessible_addr as *const AtomicU64)).load(Ordering::SeqCst) },
+                    val as u64,
+                )
+            }
+            #[cfg(not(target_has_atomic = "64"))]
+            {
+                return Err(Error::new(crate::syscall::error::EOPNOTSUPP));
+            }
+        };
+        if fetched != expected {
+            return Err(Error::new(EAGAIN));
+        }
+
+        drop(addr_space_guard);
+
+        let mut context = context_lock.write(token.token());
+        if let Some((tctl, pctl, _)) = context.sigcontrol()
+            && tctl.currently_pending_unblocked(pctl) != 0
+        {
+            return Err(Error::new(EINTR));
+        }
+        // Ferric Oxide: a thread killed on its way here does not wait (#200).
+        if context.killed_before_wait() {
+            return Err(Error::new(EINTR));
+        }
+        context.wake = deadline_ns;
+        context.block("futex");
+
+        futexes
+            .entry(target_physaddr)
+            .or_insert_with(Vec::new)
+            .push(FutexEntry {
+                context_lock: Arc::downgrade(&context_lock),
+            });
+        crate::trace::trace_event!(
+            ferric_trace::kernel::SCHED_FUTEX_WAIT,
+            target_physaddr.data(),
+            addr,
+            context.debug_id,
+            if op == FUTEX_WAIT { 32 } else { 64 },
+            expected,
+            context.wake.is_some(),
+        );
+        target_physaddr
+    };
+
+    context::switch(context::ScheduleReason::Block, token);
+
+    let result = finish_wait(target_physaddr, deadline_ns.is_some(), token);
+    crate::trace::trace_event!(
+        ferric_trace::kernel::SCHED_FUTEX_RESUME,
+        target_physaddr.data(),
+        addr,
+        context::current().read(token.token()).debug_id,
+        Error::mux(result),
+    );
+    result
 }

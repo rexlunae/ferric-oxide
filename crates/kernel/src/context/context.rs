@@ -232,6 +232,8 @@ pub struct LinuxContextState {
     pub clear_child_tid: usize,
     /// File mode creation mask (`umask(2)`).
     pub umask: u32,
+    /// Low 8-bit exit status recorded by `exit(2)` / `exit_group(2)`.
+    pub exit_status: Option<i32>,
 }
 
 #[cfg(feature = "linux_abi")]
@@ -243,6 +245,7 @@ impl LinuxContextState {
             brk_current: 0,
             clear_child_tid: 0,
             umask: 0o022,
+            exit_status: None,
         }
     }
 }
@@ -782,6 +785,9 @@ pub struct FdTbl {
     pub lower_fdtbl: RadixFdTbl,
     pub upper_fdtbl: RadixFdTbl,
     active_count: usize,
+    /// Per-descriptor `FD_CLOEXEC` flags tracked for `Abi::Linux` contexts.
+    #[cfg(feature = "linux_abi")]
+    cloexec_fds: BTreeSet<usize>,
 }
 
 pub type LockedFdTbl = RwLock<L5, FdTbl>;
@@ -792,6 +798,8 @@ impl FdTbl {
             lower_fdtbl: RadixFdTbl::new(),
             upper_fdtbl: RadixFdTbl::new(),
             active_count: 0,
+            #[cfg(feature = "linux_abi")]
+            cloexec_fds: BTreeSet::new(),
         }
     }
 
@@ -800,6 +808,8 @@ impl FdTbl {
             lower_fdtbl: self.lower_fdtbl.try_clone()?,
             upper_fdtbl: self.upper_fdtbl.try_clone()?,
             active_count: self.active_count,
+            #[cfg(feature = "linux_abi")]
+            cloexec_fds: self.cloexec_fds.clone(),
         })
     }
 
@@ -879,11 +889,62 @@ impl FdTbl {
         let (fdtbl, real_index) = self.select_fdtbl_mut(index);
         let old = fdtbl.insert(real_index, file)?;
 
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.remove(&index);
+
         if old.is_none() {
             self.active_count += 1;
         }
 
         Some(i)
+    }
+
+    /// Allocates the lowest unused descriptor at or above `min_fd` and installs
+    /// `file` with the requested `cloexec` flag atomically under the table lock.
+    #[cfg(feature = "linux_abi")]
+    pub fn insert_file_at_least(
+        &mut self,
+        min_fd: usize,
+        file: FileDescriptor,
+        cloexec: bool,
+    ) -> Result<FileHandle> {
+        if min_fd >= super::CONTEXT_MAX_FILES || self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err(Error::new(EMFILE));
+        }
+        let mut slot = min_fd;
+        while slot < super::CONTEXT_MAX_FILES {
+            if !self.lower_fdtbl.is_occupied(slot) {
+                if slot >= self.lower_fdtbl.allocated_size {
+                    let target = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
+                    self.lower_fdtbl.resize(target)?;
+                }
+                let handle = FileHandle::from(slot);
+                let inserted = self.insert_file(handle, file).ok_or(Error::new(EMFILE))?;
+                if cloexec {
+                    self.cloexec_fds.insert(slot);
+                }
+                return Ok(inserted);
+            }
+            slot = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
+        }
+        Err(Error::new(EMFILE))
+    }
+
+    /// Returns whether `FD_CLOEXEC` is set on descriptor `i`.
+    #[cfg(feature = "linux_abi")]
+    pub fn get_cloexec(&self, i: FileHandle) -> bool {
+        self.cloexec_fds.contains(&i.get())
+    }
+
+    /// Sets or clears `FD_CLOEXEC` on descriptor `i`.
+    #[cfg(feature = "linux_abi")]
+    pub fn set_cloexec(&mut self, i: FileHandle, cloexec: bool) {
+        let index = i.get();
+        if cloexec {
+            self.cloexec_fds.insert(index);
+        } else {
+            self.cloexec_fds.remove(&index);
+        }
     }
 
     fn bulk_insert_files(
@@ -970,6 +1031,8 @@ impl FdTbl {
         let (fdtbl, real_index) = self.select_fdtbl_mut(index);
 
         let removed_file_opt = fdtbl.remove(real_index);
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.remove(&index);
         if removed_file_opt.is_some() {
             self.active_count -= 1;
         }
@@ -1012,6 +1075,8 @@ impl FdTbl {
             }
         });
         self.active_count = 0;
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.clear();
     }
 }
 

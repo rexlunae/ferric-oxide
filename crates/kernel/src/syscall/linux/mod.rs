@@ -12,11 +12,14 @@ use core::mem::size_of;
 use ferric_linux_abi::{
     arch::{Arch, LinuxSyscall},
     errno::LinuxErrno,
-    types::{ClockId, FcntlCmd, FutexCmd, MmapFlags, MmapProt, SeekWhence, Utsname, UIO_MAXIOV},
+    types::{
+        apply_linux_setfl_to_redox, redox_status_flags_to_linux, ClockId, FcntlCmd, FutexCmd,
+        MmapFlags, MmapProt, SeekWhence, Utsname, FD_CLOEXEC, O_CLOEXEC, UIO_MAXIOV,
+    },
 };
 
 use crate::{
-    context::{self, memory::AddrSpace},
+    context::{self, file::InternalFlags, memory::AddrSpace},
     memory::PAGE_SIZE,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -28,9 +31,12 @@ use crate::{
         data::{Map, TimeSpec},
         dup2,
         error::Error,
-        exit_this_context, fcntl, file_op_generic, file_op_generic_ext,
-        flag::{MapFlags, FUTEX_WAIT, FUTEX_WAKE, F_DUPFD, F_GETFD, F_GETFL, F_SETFD, F_SETFL},
-        funmap, futex, lseek, mprotect, nanosleep, sched_yield, sys_read, sys_write,
+        exit_this_context, file_op_generic, file_op_generic_ext,
+        flag::{MapFlags, FUTEX_WAKE, F_SETFL},
+        fs::duplicate_file,
+        funmap, futex,
+        futex::futex_wait_deadline,
+        lseek, mprotect, nanosleep, sched_yield, sys_read, sys_write,
         usercopy::{UserSlice, UserSliceRo, UserSliceWo},
     },
     time,
@@ -110,30 +116,55 @@ fn dispatch_inner(
         LinuxSyscall::Close => close(FileHandle::from(a0), token)
             .map(|()| 0)
             .map_err(map_err),
-        LinuxSyscall::Lseek => {
-            let whence = SeekWhence::from_raw(a2).ok_or(LinuxErrno::EINVAL)?;
-            lseek(FileHandle::from(a0), a1 as i64, whence as usize, token).map_err(map_err)
-        }
+        LinuxSyscall::Lseek => linux_lseek(FileHandle::from(a0), a1 as i64, a2, token),
         LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => {
             file_op_generic(FileHandle::from(a0), token, |scheme, number, token| {
                 scheme.fsync(number, token).map(|()| 0)
             })
             .map_err(map_err)
         }
-        LinuxSyscall::Dup => fcntl(FileHandle::from(a0), F_DUPFD, 0, token).map_err(map_err),
-        LinuxSyscall::Dup2 => linux_dup2(FileHandle::from(a0), FileHandle::from(a1), false, token),
+        LinuxSyscall::Dup => linux_dup_min(FileHandle::from(a0), 0, false, token),
+        LinuxSyscall::Dup2 => linux_dup2(
+            FileHandle::from(a0),
+            FileHandle::from(a1),
+            false,
+            false,
+            token,
+        ),
         LinuxSyscall::Dup3 => {
-            if a2 != 0 && a2 != ferric_linux_abi::types::O_CLOEXEC as usize {
+            if a2 & !(O_CLOEXEC as usize) != 0 {
                 return Err(LinuxErrno::EINVAL);
             }
-            linux_dup2(FileHandle::from(a0), FileHandle::from(a1), true, token)
+            let cloexec = a2 & (O_CLOEXEC as usize) != 0;
+            linux_dup2(
+                FileHandle::from(a0),
+                FileHandle::from(a1),
+                true,
+                cloexec,
+                token,
+            )
         }
         LinuxSyscall::Fcntl => linux_fcntl(FileHandle::from(a0), a1, a2, token),
         LinuxSyscall::Mmap => linux_mmap(a0, a1, a2, a3, a4, a5, token),
-        LinuxSyscall::Munmap => funmap(a0, a1, token).map(|_| 0).map_err(map_err),
+        LinuxSyscall::Munmap => {
+            if a1 == 0 || !a0.is_multiple_of(PAGE_SIZE) {
+                return Err(LinuxErrno::EINVAL);
+            }
+            let aligned_len = align_up_page(a1).ok_or(LinuxErrno::EINVAL)?;
+            funmap(a0, aligned_len, token).map(|_| 0).map_err(map_err)
+        }
         LinuxSyscall::Mprotect => {
+            if !a0.is_multiple_of(PAGE_SIZE) {
+                return Err(LinuxErrno::EINVAL);
+            }
             let prot = translate_prot(a2)?;
-            mprotect(a0, a1, prot, token).map(|()| 0).map_err(map_err)
+            if a1 == 0 {
+                return Ok(0);
+            }
+            let aligned_len = align_up_page(a1).ok_or(LinuxErrno::ENOMEM)?;
+            mprotect(a0, aligned_len, prot, token)
+                .map(|()| 0)
+                .map_err(map_err)
         }
         LinuxSyscall::Brk => linux_brk(a0, token),
         LinuxSyscall::ArchPrctl => linux_arch_prctl(a0, a1, token),
@@ -181,13 +212,40 @@ fn dispatch_inner(
             dst.copy_from_slice(&bytes).map_err(map_err)?;
             Ok(0)
         }
-        LinuxSyscall::Getrandom => linux_getrandom(a0, a1, a2, token),
+        LinuxSyscall::Getrandom => linux_getrandom(a0, a1, a2),
         LinuxSyscall::Exit | LinuxSyscall::ExitGroup => {
-            clear_child_tid_if_set(token);
+            // Record the low 8-bit Linux exit status for L2 procmgr reaping;
+            // exit_this_context performs clear_child_tid cleanup before teardown.
+            context::current().write(token.token()).linux.exit_status = Some((a0 as i32) & 0xff);
             exit_this_context(None, token);
         }
         _ => Err(LinuxErrno::ENOSYS),
     }
+}
+
+fn descriptor_is_positioned(fd: FileHandle, token: &mut CleanLockToken) -> LinuxResult<bool> {
+    let file = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut subtoken) = current.token_split();
+        context.get_file(fd, &mut subtoken)
+    }
+    .ok_or(LinuxErrno::EBADF)?;
+    let desc = file.description.read(token.token());
+    Ok(desc.internal_flags.contains(InternalFlags::POSITIONED))
+}
+
+fn linux_lseek(
+    fd: FileHandle,
+    offset: i64,
+    whence_raw: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let whence = SeekWhence::from_raw(whence_raw).ok_or(LinuxErrno::EINVAL)?;
+    if !descriptor_is_positioned(fd, token)? {
+        return Err(LinuxErrno::ESPIPE);
+    }
+    lseek(fd, offset, whence as usize, token).map_err(map_err)
 }
 
 fn read_iovec(iov_base: usize, index: usize) -> LinuxResult<(usize, usize)> {
@@ -212,14 +270,31 @@ fn read_iovec(iov_base: usize, index: usize) -> LinuxResult<(usize, usize)> {
     ))
 }
 
+fn validate_iov_total(iov_base: usize, iovcnt: usize) -> LinuxResult<usize> {
+    if iovcnt > UIO_MAXIOV {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let mut sum = 0usize;
+    for i in 0..iovcnt {
+        let (_base, len) = read_iovec(iov_base, i)?;
+        sum = sum.checked_add(len).ok_or(LinuxErrno::EINVAL)?;
+        if sum > isize::MAX as usize {
+            return Err(LinuxErrno::EINVAL);
+        }
+    }
+    Ok(sum)
+}
+
 fn linux_readv(
     fd: FileHandle,
     iov_base: usize,
     iovcnt: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    if iovcnt > UIO_MAXIOV {
-        return Err(LinuxErrno::EINVAL);
+    let total_req = validate_iov_total(iov_base, iovcnt)?;
+    let positioned = descriptor_is_positioned(fd, token)?;
+    if total_req == 0 {
+        return Ok(0);
     }
     let mut total = 0usize;
     for i in 0..iovcnt {
@@ -227,10 +302,31 @@ fn linux_readv(
         if len == 0 {
             continue;
         }
-        let buf = UserSlice::wo(base, len).map_err(map_err)?;
-        let n = sys_read(fd, buf, token).map_err(map_err)?;
+        let buf = match UserSlice::wo(base, len) {
+            Ok(buf) => buf,
+            Err(err) => {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(map_err(err))
+                };
+            }
+        };
+        let n = match sys_read(fd, buf, token) {
+            Ok(n) => n,
+            Err(err) => {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(map_err(err))
+                };
+            }
+        };
         total = total.checked_add(n).ok_or(LinuxErrno::EOVERFLOW)?;
-        if n < len {
+        // On non-positioned streams (pipes, sockets, terminals), return
+        // immediately after receiving data rather than blocking on a second
+        // read for subsequent iovecs.
+        if n < len || (!positioned && total > 0) {
             break;
         }
     }
@@ -243,8 +339,10 @@ fn linux_writev(
     iovcnt: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    if iovcnt > UIO_MAXIOV {
-        return Err(LinuxErrno::EINVAL);
+    let total_req = validate_iov_total(iov_base, iovcnt)?;
+    let _positioned = descriptor_is_positioned(fd, token)?;
+    if total_req == 0 {
+        return Ok(0);
     }
     let mut total = 0usize;
     for i in 0..iovcnt {
@@ -252,8 +350,26 @@ fn linux_writev(
         if len == 0 {
             continue;
         }
-        let buf = UserSlice::ro(base, len).map_err(map_err)?;
-        let n = sys_write(fd, buf, token).map_err(map_err)?;
+        let buf = match UserSlice::ro(base, len) {
+            Ok(buf) => buf,
+            Err(err) => {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(map_err(err))
+                };
+            }
+        };
+        let n = match sys_write(fd, buf, token) {
+            Ok(n) => n,
+            Err(err) => {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(map_err(err))
+                };
+            }
+        };
         total = total.checked_add(n).ok_or(LinuxErrno::EOVERFLOW)?;
         if n < len {
             break;
@@ -262,17 +378,34 @@ fn linux_writev(
     Ok(total)
 }
 
+fn linux_dup_min(
+    old: FileHandle,
+    min_fd: usize,
+    cloexec: bool,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let new_file = duplicate_file(old, UserSlice::empty(), token).map_err(map_err)?;
+    let current_lock = context::current();
+    let mut current = current_lock.read(token.token());
+    let (context, mut subtoken) = current.token_split();
+    let mut files = context.files.write(subtoken.token());
+    files
+        .insert_file_at_least(min_fd, new_file, cloexec)
+        .map(FileHandle::into)
+        .map_err(map_err)
+}
+
 fn linux_dup2(
     old: FileHandle,
     new: FileHandle,
     reject_same: bool,
+    cloexec: bool,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     if old == new {
         if reject_same {
             return Err(LinuxErrno::EINVAL);
         }
-        // Validate `old` is open before returning it unchanged.
         let current_lock = context::current();
         let mut current = current_lock.read(token.token());
         let (context, mut subtoken) = current.token_split();
@@ -281,21 +414,78 @@ fn linux_dup2(
         }
         return Ok(new.into());
     }
-    dup2(old, new, UserSlice::empty(), token)
-        .map(FileHandle::into)
-        .map_err(map_err)
+    let handle = dup2(old, new, UserSlice::empty(), token).map_err(map_err)?;
+    let current_lock = context::current();
+    let mut current = current_lock.read(token.token());
+    let (context, mut subtoken) = current.token_split();
+    context
+        .files
+        .write(subtoken.token())
+        .set_cloexec(handle, cloexec);
+    Ok(handle.into())
 }
 
 fn linux_fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken) -> LinuxResult {
     let cmd = FcntlCmd::from_raw(cmd).ok_or(LinuxErrno::EINVAL)?;
-    let redox_cmd = match cmd {
-        FcntlCmd::DupFd | FcntlCmd::DupFdCloexec => F_DUPFD,
-        FcntlCmd::GetFd => F_GETFD,
-        FcntlCmd::SetFd => F_SETFD,
-        FcntlCmd::GetFl => F_GETFL,
-        FcntlCmd::SetFl => F_SETFL,
-    };
-    fcntl(fd, redox_cmd, arg, token).map_err(map_err)
+    match cmd {
+        FcntlCmd::DupFd => linux_dup_min(fd, arg, false, token),
+        FcntlCmd::DupFdCloexec => linux_dup_min(fd, arg, true, token),
+        FcntlCmd::GetFd => {
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            let files = context.files.read(subtoken.token());
+            if files.get_file(fd).is_none() {
+                return Err(LinuxErrno::EBADF);
+            }
+            Ok(if files.get_cloexec(fd) { FD_CLOEXEC } else { 0 })
+        }
+        FcntlCmd::SetFd => {
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            let mut files = context.files.write(subtoken.token());
+            if files.get_file(fd).is_none() {
+                return Err(LinuxErrno::EBADF);
+            }
+            files.set_cloexec(fd, arg & FD_CLOEXEC != 0);
+            Ok(0)
+        }
+        FcntlCmd::GetFl => {
+            let file = {
+                let current_lock = context::current();
+                let mut current = current_lock.read(token.token());
+                let (context, mut subtoken) = current.token_split();
+                context.get_file(fd, &mut subtoken)
+            }
+            .ok_or(LinuxErrno::EBADF)?;
+            let redox_flags = file.description.read(token.token()).flags;
+            Ok(redox_status_flags_to_linux(redox_flags) as usize)
+        }
+        FcntlCmd::SetFl => {
+            let file = {
+                let current_lock = context::current();
+                let mut current = current_lock.read(token.token());
+                let (context, mut subtoken) = current.token_split();
+                context.get_file(fd, &mut subtoken)
+            }
+            .ok_or(LinuxErrno::EBADF)?;
+            let (scheme, number, new_redox_flags) = {
+                let desc = file.description.read(token.token());
+                let updated = apply_linux_setfl_to_redox(desc.flags, arg as u32);
+                (
+                    desc.scheme_ref.upgrade().map_err(map_err)?,
+                    desc.number,
+                    updated,
+                )
+            };
+            scheme
+                .fcntl(number, F_SETFL, new_redox_flags as usize, token)
+                .map_err(map_err)?;
+            file.description.write(token.token()).flags = new_redox_flags;
+            Ok(0)
+        }
+    }
 }
 
 fn translate_prot(raw: usize) -> LinuxResult<MapFlags> {
@@ -323,9 +513,10 @@ fn linux_mmap(
     offset: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    if len == 0 {
+    if len == 0 || !offset.is_multiple_of(PAGE_SIZE) {
         return Err(LinuxErrno::EINVAL);
     }
+    let aligned_len = align_up_page(len).ok_or(LinuxErrno::ENOMEM)?;
     let flags_u32 = u32::try_from(flags_raw).map_err(|_| LinuxErrno::EINVAL)?;
     let linux_flags = MmapFlags::from_bits_truncate(flags_u32);
     let is_shared = linux_flags.contains(MmapFlags::SHARED);
@@ -341,15 +532,21 @@ fn linux_mmap(
         redox_flags |= MapFlags::MAP_PRIVATE;
     }
     if linux_flags.contains(MmapFlags::FIXED_NOREPLACE) {
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(LinuxErrno::EINVAL);
+        }
         redox_flags |= MapFlags::MAP_FIXED_NOREPLACE;
     } else if linux_flags.contains(MmapFlags::FIXED) {
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(LinuxErrno::EINVAL);
+        }
         redox_flags |= MapFlags::MAP_FIXED;
     }
 
     let addrspace = AddrSpace::current().map_err(map_err)?;
     let map = Map {
         offset,
-        size: len,
+        size: aligned_len,
         flags: redox_flags,
         address: addr,
     };
@@ -372,8 +569,6 @@ fn linux_brk(new_brk: usize, token: &mut CleanLockToken) -> LinuxResult {
         (guard.linux.brk_base, guard.linux.brk_current)
     };
 
-    // Lazily allocate the initial break page on first brk() call if the loader
-    // has not seeded a data-segment break yet.
     if base == 0 {
         let addrspace = AddrSpace::current().map_err(map_err)?;
         let map = Map {
@@ -422,7 +617,6 @@ fn linux_brk(new_brk: usize, token: &mut CleanLockToken) -> LinuxResult {
         if MemoryScheme::fmap_anonymous(&addrspace, &map, false, MemoryType::Writeback, token)
             .is_err()
         {
-            // Linux brk(2) returns the unchanged current break on allocation failure.
             return Ok(current);
         }
     } else if new_page_end < old_page_end {
@@ -483,6 +677,26 @@ fn linux_arch_prctl(_code: usize, _addr: usize, _token: &mut CleanLockToken) -> 
     Err(LinuxErrno::ENOSYS)
 }
 
+fn read_linux_timespec(ptr: usize) -> LinuxResult<(i64, i64)> {
+    let slice = UserSlice::ro(ptr, 16).map_err(map_err)?;
+    let mut raw = [0u8; 16];
+    slice.copy_to_slice(&mut raw).map_err(map_err)?;
+    let sec_bytes: [u8; 8] = raw
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(LinuxErrno::EINVAL)?;
+    let nsec_bytes: [u8; 8] = raw
+        .get(8..16)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(LinuxErrno::EINVAL)?;
+    let tv_sec = i64::from_ne_bytes(sec_bytes);
+    let tv_nsec = i64::from_ne_bytes(nsec_bytes);
+    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+        return Err(LinuxErrno::EINVAL);
+    }
+    Ok((tv_sec, tv_nsec))
+}
+
 fn linux_futex(
     uaddr: usize,
     op_raw: usize,
@@ -493,7 +707,22 @@ fn linux_futex(
 ) -> LinuxResult {
     let cmd = FutexCmd::from_raw_op(op_raw as u32).ok_or(LinuxErrno::ENOSYS)?;
     match cmd {
-        FutexCmd::Wait => futex(uaddr, FUTEX_WAIT, val, val2, uaddr2, token).map_err(map_err),
+        FutexCmd::Wait => {
+            // Linux FUTEX_WAIT passes a relative timeout; convert it into an
+            // absolute monotonic deadline before delegating to the kernel wait.
+            let deadline_ns = if val2 == 0 {
+                None
+            } else {
+                let (sec, nsec) = read_linux_timespec(val2)?;
+                let rel_ns = u128::try_from(sec)
+                    .ok()
+                    .and_then(|s| s.checked_mul(1_000_000_000))
+                    .and_then(|s| s.checked_add(u128::try_from(nsec).ok()?))
+                    .ok_or(LinuxErrno::EINVAL)?;
+                Some(time::monotonic(token).saturating_add(rel_ns))
+            };
+            futex_wait_deadline(uaddr, val, deadline_ns, token).map_err(map_err)
+        }
         FutexCmd::Wake => futex(uaddr, FUTEX_WAKE, val, val2, uaddr2, token).map_err(map_err),
         _ => Err(LinuxErrno::ENOSYS),
     }
@@ -545,12 +774,7 @@ fn linux_nanosleep(req_ptr: usize, rem_ptr: usize, token: &mut CleanLockToken) -
     nanosleep(req, rem, token).map(|()| 0).map_err(map_err)
 }
 
-fn linux_getrandom(
-    buf_ptr: usize,
-    buf_len: usize,
-    flags: usize,
-    token: &mut CleanLockToken,
-) -> LinuxResult {
+fn linux_getrandom(buf_ptr: usize, buf_len: usize, flags: usize) -> LinuxResult {
     // Supported Linux GRND_NONBLOCK (0x1) and GRND_RANDOM (0x2); reject unknown bits.
     if flags & !0x3 != 0 {
         return Err(LinuxErrno::EINVAL);
@@ -558,12 +782,10 @@ fn linux_getrandom(
     if buf_len == 0 {
         return Ok(0);
     }
+    // Never fabricate cryptographic entropy from a clock or PRNG: require
+    // hardware RNG output here and return -ENOSYS when unavailable so callers
+    // fall back to /dev/urandom rather than consuming predictable bytes.
     let dst = UserSlice::wo(buf_ptr, buf_len).map_err(map_err)?;
-    let mut state = ferric_hwrand::u64().unwrap_or_else(|| {
-        let t = time::monotonic(token) as u64;
-        t ^ 0x9e37_79b9_7f4a_7c15
-    });
-
     let mut written = 0usize;
     let mut chunk = [0u8; 64];
     while written < buf_len {
@@ -571,14 +793,13 @@ fn linux_getrandom(
         let take = remaining.min(chunk.len());
         let mut off = 0usize;
         while off < take {
-            let word = ferric_hwrand::u64().unwrap_or_else(|| {
-                // SplitMix64 mixing when hardware RDRAND is unavailable (e.g. aarch64 QEMU).
-                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                z ^ (z >> 31)
-            });
+            let Some(word) = ferric_hwrand::u64() else {
+                return if written > 0 {
+                    Ok(written)
+                } else {
+                    Err(LinuxErrno::ENOSYS)
+                };
+            };
             let bytes = word.to_ne_bytes();
             let copy_len = take.saturating_sub(off).min(bytes.len());
             if let (Some(d), Some(s)) = (
@@ -601,10 +822,16 @@ fn linux_getrandom(
     Ok(written)
 }
 
-fn clear_child_tid_if_set(token: &mut CleanLockToken) {
+/// Clears the Linux `clear_child_tid` word in user memory and wakes one futex
+/// waiter if registered. Invoked from [`exit_this_context`] before address-space
+/// teardown so both explicit exits and forced kills honor the contract.
+pub(crate) fn clear_child_tid_if_set(token: &mut CleanLockToken) {
     let tid_addr = {
         let ctx = context::current();
         let mut guard = ctx.write(token.token());
+        if guard.abi != ferric_linux_abi::Abi::Linux {
+            return;
+        }
         let addr = guard.linux.clear_child_tid;
         guard.linux.clear_child_tid = 0;
         addr

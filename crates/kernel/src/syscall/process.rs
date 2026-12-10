@@ -34,6 +34,12 @@ use super::usercopy::UserSliceWo;
 /// SAFETY: Returns Never type, all things that implement `Drop` must be dropped manually before calling this to prevent memory leak.
 ///
 pub fn exit_this_context(excp: Option<syscall::Exception>, token: &mut CleanLockToken) -> ! {
+    // Perform Linux `clear_child_tid` zeroing and futex wake on every exit path
+    // (explicit exit, forced SIGKILL, or fatal exception) while the address
+    // space is still attached.
+    #[cfg(feature = "linux_abi")]
+    crate::syscall::linux::clear_child_tid_if_set(token);
+
     let context_lock = Arc::clone(&*context::current());
     let (addrspace_opt, mut close_files) = {
         let mut context = context_lock.write(token.token());

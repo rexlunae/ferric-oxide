@@ -211,7 +211,7 @@ pub fn close(fd: FileHandle, token: &mut CleanLockToken) -> Result<()> {
     file.close(token)
 }
 
-fn duplicate_file(
+pub(crate) fn duplicate_file(
     fd: FileHandle,
     user_buf: UserSliceRo,
     token: &mut CleanLockToken,
