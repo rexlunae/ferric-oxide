@@ -268,18 +268,30 @@ impl KernelScheme for PipeScheme {
         let pipe = Self::get_pipe(key, token)?;
         let scheme_id = GlobalSchemes::Pipe.scheme_id();
 
-        let can_remove = if is_write_not_read {
-            pipe.writer_is_alive.store(false, Ordering::SeqCst);
-            event::trigger(scheme_id, key, EVENT_READ, token);
-            pipe.read_condition.notify(token);
+        // Update endpoint liveness and notify waiters under `pipe.queue` so a
+        // reader or writer checking liveness under `pipe.queue` cannot miss the
+        // close wakeup before registering on its WaitCondition.
+        let can_remove = {
+            let queue = pipe.queue.lock(token.token());
+            let (_queue, mut subtoken) = queue.into_split();
+            if is_write_not_read {
+                pipe.writer_is_alive.store(false, Ordering::SeqCst);
+                event::trigger_locked(scheme_id, key, EVENT_READ, subtoken.token());
+                pipe.read_condition.notify_locked(subtoken.token());
 
-            !pipe.reader_is_alive.load(Ordering::SeqCst)
-        } else {
-            pipe.reader_is_alive.store(false, Ordering::SeqCst);
-            event::trigger(scheme_id, key | WRITE_NOT_READ_BIT, EVENT_WRITE, token);
-            pipe.write_condition.notify(token);
+                !pipe.reader_is_alive.load(Ordering::SeqCst)
+            } else {
+                pipe.reader_is_alive.store(false, Ordering::SeqCst);
+                event::trigger_locked(
+                    scheme_id,
+                    key | WRITE_NOT_READ_BIT,
+                    EVENT_WRITE,
+                    subtoken.token(),
+                );
+                pipe.write_condition.notify_locked(subtoken.token());
 
-            !pipe.writer_is_alive.load(Ordering::SeqCst)
+                !pipe.writer_is_alive.load(Ordering::SeqCst)
+            }
         };
 
         if can_remove {
