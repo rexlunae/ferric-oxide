@@ -268,10 +268,12 @@ fn dispatch_op<F: VirtualFs>(
     responses: &mut VecDeque<Response>,
 ) {
     let resp = match op.handle_sync_dont_consume(&caller, adapter, state) {
-        SchemeResponse::Opened(Err(syscall::Error { errno: EWOULDBLOCK }))
-        | SchemeResponse::Regular(Err(syscall::Error { errno: EWOULDBLOCK }))
-            if !op.is_explicitly_nonblock() =>
-        {
+        SchemeResponse::Opened(Err(syscall::Error {
+            errno: EAGAIN | EWOULDBLOCK,
+        }))
+        | SchemeResponse::Regular(Err(syscall::Error {
+            errno: EAGAIN | EWOULDBLOCK,
+        })) if !op.is_explicitly_nonblock() => {
             pending_ops.push((caller, op));
             return;
         }
