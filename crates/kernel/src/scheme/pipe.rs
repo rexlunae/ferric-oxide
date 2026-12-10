@@ -71,10 +71,14 @@ pub fn get_pipe_stat(token: &mut CleanLockToken) -> usize {
 
 /// Atomic vectored write onto a kernel pipe for Linux `writev(2)`.
 ///
-/// Checks the total byte count `total_req` against `PIPE_BUF` (4096 bytes)
-/// under the pipe queue lock so nonblocking `writev` calls of at most
-/// `PIPE_BUF` bytes are all-or-nothing (`EAGAIN` when the full vector does not
-/// fit) while larger nonblocking `writev` calls make partial progress.
+/// Follows Linux `pipe(7)` / POSIX semantics under the pipe queue lock:
+/// - Writes totaling at most `PIPE_BUF` (4096 bytes) are enqueued atomically:
+///   nonblocking calls return `EAGAIN` without writing when the full vector
+///   does not fit, and blocking calls wait for room rather than writing a
+///   partial prefix.
+/// - Larger writes make partial progress immediately in nonblocking mode, and
+///   in blocking mode continue across queue waits until all bytes are enqueued
+///   (notifying readers after each batch) or interrupted/faulted.
 #[cfg(feature = "linux_abi")]
 pub fn write_vectored(
     id: usize,
@@ -92,51 +96,82 @@ pub fn write_vectored(
     const PIPE_BUF: usize = 4096;
     const TMPBUF_SIZE: usize = 512;
 
+    let nonblock = fcntl_flags & O_NONBLOCK as u32 != 0;
+    let mut slice_idx = 0usize;
+    let mut slice_off = 0usize;
+    let mut total_written = 0usize;
+
     loop {
         let vec = pipe.queue.lock(token.token());
         let (mut vec, mut token) = vec.into_split();
 
         if !pipe.reader_is_alive.load(Ordering::Relaxed) {
-            return Err(Error::new(EPIPE));
+            return if total_written > 0 {
+                Ok(total_written)
+            } else {
+                Err(Error::new(EPIPE))
+            };
         }
         if total_req == 0 {
             return Ok(0);
         }
 
         let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
-        let nonblock = fcntl_flags & O_NONBLOCK as u32 != 0;
-        if nonblock && total_req <= PIPE_BUF && bytes_left < total_req {
-            return Err(Error::new(EAGAIN));
+        if total_req <= PIPE_BUF && bytes_left < total_req {
+            if nonblock {
+                return Err(Error::new(EAGAIN));
+            }
+            if !pipe
+                .write_condition
+                .wait(vec, "PipeWrite::writev", &mut token)
+            {
+                return Err(Error::new(EINTR));
+            }
+            continue;
         }
 
-        let mut remaining = core::cmp::min(bytes_left, total_req);
+        let mut remaining = core::cmp::min(bytes_left, total_req.saturating_sub(total_written));
         let mut tmp_buf = [0_u8; TMPBUF_SIZE];
-        let mut bytes_written = 0usize;
+        let mut batch_written = 0usize;
+        let mut fault_err: Option<Error> = None;
 
-        'outer: for slice in slices {
-            if remaining == 0 {
-                break;
-            }
-            let take = core::cmp::min(remaining, slice.len());
-            if take == 0 {
-                continue;
-            }
-            let Some(src_buf) = slice.limit(take) else {
+        'outer: while remaining > 0 {
+            let Some(slice) = slices.get(slice_idx) else {
                 break;
             };
-            for chunk in src_buf.in_variable_chunks(TMPBUF_SIZE) {
+            let avail = slice.len().saturating_sub(slice_off);
+            if avail == 0 {
+                slice_idx = slice_idx.saturating_add(1);
+                slice_off = 0;
+                continue;
+            }
+            let take = core::cmp::min(remaining, avail);
+            let Some(sub) = slice.advance(slice_off).and_then(|s| s.limit(take)) else {
+                break;
+            };
+            for chunk in sub.in_variable_chunks(TMPBUF_SIZE) {
                 let chunk_byte_count = match chunk.copy_common_bytes_to_slice(&mut tmp_buf) {
                     Ok(c) => c,
-                    Err(_) if bytes_written > 0 => break 'outer,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        fault_err = Some(error);
+                        break 'outer;
+                    }
                 };
-                vec.extend(&tmp_buf[..chunk_byte_count]);
-                bytes_written = bytes_written.saturating_add(chunk_byte_count);
+                if let Some(bytes) = tmp_buf.get(..chunk_byte_count) {
+                    vec.extend(bytes);
+                }
+                slice_off = slice_off.saturating_add(chunk_byte_count);
+                batch_written = batch_written.saturating_add(chunk_byte_count);
+                total_written = total_written.saturating_add(chunk_byte_count);
                 remaining = remaining.saturating_sub(chunk_byte_count);
+            }
+            if slice_off >= slice.len() {
+                slice_idx = slice_idx.saturating_add(1);
+                slice_off = 0;
             }
         }
 
-        if bytes_written > 0 {
+        if batch_written > 0 {
             event::trigger_locked(
                 GlobalSchemes::Pipe.scheme_id(),
                 key,
@@ -144,16 +179,35 @@ pub fn write_vectored(
                 token.token(),
             );
             pipe.read_condition.notify_locked(token.token());
-            return Ok(bytes_written);
         }
 
+        if let Some(error) = fault_err {
+            return if total_written > 0 {
+                Ok(total_written)
+            } else {
+                Err(error)
+            };
+        }
+
+        if total_written >= total_req {
+            return Ok(total_written);
+        }
         if nonblock {
-            return Err(Error::new(EAGAIN));
-        } else if !pipe
+            return if total_written > 0 {
+                Ok(total_written)
+            } else {
+                Err(Error::new(EAGAIN))
+            };
+        }
+        if !pipe
             .write_condition
             .wait(vec, "PipeWrite::writev", &mut token)
         {
-            return Err(Error::new(EINTR));
+            return if total_written > 0 {
+                Ok(total_written)
+            } else {
+                Err(Error::new(EINTR))
+            };
         }
     }
 }
@@ -419,14 +473,19 @@ impl KernelScheme for PipeScheme {
 
             const PIPE_BUF: usize = 4096;
             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
-            // POSIX/Linux: nonblocking writes <= PIPE_BUF are atomic — either
-            // the entire buffer fits or EAGAIN is returned without writing.
-            if fcntl_flags & O_NONBLOCK as u32 != 0
-                && !user_buf.is_empty()
-                && user_buf.len() <= PIPE_BUF
-                && bytes_left < user_buf.len()
-            {
-                return Err(Error::new(EAGAIN));
+            // POSIX/Linux pipe(7): writes <= PIPE_BUF are atomic — either the
+            // entire buffer fits or wait (blocking) / return EAGAIN (nonblock).
+            if !user_buf.is_empty() && user_buf.len() <= PIPE_BUF && bytes_left < user_buf.len() {
+                if fcntl_flags & O_NONBLOCK as u32 != 0 {
+                    return Err(Error::new(EAGAIN));
+                }
+                if !pipe
+                    .write_condition
+                    .wait(vec, "PipeWrite::write", &mut token)
+                {
+                    return Err(Error::new(EINTR));
+                }
+                continue;
             }
             let bytes_to_write = core::cmp::min(bytes_left, user_buf.len());
             let src_buf = user_buf
