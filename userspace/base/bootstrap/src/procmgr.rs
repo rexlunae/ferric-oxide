@@ -2427,13 +2427,13 @@ impl<'a> ProcScheme<'a> {
             FullQ,
             Invalid,
         }
-        let (caller_euid, caller_ruid) = {
+        let (caller_euid, caller_ruid, caller_sid) = {
             let caller = self
                 .processes
                 .get(&caller_pid)
                 .ok_or(Error::new(ESRCH))?
                 .borrow();
-            (caller.euid, caller.ruid)
+            (caller.euid, caller.ruid, caller.sid)
         };
 
         let result = (|| {
@@ -2446,10 +2446,13 @@ impl<'a> ProcScheme<'a> {
             let mut target_proc_guard = target_proc_rc.borrow_mut();
             let mut target_proc = &mut *target_proc_guard;
 
-            if caller_euid != 0
-                && caller_euid != target_proc.ruid
-                && caller_ruid != target_proc.ruid
-            {
+            let uid_matches = caller_euid == 0
+                || caller_euid == target_proc.ruid
+                || caller_ruid == target_proc.ruid
+                || caller_euid == target_proc.suid
+                || caller_ruid == target_proc.suid;
+            let same_session_sigcont = sig == SIGCONT && caller_sid == target_proc.sid;
+            if !uid_matches && !same_session_sigcont {
                 return SendResult::LacksPermission;
             }
 
@@ -2518,6 +2521,18 @@ impl<'a> ProcScheme<'a> {
                 let packed_bytes: &[u8] = unsafe { plain::as_bytes(&packed_sig) };
 
                 if sig == SIGCONT {
+                    // Clear pending stop signals (and enqueue process-directed
+                    // `SIGCONT` when `!is_linux_ctrl`) BEFORE unstopping any
+                    // threads so resumed threads cannot observe stale stops.
+                    let cont_sig = if is_linux_ctrl { sig + 128 } else { sig };
+                    let cont_packed: [usize; 2] = [
+                        LINUX_SIGNAL_VERB,
+                        cont_sig | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
+                    ];
+                    let cont_bytes: &[u8] = unsafe { plain::as_bytes(&cont_packed) };
+                    if let Some(first) = target_proc.threads.first() {
+                        let _ = first.borrow().status_hndl.write(cont_bytes);
+                    }
                     let was_stopped = matches!(target_proc.status, ProcessStatus::Stopped(_));
                     if was_stopped {
                         target_proc.status = ProcessStatus::PossiblyRunnable;
@@ -2527,9 +2542,6 @@ impl<'a> ProcScheme<'a> {
                                 .status_hndl
                                 .write(&(ContextVerb::Unstop as usize).to_ne_bytes());
                         }
-                    }
-                    if !is_linux_ctrl && let Some(first) = target_proc.threads.first() {
-                        let _ = first.borrow().status_hndl.write(packed_bytes);
                     }
                     return if was_stopped {
                         SendResult::SucceededSigcont {

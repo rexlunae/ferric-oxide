@@ -413,11 +413,6 @@ pub fn queue_signal_from_procmgr(
     thread_directed: bool,
     token: &mut CleanLockToken,
 ) -> crate::syscall::error::Result<()> {
-    let Some(bit) = sig_bit(signum) else {
-        return Err(crate::syscall::error::Error::new(
-            crate::syscall::error::EINVAL,
-        ));
-    };
     let target_pid = {
         let guard = target.read(token.token());
         if guard.abi != Abi::Linux || guard.status.is_dead() {
@@ -426,6 +421,18 @@ pub fn queue_signal_from_procmgr(
             ));
         }
         guard.pid
+    };
+    // Internal resume-only verb (`128 + SIGCONT`) sent by `procmgr` after
+    // authorizing thread-directed `SIGCONT` and BEFORE unstopping threads:
+    // clears all pending stop signals without enqueueing a duplicate `SIGCONT`.
+    if signum == sig::SIGCONT.saturating_add(128) {
+        clear_pending_stop_signals(target_pid, token);
+        return Ok(());
+    }
+    let Some(bit) = sig_bit(signum) else {
+        return Err(crate::syscall::error::Error::new(
+            crate::syscall::error::EINVAL,
+        ));
     };
     if !thread_directed {
         if queue_process_signal_inner(target_pid, signum, bit, sender_pid, token) {
@@ -476,7 +483,10 @@ fn queue_signal_on_context(
         if guard.abi != Abi::Linux {
             return Err(LinuxErrno::ESRCH);
         }
-        if sender_euid != 0 && sender_euid != guard.euid {
+        // `SIGCONT` authorization (including same-session `SIGCONT` and
+        // `ruid`/`suid` rules) is decided authoritatively by `procmgr` below
+        // before any pending stop signals or run state are mutated.
+        if signum != sig::SIGCONT && sender_euid != 0 && sender_euid != guard.euid {
             return Err(LinuxErrno::EPERM);
         }
         guard.pid
@@ -491,14 +501,10 @@ fn queue_signal_on_context(
         return kill_linux_thread_group(target_pid, sender_euid, token);
     }
     if signum == sig::SIGCONT {
-        // Generating `SIGCONT` discards pending stop signals throughout the
-        // target process before stopped threads are resumed, even when
-        // directed at a single thread (`tgkill`/`tkill`).
-        clear_pending_stop_signals(target_pid, token);
-        // For thread-directed `SIGCONT` (`tgkill`/`tkill`), request a
-        // resume-only `procmgr` unstop + `wait4(WCONTINUED)` notification
-        // (`128 + SIGCONT`) so we do not double-enqueue `SIGCONT`, then
-        // enqueue once on the addressed thread below.
+        // Delegate authorization, pending-stop clearing, and process unstop to
+        // `procmgr` atomically BEFORE queuing any thread-directed `SIGCONT`.
+        // For `tgkill`/`tkill`, `128 + SIGCONT` clears pending stops and
+        // resumes stopped threads without enqueueing a duplicate `SIGCONT`.
         let procmgr_sig = if thread_directed {
             u64::from(sig::SIGCONT.saturating_add(128))
         } else {

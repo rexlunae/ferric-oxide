@@ -900,12 +900,13 @@ fn install_child_arch_state(
 }
 
 /// Resolves the newly created kernel [`ContextLock`] from a `procmgr` thread
-/// proxy descriptor by forwarding `dup("")` to the kernel `proc:` scheme.
+/// proxy descriptor by forwarding `dup("open_via_dup")` to the kernel `proc:`
+/// scheme.
 fn resolve_kernel_context(
     thr_proxy: &Arc<LockedFileDescription>,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<ContextLock>> {
-    let kproc_desc = dup_desc_kernel(thr_proxy, b"", token)?;
+    let kproc_desc = dup_desc_kernel(thr_proxy, b"open_via_dup", token)?;
     let ctx_opt = {
         let d = kproc_desc.read(token.token());
         if matches!(d.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::Proc)) {
@@ -1198,8 +1199,10 @@ pub(super) fn linux_clone(
         }
     }
 
-    // Populate and start the child kernel context.
-    let child_cpu = {
+    // Populate and start the child kernel context. Explicitly drop the empty
+    // initial `AddrSpace` created by `context::spawn` via `into_drop(token)` so
+    // `kernel.drop_panic` never fires on implicit drop.
+    let (child_start_res, old_child_space) = {
         let mut guard = child_ctx.write(token.token());
         let (child, l4) = guard.token_split();
         child.abi = Abi::Linux;
@@ -1209,11 +1212,19 @@ pub(super) fn linux_clone(
         child.name = parent_name;
         child.files = child_files;
         child.linux = child_linux;
-        let _ = child.set_addr_space(Some(child_addrspace), l4);
-        install_child_arch_state(child, arch_state, child_stack, set_tls)?;
-        let _ = child.start();
-        child.cpu_id
+        let old_space = child.set_addr_space(Some(child_addrspace), l4);
+        let res = install_child_arch_state(child, arch_state, child_stack, set_tls).map(|()| {
+            let _ = child.start();
+            child.cpu_id
+        });
+        (res, old_space)
     };
+    if let Some(old_space) = old_child_space
+        && let Ok(space) = Arc::try_unwrap(old_space)
+    {
+        space.into_drop(token);
+    }
+    let child_cpu = child_start_res?;
 
     context::wakeup_context(&child_ctx, child_cpu, &mut token.downgrade());
 
