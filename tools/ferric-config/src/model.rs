@@ -478,10 +478,14 @@ mod tests {
             Some(&Value::Str("auto".into()))
         );
 
-        let r = resolve(&s, &user(&[("cpu.x86_64_level", Value::Str("v1".into()))]));
+        let r = resolve(&s, &user(&[("cpu.x86_64_level", Value::Str("v4".into()))]));
         assert_eq!(
-            r.value(&s, "kernel.cpu.xsave"),
-            Some(&Value::Str("auto".into()))
+            r.value(&s, "kernel.cpu.smap"),
+            Some(&Value::Str("always".into()))
+        );
+        assert_eq!(
+            r.value(&s, "kernel.cpu.avx512"),
+            Some(&Value::Str("always".into()))
         );
     }
 

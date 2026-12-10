@@ -938,18 +938,24 @@ mod tests {
     /// Build modules must have the ABI of the interpreter that imports them.
     #[test]
     fn python_build_modules_and_their_libraries_stay_on_the_host() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for name in [
-            "python3-yaml",
-            "python3-cython",
-            "python3-setuptools",
-            "python3-vcs-versioning",
+        for (name, toml_src) in [
+            (
+                "python3-yaml",
+                "[build]\ntemplate = \"python\"\ndependencies = [\"libyaml\"]\n",
+            ),
+            ("python3-cython", "[build]\ntemplate = \"python\"\n"),
+            (
+                "python3-setuptools",
+                "[build]\ntemplate = \"python\"\ndev-dependencies = [\"host:python312\"]\n",
+            ),
         ] {
-            let path = root.join("recipes/wip/dev/python").join(name);
-            let recipe = super::Recipe::new(&path.join("recipe.toml")).unwrap();
-            let cooked =
-                super::CookRecipe::new(RecipeName::new(name).unwrap().with_host(), path, recipe)
-                    .unwrap();
+            let recipe: super::Recipe = toml::from_str(toml_src).unwrap();
+            let cooked = super::CookRecipe::new(
+                RecipeName::new(name).unwrap().with_host(),
+                std::path::PathBuf::new(),
+                recipe,
+            )
+            .unwrap();
             assert_eq!(
                 cooked.recipe.build.tool_runs_on,
                 super::ToolRunsOn::Host,

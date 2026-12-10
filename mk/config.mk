@@ -35,8 +35,12 @@ ARCH?=$(subst arm64,aarch64,$(HOST_ARCH))
 BOARD?=
 ## Enable to use binary prefix (much faster)
 PREFIX_BINARY?=1
-## llvm uses host Clang and rustup; recipe preserves the inherited toolchain.
+## llvm uses host Clang and rustup; recipe uses the inherited cross toolchain.
+ifeq ($(ARCH),riscv64gc)
 PREFIX_TOOLCHAIN?=recipe
+else
+PREFIX_TOOLCHAIN?=llvm
+endif
 ## Enable to use up-to-date rust compiler (experimental, only available to Tier 2 targets)
 ## Even more experimental, add -Zbuild-std to cookbook.toml to allow compilation to Tier 3 targets
 PREFIX_USE_UPSTREAM_RUST_COMPILER?=0
@@ -74,17 +78,10 @@ HOST_CARGO=env -u RUSTUP_TOOLCHAIN -u CC -u TARGET cargo
 ## FILESYSTEM_SIZE=
 ## Flags to pass to redoxfs-mkfs. Add --encrypt to set up disk encryption
 REDOXFS_MKFS_FLAGS?=
-## Set to 1 to enable Podman build, any other value will disable it
-PODMAN_BUILD?=1
-## Set to 1 to put filesystem tools inside podman, any other value will install it to host
-FSTOOLS_IN_PODMAN?=0
-## Set to 1 if FUSE is not available and we are running in a container
-FSTOOLS_NO_MOUNT?=0
-## Enable sccache to speed up cargo builds
-## only do this by default if this is inside podman
-SCCACHE_BUILD?=$(shell [ -f /run/.containerenv ] && echo 1 || echo 0)
-## The containerfile to use for the Podman base image
-CONTAINERFILE?=podman/redox-base-containerfile
+## Set to 1 if FUSE is not available
+FSTOOLS_NO_MOUNT?=1
+## Enable sccache to speed up cargo builds if available
+SCCACHE_BUILD?=0
 
 # Per host variables
 NPROC=nproc
@@ -92,8 +89,6 @@ SED=sed
 FIND=find
 REPO_BIN=./target/release/repo
 
-ifneq ($(PODMAN_BUILD),1)
-FSTOOLS_IN_PODMAN=0
 HOST_TARGET := $(shell env -u RUSTUP_TOOLCHAIN rustc -vV | grep host | cut -d: -f2 | tr -d " ")
 # x86_64 linux hosts have all toolchains
 ifeq ($(PREFIX_BINARY),1)
@@ -109,7 +104,6 @@ else ifeq ($(HOST_TARGET),x86_64-unknown-linux-gnu)
 else
     $(info The $(ARCH) binary prefix is only built for Linux hosts)
 	PREFIX_BINARY=0
-endif
 endif
 endif
 endif
@@ -152,15 +146,10 @@ ifeq ($(UNAME),Darwin)
 		SED=sed
 		FIND=find
 	endif
-	VB_AUDIO=coreaudio
-	VBM=/Applications/VirtualBox.app/Contents/MacOS/VBoxManage
 else ifeq ($(UNAME),FreeBSD)
 	FIND=gfind
 	FUMOUNT=sudo umount
-	VB_AUDIO=pulse # To check, will probably be OSS on most setups
-	VBM=VBoxManage
 else ifeq ($(UNAME),Redox)
-	PODMAN_BUILD=0
 	export CARGO_NET_GIT_FETCH_WITH_CLI=true
 # TODO: allow overriding to cross compiler toolchain when build server have one prebuilt
 	HOSTED_REDOX=1
@@ -176,30 +165,13 @@ else
 	else
 		FUMOUNT=fusermount -u
 	endif
-
-	VB_AUDIO=pulse
-	VBM=VBoxManage
 endif
 
 # Automatic variables
 ROOT=$(CURDIR)
 export RUST_COMPILER_RT_ROOT=$(ROOT)/rust/src/llvm-project/compiler-rt
 export TESTBIN?=
-RUNNING_IN_PODMAN=$(shell [ -f /run/.containerenv ] && echo 1 || echo 0)
-ifeq ($(PODMAN_BUILD),1)
-# Don't check for dependencies if you will be using Podman
-SKIP_CHECK_TOOLS=1
-ifeq ($(RUNNING_IN_PODMAN),1)
-$(info Please unset PODMAN_BUILD=1 in .config!)
-endif
-endif
-
-ALLOW_FSTOOLS?=0
-ifeq ($(FSTOOLS_IN_PODMAN),0)
-ifeq ($(RUNNING_IN_PODMAN),0)
-ALLOW_FSTOOLS=1
-endif
-endif
+ALLOW_FSTOOLS?=1
 
 ## Userspace variables
 ifeq ($(ARCH),riscv64gc)
@@ -222,15 +194,14 @@ COOKBOOK_OPTS="--filesystem=$(FILESYSTEM_CONFIG)"
 ifeq ($(REPO_BINARY),1)
 COOKBOOK_OPTS+=--repo-binary
 endif
-## Ferric Oxide: finish the image root with fox (features.toml
-## packages.manager = "fox" sets FERRIC_FOX_IMAGE=1). The installer already
+## Ferric Oxide: finish the image root with fox. The installer already
 ## recorded the packages it placed in fox's store; fox syncs the package set
 ## FERRIC_FOX_PACKAGES if one is given (packages.set; fox.lock is written beside it, and
 ## FERRIC_FOX_LOCKED=1 from packages.locked refuses anything it does not pin),
 ## and writes the image SBOM to $(FERRIC_FOX_SBOM). FERRIC_FOX_LEVEL (v3 or v4,
 ## from cpu.x86_64_level) is the x86-64 level the set's packages are
 ## installed for; without it fox uses the set's policy, else v3.
-FERRIC_FOX_IMAGE?=0
+FERRIC_FOX_IMAGE?=1
 FERRIC_FOX_PACKAGES?=
 FERRIC_FOX_LOCKED?=0
 FERRIC_FOX_LEVEL?=
@@ -268,11 +239,4 @@ endif
 
 ifeq ($(HOSTED_REDOX),1)
 FSTOOLS_TAG=
-endif
-
-## If Podman is being used, a container is required
-ifeq ($(PODMAN_BUILD),1)
-CONTAINER_TAG=build/container.tag
-else
-CONTAINER_TAG=
 endif

@@ -57,7 +57,6 @@ fn variant_command(
     root: &Path,
     target: &str,
     variant: &CpuVariant,
-    podman: bool,
     args: &[OsString],
 ) -> Result<Command> {
     if args.iter().any(|arg| {
@@ -72,7 +71,7 @@ fn variant_command(
         .rev()
         .find_map(|arg| arg.to_str()?.strip_prefix("CONFIG_NAME="))
         .unwrap_or(&variant.image);
-    let mut command = make_command(root, target, arch, podman, args);
+    let mut command = make_command(root, target, arch, args);
     command.arg(format!("FERRIC_CPU_VARIANT={}", variant.level));
     command.arg(format!(
         "BUILD=build/{}/{image}/variants/{}",
@@ -86,13 +85,12 @@ fn variant_commands(
     root: &Path,
     variants: &[CpuVariant],
     filter: Option<Architecture>,
-    podman: bool,
     args: &[OsString],
 ) -> Result<Vec<Command>> {
     let commands: Vec<_> = variants
         .iter()
         .filter(|variant| filter.is_none_or(|arch| arch.name() == variant.arch))
-        .map(|variant| variant_command(root, "qemu-image", variant, podman, args))
+        .map(|variant| variant_command(root, "qemu-image", variant, args))
         .collect::<Result<_>>()?;
     if commands.is_empty() {
         return Err(BuildError::NoVariants);
@@ -111,7 +109,6 @@ pub(super) fn run_one(
     target: &str,
     arch: Architecture,
     level: &str,
-    podman: bool,
     args: &[OsString],
     dry_run: bool,
 ) -> Result<()> {
@@ -125,10 +122,7 @@ pub(super) fn run_one(
             arch: arch.name(),
             level: level.to_owned(),
         })?;
-    execute(
-        &mut variant_command(root, target, &variant, podman, args)?,
-        false,
-    )
+    execute(&mut variant_command(root, target, &variant, args)?, false)
 }
 
 /// Builds all selected variants, optionally restricted to one architecture.
@@ -140,7 +134,6 @@ pub(super) fn run_one(
 pub(super) fn build_all(
     root: &Path,
     filter: Option<Architecture>,
-    podman: bool,
     args: &[OsString],
     dry_run: bool,
 ) -> Result<()> {
@@ -148,7 +141,7 @@ pub(super) fn build_all(
         return execute(&mut variants_command(root, args), true);
     }
     let variants = enabled_variants(root, args)?;
-    for mut command in variant_commands(root, &variants, filter, podman, args)? {
+    for mut command in variant_commands(root, &variants, filter, args)? {
         execute(&mut command, false)?;
     }
     Ok(())
@@ -169,7 +162,7 @@ mod tests {
                 image: "native".into(),
             };
             let command =
-                variant_command(Path::new("/example"), "qemu-image", &variant, false, &[]).unwrap();
+                variant_command(Path::new("/example"), "qemu-image", &variant, &[]).unwrap();
             let args: Vec<_> = command.get_args().collect();
             for expected in [
                 format!("ARCH={arch}"),
@@ -183,7 +176,6 @@ mod tests {
                     Path::new("/example"),
                     "qemu",
                     &variant,
-                    false,
                     &["BUILD=shared".into()]
                 )
                 .is_err()
@@ -212,8 +204,7 @@ mod tests {
             level: "armv9-a".into(),
             image: "native".into(),
         };
-        let command =
-            variant_command(Path::new("/example"), "qemu-run", &variant, false, &args).unwrap();
+        let command = variant_command(Path::new("/example"), "qemu-run", &variant, &args).unwrap();
         assert!(
             command
                 .get_args()
@@ -230,8 +221,7 @@ mod tests {
                     image: "native".into(),
                 }
             });
-        let commands =
-            variant_commands(Path::new("/example"), &variants, None, false, &[]).unwrap();
+        let commands = variant_commands(Path::new("/example"), &variants, None, &[]).unwrap();
         let paths: std::collections::BTreeSet<_> = commands
             .iter()
             .map(|cmd| {
@@ -246,7 +236,6 @@ mod tests {
                 Path::new("/example"),
                 &variants,
                 Some(Architecture::X86_64),
-                false,
                 &[]
             )
             .unwrap()
@@ -258,7 +247,6 @@ mod tests {
                 Path::new("/example"),
                 &variants,
                 Some(Architecture::Aarch64),
-                false,
                 &[]
             )
             .unwrap()
@@ -266,7 +254,7 @@ mod tests {
             1
         );
         assert!(matches!(
-            variant_commands(Path::new("/example"), &[], None, false, &[]),
+            variant_commands(Path::new("/example"), &[], None, &[]),
             Err(BuildError::NoVariants)
         ));
     }

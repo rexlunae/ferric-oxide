@@ -29,8 +29,23 @@ clang_path=$(command -v clang)
 mkdir -p "$prefix"
 archive="$prefix/target-runtime.tar.gz"
 if [ ! -f "$archive" ]; then
-    curl --fail --location --retry 5 --output "$archive.partial" \
-        "https://static.redox-os.org/toolchain/x86_64-unknown-linux-gnu/$target/gcc-install.tar.gz"
+    case "$target" in
+        x86_64-unknown-redox) runtime_sha256=22bda649f3bda26cbde7758150339449a4d1b24d7781c5086066b98b0bf4be55 ;;
+        aarch64-unknown-redox) runtime_sha256=6059cd671bdf304591451897e309c643c07e8ade7f12656f2296ca7db69ae056 ;;
+    esac
+    runtime_url="${FERRIC_TARGET_RUNTIME_URL:-https://github.com/rexlunae/ferric-oxide/releases/download/toolchain-runtime-v1/$target-target-runtime.tar.gz}"
+    curl --fail --location --retry 5 --output "$archive.partial" "$runtime_url"
+    if [ -z "${FERRIC_TARGET_RUNTIME_URL:-}" ]; then
+        if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum "$archive.partial")
+        else
+            actual=$(shasum -a 256 "$archive.partial")
+        fi
+        if [ "${actual%% *}" != "$runtime_sha256" ]; then
+            echo "$archive.partial does not have SHA-256 $runtime_sha256" >&2
+            exit 1
+        fi
+    fi
     mv "$archive.partial" "$archive"
 fi
 staging="$prefix/runtime.partial"

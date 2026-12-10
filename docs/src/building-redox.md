@@ -33,7 +33,7 @@ Debian, Ubuntu and Fedora, and then runs `cargo xtask setup`. On macOS it also
 prints the `PATH` line that puts Homebrew's keg-only Bison, Flex, Texinfo and
 gettext ahead of the system's older copies. If you'd rather install them yourself, use the
 package lists in the script and run `./native_bootstrap.sh --no-packages` or
-`cargo xtask setup`. The [Podman build](./podman-build.md) is an optional
+`cargo xtask setup`. The [Podman build](./building-redox.md) is an optional
 alternative that has these programs in its container image; the native build
 does not need Podman.
 
@@ -106,7 +106,7 @@ cargo xtask run --no-build   # boot the existing image without rebuilding
 boots, log in as `user` with an empty password, or as `root` with the
 password `password`. These are development credentials set in
 `config/base.toml`; change them before exposing an image to anyone else. See
-[Running in a Virtual Machine](./running-vm.md) for more options.
+[Running in a Virtual Machine](./ferric-build.md) for more options.
 
 ## Change what gets built
 

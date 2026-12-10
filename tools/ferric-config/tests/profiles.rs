@@ -16,6 +16,7 @@ impl Fixture {
         std::fs::create_dir(dir.path().join("config")).unwrap();
         for name in [
             "desktop",
+            "server",
             "base",
             "minimal",
             "native",
@@ -383,11 +384,7 @@ fn native_profile_rebuilds_fork_components_and_selects_native_tools() {
         fixture.run(&["set", "image.config=native", "build.repo_binary=true"]);
         fixture.run(&["generate", "--no-touch"]);
         let mk = std::fs::read_to_string(fixture.generated("config.mk")).unwrap();
-        for setting in [
-            "PREFIX_TOOLCHAIN?=llvm",
-            "PODMAN_BUILD?=0",
-            "FSTOOLS_NO_MOUNT?=1",
-        ] {
+        for setting in ["PREFIX_TOOLCHAIN?=llvm", "FSTOOLS_NO_MOUNT?=1"] {
             assert!(mk.contains(setting), "{mk}");
         }
         let live = if arch == "aarch64" { "yes" } else { "no" };
@@ -400,10 +397,9 @@ fn native_profile_rebuilds_fork_components_and_selects_native_tools() {
                 "{package}"
             );
         }
-        fixture.run(&["set", "build.podman=true"]);
+        fixture.run(&["set", "build.toolchain=recipe"]);
         fixture.run(&["generate", "--no-touch"]);
         let mk = std::fs::read_to_string(fixture.generated("config.mk")).unwrap();
         assert!(mk.contains("PREFIX_TOOLCHAIN?=recipe"), "{mk}");
-        assert!(mk.contains("PODMAN_BUILD?=1"), "{mk}");
     }
 }

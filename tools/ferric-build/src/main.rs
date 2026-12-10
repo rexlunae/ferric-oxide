@@ -23,9 +23,6 @@ struct Cli {
     /// Guest architecture (defaults to this host's architecture).
     #[arg(long, global = true, value_enum)]
     arch: Option<Architecture>,
-    /// Use the Linux recipe toolchain inside an existing Podman installation.
-    #[arg(long, global = true)]
-    podman: bool,
     /// Print commands without executing them or creating configuration files.
     #[arg(long, global = true)]
     dry_run: bool,
@@ -149,7 +146,7 @@ enum BuildError {
     )]
     Missing(&'static str),
     #[error(
-        "missing required build-machine programs: {}; install them (./native_bootstrap.sh installs everything but Podman; see Prerequisites in docs/src/building-redox.md)",
+        "missing required build-machine programs: {}; install them (./native_bootstrap.sh installs them; see Prerequisites in docs/src/building-redox.md)",
         .0.join(", ")
     )]
     MissingPrograms(Vec<&'static str>),
@@ -182,7 +179,7 @@ fn initial_config(arch: Architecture) -> String {
 # Native development profile; edit this file or run make menuconfig.\n\
 [target]\narch = \"{}\"\n\n\
 [image]\nconfig = \"native\"\n\n\
-[build]\npodman = false\ntoolchain = \"llvm\"\nrepo_binary = true\n",
+[build]\ntoolchain = \"llvm\"\nrepo_binary = true\n",
         arch.name()
     )
 }
@@ -254,23 +251,16 @@ const SOURCE_BUILD_PROGRAMS: [&str; 14] = [
     "python3",
 ];
 
-/// Checks the build machine. With `podman`, recipes run in the container,
-/// which has its own copies of [`SOURCE_BUILD_PROGRAMS`], so Podman itself is
-/// required instead.
-fn doctor(arch: Architecture, podman: bool) -> Result<()> {
+/// Checks the build machine for all required native host build programs.
+fn doctor(arch: Architecture) -> Result<()> {
     eprintln!("Guest architecture: {}", arch.name());
     let nasm = (arch == Architecture::X86_64).then_some("nasm");
-    let source_build = if podman {
-        &["podman"][..]
-    } else {
-        &SOURCE_BUILD_PROGRAMS[..]
-    };
     let required = [
         "rustup", "cargo", "clang", "clang++", "git", "curl", "tar", "make",
     ]
     .into_iter()
     .chain(nasm)
-    .chain(source_build.iter().copied());
+    .chain(SOURCE_BUILD_PROGRAMS.iter().copied());
     let mut missing = Vec::new();
     for tool in required {
         match find_tool(tool) {
@@ -297,19 +287,10 @@ fn doctor(arch: Architecture, podman: bool) -> Result<()> {
     if !missing.is_empty() {
         return Err(BuildError::MissingPrograms(missing));
     }
-    // Host recipes compile C++ with the host's clang++; recipes in Podman use
-    // the container's compiler instead.
-    if checks_host_cxx(podman) {
-        check_cxx_compiler(OsStr::new("clang++"))?;
-        eprintln!("clang++: builds C++ standard library programs");
-    }
+    // Host recipes compile C++ with the host's clang++.
+    check_cxx_compiler(OsStr::new("clang++"))?;
+    eprintln!("clang++: builds C++ standard library programs");
     Ok(())
-}
-
-/// Whether `doctor` checks the host's C++ compiler. Host recipes compile C++
-/// with it; recipes in Podman use the container's compiler instead.
-fn checks_host_cxx(podman: bool) -> bool {
-    !podman
 }
 
 /// Checks that the C++ compiler `compiler` finds the C++ standard library headers.
@@ -395,8 +376,8 @@ fn utility_ready(tool: &str, minimum: &str) -> Result<bool> {
     Ok(output.status.success() && version_satisfies(&output.stdout, minimum))
 }
 
-fn setup(root: &Path, arch: Architecture, podman: bool, dry_run: bool) -> Result<()> {
-    doctor(arch, podman)?;
+fn setup(root: &Path, arch: Architecture, dry_run: bool) -> Result<()> {
+    doctor(arch)?;
     let mut rustup = Command::new("rustup");
     rustup
         .current_dir(root)
@@ -434,26 +415,12 @@ fn setup(root: &Path, arch: Architecture, podman: bool, dry_run: bool) -> Result
     Ok(())
 }
 
-fn make_command(
-    root: &Path,
-    target: &str,
-    arch: Architecture,
-    podman: bool,
-    args: &[OsString],
-) -> Command {
+fn make_command(root: &Path, target: &str, arch: Architecture, args: &[OsString]) -> Command {
     let mut command = Command::new(env::var_os("MAKE").unwrap_or_else(|| "make".into()));
     command.current_dir(root).env_remove("RUSTUP_TOOLCHAIN");
     // These select execution tools, while OS features still come from ferric.toml.
-    command.args([target, "FSTOOLS_NO_MOUNT=1", "FSTOOLS_IN_PODMAN=0"]);
+    command.args([target, "FSTOOLS_NO_MOUNT=1", "PREFIX_TOOLCHAIN=llvm"]);
     command.arg(format!("ARCH={}", arch.name()));
-    if podman {
-        command.args(["PODMAN_BUILD=1", "PREFIX_TOOLCHAIN=recipe"]);
-        if !Path::new("/sys/fs/selinux").exists() {
-            command.arg("USE_SELINUX=0");
-        }
-    } else {
-        command.args(["PODMAN_BUILD=0", "PREFIX_TOOLCHAIN=llvm"]);
-    }
     if !io::stdout().is_terminal() {
         command.env("CI", "1");
     }
@@ -486,13 +453,8 @@ fn run(cli: Cli) -> Result<()> {
             file.set_len(u64::from(mib) * 1024 * 1024)
                 .map_err(|source| BuildError::Io { path, source })
         }
-        Task::Doctor => doctor(selected_architecture(cli.arch, &[])?, cli.podman),
-        Task::Setup => setup(
-            &root,
-            selected_architecture(cli.arch, &[])?,
-            cli.podman,
-            cli.dry_run,
-        ),
+        Task::Doctor => doctor(selected_architecture(cli.arch, &[])?),
+        Task::Setup => setup(&root, selected_architecture(cli.arch, &[])?, cli.dry_run),
         Task::Build {
             args,
             all_variants,
@@ -508,14 +470,13 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     None
                 };
-                variants::build_all(&root, filter, cli.podman, &args, cli.dry_run)
+                variants::build_all(&root, filter, &args, cli.dry_run)
             } else if let Some(level) = cpu_variant {
                 variants::run_one(
                     &root,
                     "qemu-image",
                     selected_architecture(cli.arch, &args)?,
                     &level,
-                    cli.podman,
                     &args,
                     cli.dry_run,
                 )
@@ -525,7 +486,6 @@ fn run(cli: Cli) -> Result<()> {
                         &root,
                         "qemu-image",
                         selected_architecture(cli.arch, &args)?,
-                        cli.podman,
                         &args,
                     ),
                     cli.dry_run,
@@ -551,7 +511,6 @@ fn run(cli: Cli) -> Result<()> {
                     if no_build { "qemu-run" } else { "qemu" },
                     arch,
                     &level,
-                    cli.podman,
                     &args,
                     cli.dry_run,
                 );
@@ -561,7 +520,6 @@ fn run(cli: Cli) -> Result<()> {
                     &root,
                     if no_build { "qemu-run" } else { "qemu" },
                     arch,
-                    cli.podman,
                     &args,
                 ),
                 cli.dry_run,
@@ -631,13 +589,6 @@ mod tests {
         ));
     }
 
-    /// Recipes in Podman use the container's compiler, so the host's is not checked.
-    #[test]
-    fn podman_builds_skip_the_host_cxx_check() {
-        assert!(checks_host_cxx(false));
-        assert!(!checks_host_cxx(true));
-    }
-
     use super::*;
     use std::{ffi::OsStr, fs};
 
@@ -654,7 +605,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["xtask", "run", "--arch", name]).unwrap();
             assert_eq!(selected_architecture(cli.arch, &[]).unwrap(), arch);
-            let command = make_command(Path::new("/example"), "qemu", arch, false, &[]);
+            let command = make_command(Path::new("/example"), "qemu", arch, &[]);
             assert!(
                 command
                     .get_args()
@@ -670,7 +621,7 @@ mod tests {
         assert!(!Architecture::Aarch64.needs_prebuilt_std());
         let args = ["ARCH=arm64".into()];
         let arch = selected_architecture(None, &args).unwrap();
-        let command = make_command(Path::new("/example"), "qemu", arch, false, &args);
+        let command = make_command(Path::new("/example"), "qemu", arch, &args);
         assert!(command.get_args().any(|arg| arg == "ARCH=aarch64"));
         assert!(!command.get_args().any(|arg| arg == "ARCH=arm64"));
     }
@@ -695,16 +646,12 @@ mod tests {
         }
     }
     #[test]
-    fn native_and_container_builds_are_explicit() {
+    fn native_builds_select_llvm_toolchain_and_rootless_image_writing() {
         let root = Path::new("/example");
-        let native = make_command(root, "all", Architecture::Aarch64, false, &[]);
+        let native = make_command(root, "all", Architecture::Aarch64, &[]);
         let args: Vec<_> = native.get_args().collect();
-        assert!(args.contains(&OsStr::new("PODMAN_BUILD=0")));
+        assert!(args.contains(&OsStr::new("FSTOOLS_NO_MOUNT=1")));
         assert!(args.contains(&OsStr::new("PREFIX_TOOLCHAIN=llvm")));
-        let container = make_command(root, "all", Architecture::X86_64, true, &[]);
-        let args: Vec<_> = container.get_args().collect();
-        assert!(args.contains(&OsStr::new("PODMAN_BUILD=1")));
-        assert!(args.contains(&OsStr::new("PREFIX_TOOLCHAIN=recipe")));
     }
     #[test]
     fn make_arguments_remain_separate_and_override_defaults() {
@@ -712,7 +659,6 @@ mod tests {
             Path::new("/example"),
             "qemu",
             Architecture::X86_64,
-            false,
             &["QEMU=/path with spaces/qemu".into(), "QEMU_MEM=4096".into()],
         );
         let args: Vec<_> = command.get_args().collect();

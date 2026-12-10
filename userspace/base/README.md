@@ -40,4 +40,4 @@ To build and test outside the build system, [install redoxer](https://doc.redox-
 - `./check.sh --all` - Check build for all ARCH
 - `./check.sh --test` - Check the base system boots up on x86_64
 
-You can also use `make install` to inspect the content on `./sysroot`, or `make test-gui` to test booting with orbital interactively.
+You can also use `make install` to inspect the content on `./sysroot`.

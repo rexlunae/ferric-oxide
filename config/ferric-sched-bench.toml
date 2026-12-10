@@ -46,7 +46,6 @@ ferric-iobench = "source"
 ferric-sched-bench = "source"
 # As in the smoke image: the installed package manager sign-check.
 fox = "source"
-pkgutils = "ignore"
 
 [[files]]
 path = "/usr/lib/init.d/30_console"

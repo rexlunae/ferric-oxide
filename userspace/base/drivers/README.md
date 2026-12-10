@@ -58,8 +58,6 @@
 ### Storage
 
 - [storage/ahcid](storage/ahcid/) - AHCI (SATA) driver
-- [storage/bcm2835-sdhcid](storage/bcm2835-sdhcid/) - BCM2835 storage driver
-- [storage/ided](storage/ided/) - PATA (IDE) driver
 - [storage/nvmed](storage/nvmed/) - NVMe driver
 - [storage/virtio-blkd](storage/virtio-blkd/) - VirtIO block device driver
 - [storage/usbscsid](storage/usbscsid/) - USB SCSI driver
@@ -81,18 +79,13 @@
 
 - [audio/ac97d](audio/ac97d/) - AC'97 codec driver
 - [audio/ihdad](audio/ihdad/) - Intel HD Audio chipset driver
-- [audio/sb16d](audio/sb16d/) - Sound Blaster sound card driver
 
 ### Networking
 
 - [net/e1000d](net/e1000d/) - Intel Gigabit ethernet driver
 - [net/ixgbed](net/ixgbed/) - Intel 10 Gigabit ethernet driver
-- [net/rtl8139d](net/rtl8139d/), [net/rtl8168d](net/rtl8168d/) - Realtek ethernet drivers
+- [net/rtl8125d](net/rtl8125d/), [net/rtl8168d](net/rtl8168d/) - Realtek ethernet drivers
 - [net/virtio-netd](net/virtio-netd/) - VirtIO network device driver
-
-### Virtualization
-
-- vboxd - VirtualBox driver
 
 Some drivers are work-in-progress and incomplete, read [this](https://gitlab.redox-os.org/redox-os/base/-/issues/56) tracking issue to verify.
 

@@ -16,13 +16,10 @@ The pages in this chapter cover:
 
 - [Building Ferric Oxide](./building-redox.md): the prerequisites and the
   native Cargo build, which is the recommended path.
-- [Running in a Virtual Machine](./running-vm.md): running the image in QEMU,
-  with or without a display.
-- [Running on Real Hardware](./real-hardware.md): writing a live image to a USB
-  drive and booting it.
-- [Installing](./installing.md): installing onto a disk.
-- [Trying Out the System](./trying-out-redox.md) and [Tasks](./tasks.md):
-  things to do once it boots.
+- [Hardware Bring-up](./ferric-hardware.md): running on real hardware and
+  driver coverage.
+- [Windowing and Graphics](./graphics-windowing.md): the COSMIC Wayland
+  desktop (`config/desktop.toml`).
 
 [Build and Configuration](./ferric-build.md) is the full reference for the
 build, including cross-architecture builds, CPU variants and feature

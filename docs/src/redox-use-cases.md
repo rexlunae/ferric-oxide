@@ -35,7 +35,7 @@ to build Ferric Oxide on Ferric Oxide. This depends on real-hardware work
 implementation is deferred until the current PR backlog is merged.
 
 The repository still contains inherited recipes for Orbital, COSMIC
-applications, and SDL and X11 programs (see [Important Programs](./important-programs.md)).
+applications, and SDL and X11 programs (see [Important Programs](./components.md)).
 Their presence is not evidence of a working Ferric desktop. Orbital is
 deprecated and is not planned to be brought up to a working or supported
 state; those recipes remain legacy artifacts.
@@ -58,7 +58,7 @@ separate target; they follow from the server work.
 ## Not a focus
 
 - **Older and low-end hardware.** Ferric Oxide requires x86-64-v3 or ARMv8 and
-  UEFI. See [Hardware Support](./hardware-support.md).
+  UEFI. See [Hardware Support](./ferric-hardware.md).
 - **Small embedded and real-time systems.** Microcontrollers and hard real-time
   systems are outside the project's scope for now. Real-time scheduling
   classes are being explored as part of the scheduler rework, but there is no

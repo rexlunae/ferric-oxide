@@ -26,13 +26,11 @@ members = [
     "drivers/pcid",
     "drivers/pcid-spawner",
     "drivers/rtcd",
-    "drivers/vboxd",
     "drivers/inputd",
     "drivers/virtio-core",
 
     "drivers/audio/ac97d",
     "drivers/audio/ihdad",
-    "drivers/audio/sb16d",
 
     "drivers/graphics/console-draw",
     "drivers/graphics/drawbench",
@@ -51,16 +49,13 @@ members = [
     "drivers/net/e1000d",
     "drivers/net/ixgbed",
     "drivers/net/rtl8125d",
-    "drivers/net/rtl8139d",
     "drivers/net/rtl8168d",
     "drivers/net/virtio-netd",
 
     "drivers/redoxerd",
 
     "drivers/storage/ahcid",
-    "drivers/storage/bcm2835-sdhcid",
     "drivers/storage/driver-block",
-    "drivers/storage/ided",
     "drivers/storage/lived",          # TODO: not really a driver...
     "drivers/storage/nbdd",
     "drivers/storage/nvmed",

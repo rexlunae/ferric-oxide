@@ -53,7 +53,7 @@ The build system downloads and creates several files that you may want to know a
 
 ### Podman Configuration
 
-- `podman/redox-base-containerfile` - The file used to create the image used by the Podman build. The installation of packages needed for the build is done here. See the [Adding Packages to the Build](./advanced-podman-build.md#adding-packages-to-the-build) section if you need to add additional packages.
+- `podman/redox-base-containerfile` - The file used to create the image used by the Podman build. The installation of packages needed for the build is done here. See the [Adding Packages to the Build](./including-programs.md) section if you need to add additional packages.
 
 ### Filesystem Configuration
 

@@ -92,7 +92,7 @@ When you run `podman_bootstrap.sh` or `native_bootstrap.sh`, the Linux tools and
 
 - If any command ask your to choose an image repository (after the `make container_clean` command execution) select the first item, it will give an error and you need to run the `time make all` command again
 
-- If your build appears to be missing libraries, have a look at the [Debugging Your Podman Build Process](./advanced-podman-build.md#debugging-your-build-process) section.
+- If your build appears to be missing libraries, have a look at the [Debugging Your Podman Build Process](./troubleshooting.md) section.
 
 #### Manual Configuration
 
@@ -127,9 +127,9 @@ sudo sysctl net.ipv4.ip_unprivileged_port_start=443
 
 - Hopefully, you have a working Podman build now.
 
-(If you still have problems with Podman, read the [Troubleshooting](./troubleshooting.md) chapter or join us on the [chat](./chat.md))
+(If you still have problems with Podman, read the [Troubleshooting](./troubleshooting.md) chapter or join us on the [chat](./contributing.md))
 
-Let us know if you have improvements for Podman troubleshooting on the [chat](./chat.md).
+Let us know if you have improvements for Podman troubleshooting on the [chat](./contributing.md).
 
 ### Native Build
 
@@ -183,7 +183,7 @@ After all recipes are fetched, a tag file is created as `build/$ARCH/$CONFIG_NAM
 
 Each recipe is built according to the `recipe.toml` file. The recipe binaries or library objects are placed in the `target` directory, in a subdirectory named based on the CPU architecture.
 
-If you have a problem with a recipe you are building, try the `make c.recipe-name` command. A common problem when building on unsupported systems is that certain recipes will fail to build due to missing dependencies. Try using the [Podman Build](./podman-build.md) or manually installing the recipe dependencies.
+If you have a problem with a recipe you are building, try the `make c.recipe-name` command. A common problem when building on unsupported systems is that certain recipes will fail to build due to missing dependencies. Try using the [Podman Build](./building-redox.md) or manually installing the recipe dependencies.
 
 After all recipes are cooked, a tag file is created as `build/$ARCH/$CONFIG_NAME/repo.tag`. If this file is present, cooking is skipped. You can remove it manually, or use `make rebuild`, which will force refetching and rebuilding.
 
@@ -191,7 +191,7 @@ After all recipes are cooked, a tag file is created as `build/$ARCH/$CONFIG_NAME
 
 To build the final image, `redox_installer` uses [FUSE](https://github.com/libfuse/libfuse), creating a virtual filesystem and copying the recipe packages into it. This is done outside of Podman, even if you are using Podman Build.
 
-On some Linux distributions, FUSE may not be permitted for some users, or `podman_bootstrap.sh` and `native_bootstrap.sh` might not install it correctly. Investigate whether you can address your FUSE issues, or join the [chat](./chat.md) if you need advice.
+On some Linux distributions, FUSE may not be permitted for some users, or `podman_bootstrap.sh` and `native_bootstrap.sh` might not install it correctly. Investigate whether you can address your FUSE issues, or join the [chat](./contributing.md) if you need advice.
 
 ## Solving Compilation Problems
 
@@ -222,7 +222,7 @@ git branch -v
 ```
 
 - Run `make clean pull fetch` to remove all your compiled binaries and update all sources.
-- Sometimes there are merge requests that briefly break the build, so check the [Chat](./chat.md) if anyone else is experiencing your problems.
+- Sometimes there are merge requests that briefly break the build, so check the [Chat](./contributing.md) if anyone else is experiencing your problems.
 - Sometimes both the source and the binary of some recipe is wrong, run `make ur.recipe-name` and verify if it fix the problem.
 
 #### Environment Leakage
@@ -249,7 +249,7 @@ Sometimes your build system can be outdated because you forgot to run `make pull
 
 ### Prevent and Fix Breaking Changes
 
-Sometimes build system or recipe breaking changes are merged (you need to monitor the Dev room in our [chat](./chat.md) to know if some commit or MR containing breaking changes were merged) and you need to cleanup your recipe or build system tooling binaries before the recipe or build system source updates to avoid conflicts with the new configuration.
+Sometimes build system or recipe breaking changes are merged (you need to monitor the Dev room in our [chat](./contributing.md) to know if some commit or MR containing breaking changes were merged) and you need to cleanup your recipe or build system tooling binaries before the recipe or build system source updates to avoid conflicts with the new configuration.
 
 #### Build System Breakage Prevention
 
@@ -695,8 +695,8 @@ grep -nw "KERNEL PANIC" --include "file-name.log"
 
 ### QEMU
 
-If you get a kernel panic in QEMU, copy the terminal text or capture a screenshot and send to us on [Matrix](./chat.md) or create an issue on [GitLab](https://gitlab.redox-os.org/redox-os/kernel/-/issues).
+If you get a kernel panic in QEMU, copy the terminal text or capture a screenshot and send to us on [Matrix](./contributing.md) or create an issue on [GitLab](https://gitlab.redox-os.org/redox-os/kernel/-/issues).
 
 ### Real Hardware
 
-If you get a kernel panic in real hardware, capture a photo and send to us on [Matrix](./chat.md) or create an issue on [GitLab](https://gitlab.redox-os.org/redox-os/kernel/-/issues).
+If you get a kernel panic in real hardware, capture a photo and send to us on [Matrix](./contributing.md) or create an issue on [GitLab](https://gitlab.redox-os.org/redox-os/kernel/-/issues).

@@ -11,8 +11,6 @@ DYNAMIC_INIT
 export RUSTONIG_DYNAMIC_LIBONIG=1
 cookbook_cargo --no-default-features
 
-mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
-cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/30_cosmic-edit"
 #TODO: install with just?
 APPID="com.system76.CosmicEdit"
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/"

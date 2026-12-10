@@ -216,7 +216,13 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #undef SIG_ATOMIC_MAX
 #define SIG_ATOMIC_MAX __SIG_ATOMIC_MAX__
 #undef SIG_ATOMIC_MIN
-#define SIG_ATOMIC_MIN __SIG_ATOMIC_MIN__
+#ifdef __SIG_ATOMIC_MIN__
+# define SIG_ATOMIC_MIN __SIG_ATOMIC_MIN__
+#elif defined(__SIG_ATOMIC_UNSIGNED__)
+# define SIG_ATOMIC_MIN 0U
+#else
+# define SIG_ATOMIC_MIN (-SIG_ATOMIC_MAX - 1)
+#endif
 
 #undef SIZE_MAX
 #define SIZE_MAX __SIZE_MAX__
@@ -224,12 +230,24 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #undef WCHAR_MAX
 #define WCHAR_MAX __WCHAR_MAX__
 #undef WCHAR_MIN
-#define WCHAR_MIN __WCHAR_MIN__
+#ifdef __WCHAR_MIN__
+# define WCHAR_MIN __WCHAR_MIN__
+#elif defined(__WCHAR_UNSIGNED__)
+# define WCHAR_MIN 0U
+#else
+# define WCHAR_MIN (-WCHAR_MAX - 1)
+#endif
 
 #undef WINT_MAX
 #define WINT_MAX __WINT_MAX__
 #undef WINT_MIN
-#define WINT_MIN __WINT_MIN__
+#ifdef __WINT_MIN__
+# define WINT_MIN __WINT_MIN__
+#elif defined(__WINT_UNSIGNED__)
+# define WINT_MIN 0U
+#else
+# define WINT_MIN (-WINT_MAX - 1)
+#endif
 
 #endif /* (!defined __cplusplus || __cplusplus >= 201103L
 	   || defined __STDC_LIMIT_MACROS)  */
@@ -237,26 +255,70 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #if (!defined __cplusplus || __cplusplus >= 201103L \
      || defined __STDC_CONSTANT_MACROS)
 
+/* Clang < 20 predefines __*INT*_C_SUFFIX__ instead of GCC's __*INT*_C(c). */
+#define __RELIBC_JOIN_C(c, suffix) c ## suffix
+#define __RELIBC_INT_C(c, suffix) __RELIBC_JOIN_C(c, suffix)
+
 #undef INT8_C
-#define INT8_C(c) __INT8_C(c)
+#ifdef __INT8_C
+# define INT8_C(c) __INT8_C(c)
+#else
+# define INT8_C(c) __RELIBC_INT_C(c, __INT8_C_SUFFIX__)
+#endif
 #undef INT16_C
-#define INT16_C(c) __INT16_C(c)
+#ifdef __INT16_C
+# define INT16_C(c) __INT16_C(c)
+#else
+# define INT16_C(c) __RELIBC_INT_C(c, __INT16_C_SUFFIX__)
+#endif
 #undef INT32_C
-#define INT32_C(c) __INT32_C(c)
+#ifdef __INT32_C
+# define INT32_C(c) __INT32_C(c)
+#else
+# define INT32_C(c) __RELIBC_INT_C(c, __INT32_C_SUFFIX__)
+#endif
 #undef INT64_C
-#define INT64_C(c) __INT64_C(c)
+#ifdef __INT64_C
+# define INT64_C(c) __INT64_C(c)
+#else
+# define INT64_C(c) __RELIBC_INT_C(c, __INT64_C_SUFFIX__)
+#endif
 #undef UINT8_C
-#define UINT8_C(c) __UINT8_C(c)
+#ifdef __UINT8_C
+# define UINT8_C(c) __UINT8_C(c)
+#else
+# define UINT8_C(c) __RELIBC_INT_C(c, __UINT8_C_SUFFIX__)
+#endif
 #undef UINT16_C
-#define UINT16_C(c) __UINT16_C(c)
+#ifdef __UINT16_C
+# define UINT16_C(c) __UINT16_C(c)
+#else
+# define UINT16_C(c) __RELIBC_INT_C(c, __UINT16_C_SUFFIX__)
+#endif
 #undef UINT32_C
-#define UINT32_C(c) __UINT32_C(c)
+#ifdef __UINT32_C
+# define UINT32_C(c) __UINT32_C(c)
+#else
+# define UINT32_C(c) __RELIBC_INT_C(c, __UINT32_C_SUFFIX__)
+#endif
 #undef UINT64_C
-#define UINT64_C(c) __UINT64_C(c)
+#ifdef __UINT64_C
+# define UINT64_C(c) __UINT64_C(c)
+#else
+# define UINT64_C(c) __RELIBC_INT_C(c, __UINT64_C_SUFFIX__)
+#endif
 #undef INTMAX_C
-#define INTMAX_C(c) __INTMAX_C(c)
+#ifdef __INTMAX_C
+# define INTMAX_C(c) __INTMAX_C(c)
+#else
+# define INTMAX_C(c) __RELIBC_INT_C(c, __INTMAX_C_SUFFIX__)
+#endif
 #undef UINTMAX_C
-#define UINTMAX_C(c) __UINTMAX_C(c)
+#ifdef __UINTMAX_C
+# define UINTMAX_C(c) __UINTMAX_C(c)
+#else
+# define UINTMAX_C(c) __RELIBC_INT_C(c, __UINTMAX_C_SUFFIX__)
+#endif
 
 #endif /* (!defined __cplusplus || __cplusplus >= 201103L
 	   || defined __STDC_CONSTANT_MACROS) */

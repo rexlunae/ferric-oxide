@@ -2,24 +2,14 @@
 
 fstools: $(FSTOOLS_TAG) $(FSTOOLS)
 
-GOING_TO_PODMAN_AGAIN?=0
-
-# These tools run inside Podman if it is used, or on the host if Podman is not used
 $(FSTOOLS): $(shell find tools/installer crates/fox-core crates/fox-store -type f -o -type d) Cargo.lock
-$(FSTOOLS): | prefix $(CONTAINER_TAG) $(FSTOOLS_TAG)
-ifeq ($(PODMAN_BUILD),1)
-ifeq ($(FSTOOLS_IN_PODMAN),1)
-	$(PODMAN_RUN) make $@
-else
-	$(MAKE) $@ PODMAN_BUILD=0 SKIP_CHECK_TOOLS=1 GOING_TO_PODMAN_AGAIN=1
-endif
-else
+$(FSTOOLS): | prefix $(FSTOOLS_TAG)
 	rm -rf $@ $@.partial
 	mkdir -p $@.partial
 	ln -s ../../recipes $@.partial/recipes
-	$(MAKE) fstools_fetch PODMAN_BUILD=$(GOING_TO_PODMAN_AGAIN)
+	$(MAKE) fstools_fetch
 
-	# Compile installer and redoxfs for host (may be outside of podman container)
+	# Compile installer and redoxfs for host
 	# Ferric Oxide: redoxfs's copy in recipes/core/redoxfs/source reaches the
 	# shared crates at ../../crates, as in the redoxfs and base recipes.
 	ln -sfn $(ROOT)/crates $(ROOT)/recipes/core/crates
@@ -30,36 +20,23 @@ else
 
 	mv $@.partial $@
 	touch $@
-endif
 
 fstools_fetch: $(FSTOOLS_TAG) FORCE
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	$(REPO_BIN) fetch host:redoxfs
-endif
 
 CARGO_OFFLINE_FLAG=
 ifeq ($(REPO_OFFLINE),1)
 CARGO_OFFLINE_FLAG=--offline
 endif
 
-$(FSTOOLS_TAG): $(CONTAINER_TAG) Cargo.toml Cargo.lock $(wildcard tools/*/Cargo.toml crates/fox-*/Cargo.toml)
+$(FSTOOLS_TAG): Cargo.toml Cargo.lock $(wildcard tools/*/Cargo.toml crates/fox-*/Cargo.toml)
 $(FSTOOLS_TAG): $(shell find tools/cookbook/src tools/redoxer/src tools/installer/src tools/fox/src crates/fox-* -type f)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	$(HOST_CARGO) build --manifest-path Cargo.toml --release --locked -p redox_cookbook --bins -p fox $(CARGO_OFFLINE_FLAG)
 	mkdir -p $(@D)
 	touch $@
-endif
 
 repo_editor: $(FSTOOLS_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	CONFIG=$(FILESYSTEM_CONFIG) $(REPO_BIN)_editor
-endif
 
 # --- Guest build tools (features.toml build.build_tools)
 #
@@ -234,9 +211,6 @@ $(GUEST_TOOL_CONFIG): $(GUEST_TOOL_MANIFEST) mk/fstools.mk
 # directory and moved in afterwards; sweeping $(GUEST_TOOL_ENV) would take the
 # stamp's own prerequisites with it and make every build look stale.
 $(GUEST_TOOL_STAMP): $(GUEST_TOOL_CONFIG) $(GUEST_TOOL_MANIFEST) $(FSTOOLS)
-ifeq ($(FSTOOLS_IN_PODMAN),1)
-	$(PODMAN_RUN) make $@
-else
 	rm -rf $(GUEST_TOOL_ENV_PARTIAL)
 	mkdir -p $(GUEST_TOOL_ENV_PARTIAL)
 	cp $(GUEST_TOOL_CONFIG) $(GUEST_TOOL_ENV_PARTIAL)/build-tools.toml
@@ -269,7 +243,6 @@ else
 	mv $(GUEST_TOOL_IMAGE_PARTIAL) $(GUEST_TOOL_IMAGE)
 	rm -rf $(GUEST_TOOL_ENV_PARTIAL)
 	touch $@
-endif
 
 build_tools_clean: FORCE
 	rm -rf $(GUEST_TOOL_ENV) $(GUEST_TOOL_ENV_PARTIAL) $(GUEST_TOOL_STAMP)

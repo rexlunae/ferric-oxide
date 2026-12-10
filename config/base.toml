@@ -59,7 +59,6 @@ schemes = [
   "pty",
   "sudo",
   "audio",
-  "orbital",
 ]
 """
 
@@ -112,10 +111,6 @@ SUPPORT_URL="https://github.com/rexlunae/ferric-oxide/issues"
 path = "/etc/os-release"
 data = "../usr/lib/os-release"
 symlink = true
-
-[[files]]
-path = "/etc/pkg.d/50_redox"
-data = "https://static.redox-os.org/pkg"
 
 ## /usr and symlinks for usrmerge
 [[files]]
@@ -172,22 +167,6 @@ mode = 0o755
 [[files]]
 path = "/share"
 data = "usr/share"
-symlink = true
-
-## legacy orbital directories
-[[files]]
-path = "/ui"
-data = "usr/share/ui"
-symlink = true
-
-[[files]]
-path = "/usr/share/ui/fonts"
-data = "/usr/share/fonts"
-symlink = true
-
-[[files]]
-path = "/usr/share/ui/icons"
-data = "/usr/share/icons"
 symlink = true
 
 ## /var

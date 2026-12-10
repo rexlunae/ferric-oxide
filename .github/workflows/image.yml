@@ -2,10 +2,9 @@ name: image
 
 # Phase 0: build a bootable image and boot it in QEMU/KVM.
 #
-# The build runs in Redox's own CI container with prebuilt packages
-# (REPO_BINARY=1); only the packages marked "source" in
-# config/ferric-smoke.toml are compiled, from the trees in this repository
-# (crates/kernel/) or from their recipes' sources.
+# Uses Ferric Oxide's native LLVM toolchain (PREFIX_TOOLCHAIN=llvm) and builds
+# every package in config/ferric-smoke.toml from source (REPO_BINARY=0) with no
+# dependency on static.redox-os.org.
 
 on:
   push:
@@ -46,9 +45,9 @@ jobs:
         - /usr/share/swift:/ferric-host-sdks/swift
         - /opt/hostedtoolcache:/ferric-host-sdks/toolcache
     env:
-      PODMAN_BUILD: "0"
+      PREFIX_TOOLCHAIN: "llvm"
       SKIP_CHECK_TOOLS: "1"
-      REPO_BINARY: "1"
+      REPO_BINARY: "0"
       FSTOOLS_NO_MOUNT: "1"
       COOKBOOK_VERBOSE: "false"
       # GitLab outages show up as HTTP 500s; Cargo retries 3 times by default.
@@ -61,11 +60,11 @@ jobs:
 
       - uses: ./.github/actions/prepare-submodules
 
-      - uses: ./.github/actions/interim-prebuilts
-
-      - name: Install Rust
+      - name: Install Clang and Rust
         run: |
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          command -v clang >/dev/null || (apt-get update && apt-get install -y --no-install-recommends clang)
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          "$HOME/.cargo/bin/rustup" show active-toolchain
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       # Building relibc from source regenerates its C headers with cbindgen,
@@ -75,6 +74,9 @@ jobs:
 
       - name: Socket header regression tests
         run: bash scripts/ferric-ci/test-socket-header.sh
+
+      - name: stdint header regression tests
+        run: CC=clang bash scripts/ferric-ci/test-stdint-header.sh
 
       # Several crates (relibc's, redoxfs's) have git dependencies (Ferric mirrors on GitHub).
       # Cargo only fetches a git dependency when its locked commit is missing from
@@ -98,8 +100,8 @@ jobs:
             prefix
             build/fstools
             target
-          key: redox-host-${{ hashFiles('Cargo.lock', 'tools/installer/**', 'mk/prefix.mk', 'mk/fstools.mk', 'rust-toolchain.toml') }}
-          restore-keys: redox-host-
+          key: redox-host-llvm-${{ hashFiles('Cargo.lock', 'tools/installer/**', 'mk/llvm.mk', 'mk/fstools.mk', 'scripts/native-toolchain.sh', 'rust-toolchain.toml') }}
+          restore-keys: redox-host-llvm-
 
       # Build the kernel and relibc with the feature catalog's defaults
       # (features.toml), so CI boots what a Ferric Oxide build ships rather

@@ -7,7 +7,7 @@
 In this section, we provide the gory details that may be handy to know if you are contributing to or developing for **Redox**.
 
 Before reading through this section, make sure you have already read:
-- [Podman Build](./podman-build.md)
+- [Podman Build](./building-redox.md)
 - [Native Build](./building-redox.md)
 - [Build System Reference](./build-system-reference.md)
 
@@ -269,7 +269,7 @@ sudo pkg install virtualbox
 
 ### MacOS Users
 
-Please read the MacOS warning in [Advanced Podman Build](./advanced-podman-build.md#macos). We recommend you to use the Podman Build if you insist on using MacOS.
+Please read the MacOS warning in [Advanced Podman Build](./advanced-build.md). We recommend you to use the Podman Build if you insist on using MacOS.
 
 #### MacPorts
 

@@ -1270,7 +1270,7 @@ If you want an easy way to find dependencies, see the Debian stable [packages li
 
 You can search them with Ctrl+F, all package names are clickable and their websites is available on the right-side of the package description/details.
 
-If you have questions about application dependencies, feel free to ask us on the [Chat](./chat.md).
+If you have questions about application dependencies, feel free to ask us on the [Chat](./contributing.md).
 
 ### Bundled Libraries
 
