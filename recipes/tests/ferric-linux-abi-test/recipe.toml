@@ -1,0 +1,31 @@
+# Ferric Oxide: end-to-end Tier 1 Linux ABI guest smoke test.
+# Builds a native Redox runner (ferric-linux-abi-test) plus a freestanding
+# static Linux ELF64 binary (/usr/lib/ferric-linux-abi-guest) that exercises
+# Linux ELF auto-detection, stack/auxv layout, raw Linux syscalls, and exit
+# status reaping through procmgr.
+[source]
+path = "recipes/tests/ferric-linux-abi-test/files"
+
+[build]
+template = "custom"
+dev-dependencies = ["relibc"]
+script = """
+DYNAMIC_INIT
+cookbook_cargo
+
+case "${TARGET}" in
+    x86_64-*) linux_target="x86_64-unknown-linux-gnu" ;;
+    aarch64-*) linux_target="aarch64-unknown-linux-gnu" ;;
+    *) echo "Skipping Linux guest binary on unsupported target ${TARGET}"; exit 0 ;;
+esac
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/lib"
+guest_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-abi-guest"
+clang --target="${linux_target}" -ffreestanding -nostdlib -static -O2 -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fuse-ld=lld -Wl,--build-id=none \
+    "${COOKBOOK_SOURCE}/guest.c" -o "${guest_out}"
+# Stamp EI_OSABI = ELFOSABI_LINUX (3) so static freestanding ELF64 is detected
+# as Linux ABI regardless of linker default EI_OSABI=0.
+printf '\x03' | dd of="${guest_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+chmod 0755 "${guest_out}"
+"""

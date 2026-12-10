@@ -28,7 +28,7 @@ use goblin::elf32::{
 #[cfg(target_pointer_width = "64")]
 use goblin::elf64::{
     header::Header,
-    program_header::program_header64::{PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, ProgramHeader},
+    program_header::program_header64::{PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_NOTE, ProgramHeader},
 };
 
 use syscall::{
@@ -52,6 +52,8 @@ pub struct InterpOverride {
     name: Box<[u8]>,
     min_mmap_addr: usize,
     grants_fd: usize,
+    abi: ferric_linux_abi::Abi,
+    initial_brk: usize,
 }
 
 pub struct ExtraInfo<'a> {
@@ -183,6 +185,11 @@ pub fn fexec_impl(
 
     let mut phdrs_vaddr = 0;
     let mut interpreter = None;
+    #[cfg(target_pointer_width = "64")]
+    let mut has_gnu_linux_note = false;
+    let main_brk = base_addr
+        .saturating_add(span.end)
+        .next_multiple_of(PAGE_SIZE);
 
     for ph_idx in 0..phnum {
         let ph_bytes = &phs[ph_idx * phentsize..(ph_idx + 1) * phentsize];
@@ -263,9 +270,38 @@ pub fn fexec_impl(
                     )?;
                 }
             }
+            #[cfg(target_pointer_width = "64")]
+            PT_NOTE if interp_override.is_none() && !has_gnu_linux_note => {
+                let note_len = usize::try_from(segment.p_filesz).unwrap_or(0).min(4096);
+                if note_len > 0 {
+                    let mut note_buf = vec![0_u8; note_len];
+                    if pread_all(&image_file, segment.p_offset, &mut note_buf).is_ok()
+                        && ferric_linux_abi::elf::note_segment_has_gnu_linux_tag(&note_buf)
+                    {
+                        has_gnu_linux_note = true;
+                    }
+                }
+            }
             _ => continue,
         }
     }
+
+    let (target_abi, initial_brk) = if let Some(ref o) = interp_override {
+        (o.abi, o.initial_brk)
+    } else {
+        #[cfg(target_pointer_width = "64")]
+        let abi = {
+            let interp_str = interpreter.as_deref().and_then(|raw| {
+                let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+                core::str::from_utf8(trimmed).ok()
+            });
+            ferric_linux_abi::elf::select_elf_abi(header.e_ident[7], interp_str, has_gnu_linux_note)
+                .0
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        let abi = ferric_linux_abi::Abi::Redox;
+        (abi, main_brk)
+    };
 
     if let Some(interpreter_path) = interpreter {
         return Ok(Some(FexecResult::Interp {
@@ -278,6 +314,8 @@ pub fn fexec_impl(
                 name: path.into(),
                 min_mmap_addr,
                 grants_fd: grants_fd.take(),
+                abi: target_abi,
+                initial_brk,
             },
         }));
     }
@@ -342,6 +380,19 @@ pub fn fexec_impl(
         Ok(())
     };
 
+    let exec_name = interp_override.as_ref().map_or(path, |o| &o.name);
+    let is_linux = target_abi == ferric_linux_abi::Abi::Linux;
+
+    // System V AMD64 and AAPCS64 require SP to be 16-byte aligned at `_start`.
+    // Every auxv entry pushes 2 words (16 bytes), so pad 1 word when the count
+    // of argc + argv + NULL + envp + NULL words is odd.
+    if is_linux {
+        let non_auxv_words = 1 + args.len() + 1 + envs.len() + 1;
+        if non_auxv_words % 2 == 1 {
+            push(0)?;
+        }
+    }
+
     push(0)?;
     push(AT_NULL)?;
     if let Some(ref r#override) = interp_override {
@@ -369,12 +420,33 @@ pub fn fexec_impl(
             .map_or(header.e_phentsize as usize, |o| o.at_phent),
     )?;
     push(AT_PHENT)?;
-    push(stack_top)?;
-    push(AT_FERRIC_STACK_TOP)?;
+    if is_linux {
+        use ferric_linux_abi::elf::AuxvType;
+        push(PAGE_SIZE)?;
+        push(AuxvType::Pagesz as usize)?;
+        push(100)?;
+        push(AuxvType::Clktck as usize)?;
+        push(0)?;
+        push(AuxvType::Secure as usize)?;
+        let meta = read_proc_meta(proc_fd).unwrap_or_default();
+        push(meta.ruid as usize)?;
+        push(AuxvType::Uid as usize)?;
+        push(meta.euid as usize)?;
+        push(AuxvType::Euid as usize)?;
+        push(meta.rgid as usize)?;
+        push(AuxvType::Gid as usize)?;
+        push(meta.egid as usize)?;
+        push(AuxvType::Egid as usize)?;
+    } else {
+        push(stack_top)?;
+        push(AT_FERRIC_STACK_TOP)?;
+    }
 
+    let linux_extra_bytes = if is_linux { 16 + 1 + exec_name.len() + 1 } else { 0 };
     let total_args_envs_auxvpointee_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
         + envs.iter().map(|env| env.len() + 1).sum::<usize>()
-        + extrainfo.cwd.map_or(0, |s| s.len() + 1);
+        + extrainfo.cwd.map_or(0, |s| s.len() + 1)
+        + linux_extra_bytes;
     let args_envs_size_aligned = total_args_envs_auxvpointee_size.next_multiple_of(PAGE_SIZE);
     let target_args_env_address = mmap_anon_remote(
         &grants_fd,
@@ -413,41 +485,56 @@ pub fn fexec_impl(
             Ok(address)
         };
 
-        if let Some(cwd) = extrainfo.cwd {
-            push(append(cwd)?)?;
-            push(AT_REDOX_INITIAL_CWD_PTR)?;
-            push(cwd.len())?;
-            push(AT_REDOX_INITIAL_CWD_LEN)?;
-        }
+        if is_linux {
+            use ferric_linux_abi::elf::AuxvType;
+            let mut random_bytes = [0u8; 16];
+            if let Ok(raw_fd) = crate::sys::open_into_upper("/scheme/rand", syscall::O_RDONLY | O_CLOEXEC) {
+                let rand_fd = FdGuard::new(raw_fd);
+                let _ = rand_fd.read(&mut random_bytes);
+            }
+            let random_addr = append(&random_bytes)?;
+            push(random_addr)?;
+            push(AuxvType::Random as usize)?;
+            let execfn_addr = append(exec_name)?;
+            push(execfn_addr)?;
+            push(AuxvType::Execfn as usize)?;
+        } else {
+            if let Some(cwd) = extrainfo.cwd {
+                push(append(cwd)?)?;
+                push(AT_REDOX_INITIAL_CWD_PTR)?;
+                push(cwd.len())?;
+                push(AT_REDOX_INITIAL_CWD_LEN)?;
+            }
 
-        #[cfg(target_pointer_width = "32")]
-        {
-            push((extrainfo.sigignmask >> 32) as usize)?;
-            push(AT_REDOX_INHERITED_SIGIGNMASK_HI)?;
-        }
-        push(extrainfo.sigignmask as usize)?;
-        push(AT_REDOX_INHERITED_SIGIGNMASK)?;
-        #[cfg(target_pointer_width = "32")]
-        {
-            push((extrainfo.sigprocmask >> 32) as usize)?;
-            push(AT_REDOX_INHERITED_SIGPROCMASK_HI)?;
-        }
-        push(extrainfo.sigprocmask as usize)?;
-        push(AT_REDOX_INHERITED_SIGPROCMASK)?;
+            #[cfg(target_pointer_width = "32")]
+            {
+                push((extrainfo.sigignmask >> 32) as usize)?;
+                push(AT_REDOX_INHERITED_SIGIGNMASK_HI)?;
+            }
+            push(extrainfo.sigignmask as usize)?;
+            push(AT_REDOX_INHERITED_SIGIGNMASK)?;
+            #[cfg(target_pointer_width = "32")]
+            {
+                push((extrainfo.sigprocmask >> 32) as usize)?;
+                push(AT_REDOX_INHERITED_SIGPROCMASK_HI)?;
+            }
+            push(extrainfo.sigprocmask as usize)?;
+            push(AT_REDOX_INHERITED_SIGPROCMASK)?;
 
-        push(extrainfo.umask as usize)?;
-        push(AT_REDOX_UMASK)?;
+            push(extrainfo.umask as usize)?;
+            push(AT_REDOX_UMASK)?;
 
-        push(extrainfo.thr_fd)?;
-        push(AT_REDOX_THR_FD)?;
-        push(extrainfo.proc_fd)?;
-        push(AT_REDOX_PROC_FD)?;
-        push(extrainfo.ns_fd.unwrap_or(usize::MAX))?;
-        push(AT_REDOX_NS_FD)?;
-        push(extrainfo.cwd_fd.unwrap_or(usize::MAX))?;
-        push(AT_REDOX_CWD_FD)?;
-        push(extrainfo.filetable_fd.unwrap_or(usize::MAX))?;
-        push(AT_REDOX_FILETABLE_FD)?;
+            push(extrainfo.thr_fd)?;
+            push(AT_REDOX_THR_FD)?;
+            push(extrainfo.proc_fd)?;
+            push(AT_REDOX_PROC_FD)?;
+            push(extrainfo.ns_fd.unwrap_or(usize::MAX))?;
+            push(AT_REDOX_NS_FD)?;
+            push(extrainfo.cwd_fd.unwrap_or(usize::MAX))?;
+            push(AT_REDOX_CWD_FD)?;
+            push(extrainfo.filetable_fd.unwrap_or(usize::MAX))?;
+            push(AT_REDOX_FILETABLE_FD)?;
+        }
 
         push(0)?;
 
@@ -499,6 +586,17 @@ pub fn fexec_impl(
     if interp_override.is_some() {
         let mmap_min_fd = grants_fd.dup_into_upper(b"mmap-min-addr")?;
         let _ = mmap_min_fd.write(&usize::to_ne_bytes(min_mmap_addr));
+    }
+
+    if is_linux {
+        let abi_fd = thread_fd
+            .dup_into_upper(b"abi")
+            .map_err(|_| Error::new(ENOEXEC))?;
+        let cfg = ferric_linux_abi::AbiConfig::new(
+            ferric_linux_abi::Abi::Linux,
+            initial_brk as u64,
+        );
+        let _ = abi_fd.write(&cfg.to_wire())?;
     }
 
     let addrspace_selection_fd = thread_fd.dup_into_upper(b"current-addrspace")?;

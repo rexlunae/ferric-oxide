@@ -322,25 +322,7 @@ pub fn classify_elf64(image: &[u8]) -> Result<ElfClassification<'_>, ElfClassify
         }
     }
 
-    let (abi, evidence) = if let Some(interp) = interpreter {
-        if is_linux_interpreter(interp) {
-            (Abi::Linux, AbiEvidence::LinuxInterpreter)
-        } else if is_redox_interpreter(interp) {
-            (Abi::Redox, AbiEvidence::RedoxInterpreter)
-        } else if osabi == ELFOSABI_LINUX {
-            (Abi::Linux, AbiEvidence::OsAbiHeader)
-        } else if has_gnu_linux_note {
-            (Abi::Linux, AbiEvidence::GnuLinuxNote)
-        } else {
-            (Abi::Redox, AbiEvidence::DefaultRedox)
-        }
-    } else if osabi == ELFOSABI_LINUX {
-        (Abi::Linux, AbiEvidence::OsAbiHeader)
-    } else if has_gnu_linux_note {
-        (Abi::Linux, AbiEvidence::GnuLinuxNote)
-    } else {
-        (Abi::Redox, AbiEvidence::DefaultRedox)
-    };
+    let (abi, evidence) = select_elf_abi(osabi, interpreter, has_gnu_linux_note);
 
     Ok(ElfClassification {
         arch,
@@ -363,7 +345,9 @@ fn align_up_4(v: usize) -> Option<usize> {
     v.checked_add(3).map(|n| n & !3)
 }
 
-fn note_segment_has_gnu_linux_tag(mut seg: &[u8]) -> bool {
+/// Inspects a `PT_NOTE` segment payload and returns `true` if it contains a
+/// `GNU\0` `NT_GNU_ABI_TAG` note identifying Linux (`os == 0`).
+pub fn note_segment_has_gnu_linux_tag(mut seg: &[u8]) -> bool {
     while let Some(nhdr) = Elf64Nhdr::read(seg) {
         let Some(rest) = seg.get(size_of::<Elf64NhdrWire>()..) else {
             break;
@@ -400,14 +384,47 @@ fn note_segment_has_gnu_linux_tag(mut seg: &[u8]) -> bool {
     false
 }
 
-fn is_linux_interpreter(path: &str) -> bool {
+/// Returns `true` if `path` names a Linux dynamic linker (`ld-linux*` or
+/// `ld-musl*`).
+pub fn is_linux_interpreter(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     base.starts_with("ld-linux") || base.starts_with("ld-musl")
 }
 
-fn is_redox_interpreter(path: &str) -> bool {
+/// Returns `true` if `path` names Redox's dynamic linker (`ld64.so.1` or
+/// `ld.so.1`).
+pub fn is_redox_interpreter(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     base == "ld64.so.1" || base == "ld.so.1"
+}
+
+/// Determines the execution [`Abi`] from incremental ELF64 loader metadata
+/// (`EI_OSABI`, optional `PT_INTERP` path, and whether a `PT_NOTE` GNU Linux
+/// ABI tag was seen).
+pub fn select_elf_abi(
+    osabi: u8,
+    interpreter: Option<&str>,
+    has_gnu_linux_note: bool,
+) -> (Abi, AbiEvidence) {
+    if let Some(interp) = interpreter {
+        if is_linux_interpreter(interp) {
+            (Abi::Linux, AbiEvidence::LinuxInterpreter)
+        } else if is_redox_interpreter(interp) {
+            (Abi::Redox, AbiEvidence::RedoxInterpreter)
+        } else if osabi == ELFOSABI_LINUX {
+            (Abi::Linux, AbiEvidence::OsAbiHeader)
+        } else if has_gnu_linux_note {
+            (Abi::Linux, AbiEvidence::GnuLinuxNote)
+        } else {
+            (Abi::Redox, AbiEvidence::DefaultRedox)
+        }
+    } else if osabi == ELFOSABI_LINUX {
+        (Abi::Linux, AbiEvidence::OsAbiHeader)
+    } else if has_gnu_linux_note {
+        (Abi::Linux, AbiEvidence::GnuLinuxNote)
+    } else {
+        (Abi::Redox, AbiEvidence::DefaultRedox)
+    }
 }
 
 /// Standard Linux ELF auxiliary vector (`auxv`) keys.

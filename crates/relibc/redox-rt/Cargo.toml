@@ -24,6 +24,8 @@ generic-rt = { path = "../generic-rt" }
 ferric-hwrand = { path = "../../hwrand", optional = true }
 # Ferric Oxide: the image records exec and ld.so give the kernel for /scheme/sys/proc.
 ferric-procinfo = { path = "../../procinfo" }
+# Ferric Oxide: Tier 1 Linux ELF64 ABI classification and proc:<id>/abi wire encoding.
+ferric-linux-abi = { path = "../../linux-abi" }
 
 [features]
 proc = []

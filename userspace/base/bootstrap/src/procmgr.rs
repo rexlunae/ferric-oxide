@@ -158,8 +158,20 @@ pub fn run(
             thread.status_hndl.read(&mut sts_buf).unwrap();
 
             let status = if sts_buf.status == ContextStatus::Dead as usize {
-                // dont-care, already called explicit exit()
-                0
+                // If this thread ran under Ferric's Linux ABI and exited via
+                // Linux exit()/exit_group(), read its recorded low 8-bit status
+                // from proc:<id>/abi ([abi, has_exit, exit_code]).
+                let mut linux_exit = 0u16;
+                if let Ok(abi_hndl) = thread.fd.dup(b"abi") {
+                    let mut abi_buf = [0u8; 3];
+                    if let Ok(3) = abi_hndl.read(&mut abi_buf)
+                        && abi_buf[0] == 1
+                        && abi_buf[1] == 1
+                    {
+                        linux_exit = u16::from(abi_buf[2]);
+                    }
+                }
+                linux_exit
             } else if sts_buf.status == ContextStatus::ForceKilled as usize {
                 (SIGKILL << 8) as u16
             } else if sts_buf.status == ContextStatus::UnhandledExcp as usize {

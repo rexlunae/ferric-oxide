@@ -313,6 +313,37 @@ pub mod x86_64 {
     const _: () = assert!(offset_of!(Stat, st_rdev) == 40);
     const _: () = assert!(offset_of!(Stat, st_size) == 48);
     const _: () = assert!(offset_of!(Stat, st_atime) == 72);
+
+    impl Stat {
+        /// Serializes this `x86_64` `struct stat` into its exact 144-byte
+        /// native-endian ABI layout without `unsafe`.
+        pub fn to_bytes(&self) -> [u8; 144] {
+            let mut out = [0u8; 144];
+            let mut put = |off: usize, src: &[u8]| {
+                if let Some(dst) = out.get_mut(off..off.saturating_add(src.len())) {
+                    dst.copy_from_slice(src);
+                }
+            };
+            put(0, &self.st_dev.to_ne_bytes());
+            put(8, &self.st_ino.to_ne_bytes());
+            put(16, &self.st_nlink.to_ne_bytes());
+            put(24, &self.st_mode.to_ne_bytes());
+            put(28, &self.st_uid.to_ne_bytes());
+            put(32, &self.st_gid.to_ne_bytes());
+            put(36, &self._pad0.to_ne_bytes());
+            put(40, &self.st_rdev.to_ne_bytes());
+            put(48, &self.st_size.to_ne_bytes());
+            put(56, &self.st_blksize.to_ne_bytes());
+            put(64, &self.st_blocks.to_ne_bytes());
+            put(72, &self.st_atime.to_ne_bytes());
+            put(80, &self.st_atime_nsec.to_ne_bytes());
+            put(88, &self.st_mtime.to_ne_bytes());
+            put(96, &self.st_mtime_nsec.to_ne_bytes());
+            put(104, &self.st_ctime.to_ne_bytes());
+            put(112, &self.st_ctime_nsec.to_ne_bytes());
+            out
+        }
+    }
 }
 
 /// Linux `aarch64` (asm-generic) ABI definitions.
@@ -527,6 +558,38 @@ pub mod aarch64 {
     const _: () = assert!(offset_of!(Stat, st_rdev) == 32);
     const _: () = assert!(offset_of!(Stat, st_size) == 48);
     const _: () = assert!(offset_of!(Stat, st_atime) == 72);
+
+    impl Stat {
+        /// Serializes this `aarch64` `struct stat` into its exact 128-byte
+        /// native-endian ABI layout without `unsafe`.
+        pub fn to_bytes(&self) -> [u8; 128] {
+            let mut out = [0u8; 128];
+            let mut put = |off: usize, src: &[u8]| {
+                if let Some(dst) = out.get_mut(off..off.saturating_add(src.len())) {
+                    dst.copy_from_slice(src);
+                }
+            };
+            put(0, &self.st_dev.to_ne_bytes());
+            put(8, &self.st_ino.to_ne_bytes());
+            put(16, &self.st_mode.to_ne_bytes());
+            put(20, &self.st_nlink.to_ne_bytes());
+            put(24, &self.st_uid.to_ne_bytes());
+            put(28, &self.st_gid.to_ne_bytes());
+            put(32, &self.st_rdev.to_ne_bytes());
+            put(40, &self._pad1.to_ne_bytes());
+            put(48, &self.st_size.to_ne_bytes());
+            put(56, &self.st_blksize.to_ne_bytes());
+            put(60, &self._pad2.to_ne_bytes());
+            put(64, &self.st_blocks.to_ne_bytes());
+            put(72, &self.st_atime.to_ne_bytes());
+            put(80, &self.st_atime_nsec.to_ne_bytes());
+            put(88, &self.st_mtime.to_ne_bytes());
+            put(96, &self.st_mtime_nsec.to_ne_bytes());
+            put(104, &self.st_ctime.to_ne_bytes());
+            put(112, &self.st_ctime_nsec.to_ne_bytes());
+            out
+        }
+    }
 }
 
 /// Architecture-independent representation of a decoded Linux system call.

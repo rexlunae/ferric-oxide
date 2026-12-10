@@ -234,6 +234,9 @@ pub struct LinuxContextState {
     pub umask: u32,
     /// Low 8-bit exit status recorded by `exit(2)` / `exit_group(2)`.
     pub exit_status: Option<i32>,
+    /// Pending `(abi, initial_brk)` armed on a running thread during `execve`,
+    /// applied atomically when `AwaitingAddrSpaceChange` commits the new image.
+    pub pending_exec_abi: Option<(ferric_linux_abi::Abi, usize)>,
 }
 
 #[cfg(feature = "linux_abi")]
@@ -246,6 +249,7 @@ impl LinuxContextState {
             clear_child_tid: 0,
             umask: 0o022,
             exit_status: None,
+            pending_exec_abi: None,
         }
     }
 }
