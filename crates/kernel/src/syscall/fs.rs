@@ -806,7 +806,7 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
     result
 }
 /// [`lseek`] on a description.
-fn lseek_description(
+pub(crate) fn lseek_description(
     description: &Arc<LockedFileDescription>,
     pos: i64,
     whence: usize,

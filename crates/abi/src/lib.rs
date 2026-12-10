@@ -421,6 +421,11 @@ pub mod new_fd {
     /// the scheme wrote at the cursor (as a raw disk does) and advances the cursor by the
     /// bytes written.
     pub const APPENDS: u8 = 1 << 1;
+
+    /// The description does not track a file offset (`POSITIONED` is clear), yet `lseek`
+    /// succeeds as a no-op returning `0` rather than failing with `ESPIPE` (matching Linux
+    /// `noop_llseek` on character devices such as `/dev/null` and `/dev/zero`).
+    pub const NOOP_SEEK: u8 = 1 << 2;
 }
 
 pub mod time {

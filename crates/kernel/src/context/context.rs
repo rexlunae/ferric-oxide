@@ -901,33 +901,45 @@ impl FdTbl {
 
     /// Allocates the lowest unused descriptor at or above `min_fd` and installs
     /// `file` with the requested `cloexec` flag atomically under the table lock.
+    ///
+    /// Returns the uninserted `FileDescriptor` on failure so callers can close
+    /// it outside the table lock instead of dropping it silently.
     #[cfg(feature = "linux_abi")]
     pub fn insert_file_at_least(
         &mut self,
         min_fd: usize,
         file: FileDescriptor,
         cloexec: bool,
-    ) -> Result<FileHandle> {
+    ) -> core::result::Result<FileHandle, (Error, FileDescriptor)> {
         if min_fd >= super::CONTEXT_MAX_FILES || self.active_count >= super::CONTEXT_MAX_FILES {
-            return Err(Error::new(EMFILE));
+            return Err((Error::new(EMFILE), file));
         }
         let mut slot = min_fd;
         while slot < super::CONTEXT_MAX_FILES {
             if !self.lower_fdtbl.is_occupied(slot) {
                 if slot >= self.lower_fdtbl.allocated_size {
-                    let target = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
-                    self.lower_fdtbl.resize(target)?;
+                    let Some(target) = slot.checked_add(1) else {
+                        return Err((Error::new(EMFILE), file));
+                    };
+                    if let Err(err) = self.lower_fdtbl.resize(target) {
+                        return Err((err, file));
+                    }
                 }
                 let handle = FileHandle::from(slot);
-                let inserted = self.insert_file(handle, file).ok_or(Error::new(EMFILE))?;
+                let inserted = self
+                    .insert_file(handle, file)
+                    .expect("lower_fdtbl resize guaranteed free slot");
                 if cloexec {
                     self.cloexec_fds.insert(slot);
                 }
                 return Ok(inserted);
             }
-            slot = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
+            let Some(next) = slot.checked_add(1) else {
+                return Err((Error::new(EMFILE), file));
+            };
+            slot = next;
         }
-        Err(Error::new(EMFILE))
+        Err((Error::new(EMFILE), file))
     }
 
     /// Returns whether `FD_CLOEXEC` is set on descriptor `i`.
@@ -1377,12 +1389,15 @@ impl RadixFdTbl {
         }
 
         while max_index >= self.capacity() {
-            let old_root = self.root.take().unwrap();
-            let mut new_branch = Node::empty_branch();
-            if let Node::Branch(ref mut children) = new_branch {
+            // Allocate the replacement branch before taking `self.root` so an
+            // allocation failure leaves all existing descriptors intact.
+            let mut new_root =
+                FrameAllocated::try_new(Node::empty_branch()).ok_or(Error::new(ENOMEM))?;
+            let old_root = self.root.take().expect("root initialized above");
+            if let Node::Branch(ref mut children) = *new_root {
                 children[0] = Some(old_root);
             }
-            self.root = Some(FrameAllocated::try_new(new_branch).ok_or(Error::new(ENOMEM))?);
+            self.root = Some(new_root);
             self.levels += 1;
         }
 

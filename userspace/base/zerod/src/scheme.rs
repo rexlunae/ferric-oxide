@@ -1,3 +1,4 @@
+use ferric_abi::new_fd::NOOP_SEEK;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::FpathWriter;
@@ -28,7 +29,7 @@ impl SchemeSync for ZeroScheme {
         }
         Ok(OpenResult::ThisScheme {
             number: 0,
-            flags: NewFdFlags::empty(),
+            flags: NewFdFlags::from_bits_retain(NOOP_SEEK),
         })
     }
     fn read(

@@ -33,10 +33,10 @@ use crate::{
         error::Error,
         exit_this_context, file_op_generic, file_op_generic_ext,
         flag::{MapFlags, FUTEX_WAKE, F_SETFL},
-        fs::duplicate_file,
+        fs::{duplicate_file, file_description, lseek_description, release_description},
         funmap, futex,
         futex::futex_wait_deadline,
-        lseek, mprotect, nanosleep, sched_yield, sys_read, sys_write,
+        mprotect, nanosleep, sched_yield, sys_read, sys_write,
         usercopy::{UserSlice, UserSliceRo, UserSliceWo},
     },
     time,
@@ -224,14 +224,13 @@ fn dispatch_inner(
 }
 
 fn descriptor_is_positioned(fd: FileHandle, token: &mut CleanLockToken) -> LinuxResult<bool> {
-    let file = {
-        let current_lock = context::current();
-        let mut current = current_lock.read(token.token());
-        let (context, mut subtoken) = current.token_split();
-        context.get_file(fd, &mut subtoken)
-    }
-    .ok_or(LinuxErrno::EBADF)?;
-    let desc = file.description.read(token.token());
+    let current_lock = context::current();
+    let mut current = current_lock.read(token.token());
+    let (context, mut subtoken) = current.token_split();
+    let mut files_guard = context.files.read(subtoken.token());
+    let (files, mut desc_token) = files_guard.token_split();
+    let file = files.get_file(fd).ok_or(LinuxErrno::EBADF)?;
+    let desc = file.description.read(desc_token.token());
     Ok(desc.internal_flags.contains(InternalFlags::POSITIONED))
 }
 
@@ -242,10 +241,17 @@ fn linux_lseek(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let whence = SeekWhence::from_raw(whence_raw).ok_or(LinuxErrno::EINVAL)?;
-    if !descriptor_is_positioned(fd, token)? {
-        return Err(LinuxErrno::ESPIPE);
-    }
-    lseek(fd, offset, whence as usize, token).map_err(map_err)
+    let description = file_description(fd, token).map_err(map_err)?;
+    let flags = description.read(token.token()).internal_flags;
+    let res = if flags.contains(InternalFlags::POSITIONED) {
+        lseek_description(&description, offset, whence as usize, token).map_err(map_err)
+    } else if flags.contains(InternalFlags::NOOP_SEEK) {
+        Ok(0)
+    } else {
+        Err(LinuxErrno::ESPIPE)
+    };
+    release_description(description, token);
+    res
 }
 
 fn read_iovec(iov_base: usize, index: usize) -> LinuxResult<(usize, usize)> {
@@ -385,14 +391,20 @@ fn linux_dup_min(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let new_file = duplicate_file(old, UserSlice::empty(), token).map_err(map_err)?;
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (context, mut subtoken) = current.token_split();
-    let mut files = context.files.write(subtoken.token());
-    files
-        .insert_file_at_least(min_fd, new_file, cloexec)
-        .map(FileHandle::into)
-        .map_err(map_err)
+    let res = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut subtoken) = current.token_split();
+        let mut files = context.files.write(subtoken.token());
+        files.insert_file_at_least(min_fd, new_file, cloexec)
+    };
+    match res {
+        Ok(handle) => Ok(handle.into()),
+        Err((err, uninserted)) => {
+            let _ = uninserted.close(token);
+            Err(map_err(err))
+        }
+    }
 }
 
 fn linux_dup2(
@@ -409,7 +421,7 @@ fn linux_dup2(
         let current_lock = context::current();
         let mut current = current_lock.read(token.token());
         let (context, mut subtoken) = current.token_split();
-        if context.get_file(old, &mut subtoken).is_none() {
+        if context.files.read(subtoken.token()).get_file(old).is_none() {
             return Err(LinuxErrno::EBADF);
         }
         return Ok(new.into());
@@ -452,38 +464,35 @@ fn linux_fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToke
             Ok(0)
         }
         FcntlCmd::GetFl => {
-            let file = {
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut subtoken) = current.token_split();
-                context.get_file(fd, &mut subtoken)
-            }
-            .ok_or(LinuxErrno::EBADF)?;
-            let redox_flags = file.description.read(token.token()).flags;
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            let mut files_guard = context.files.read(subtoken.token());
+            let (files, mut desc_token) = files_guard.token_split();
+            let file = files.get_file(fd).ok_or(LinuxErrno::EBADF)?;
+            let redox_flags = file.description.read(desc_token.token()).flags;
             Ok(redox_status_flags_to_linux(redox_flags) as usize)
         }
         FcntlCmd::SetFl => {
-            let file = {
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut subtoken) = current.token_split();
-                context.get_file(fd, &mut subtoken)
-            }
-            .ok_or(LinuxErrno::EBADF)?;
-            let (scheme, number, new_redox_flags) = {
-                let desc = file.description.read(token.token());
-                let updated = apply_linux_setfl_to_redox(desc.flags, arg as u32);
-                (
-                    desc.scheme_ref.upgrade().map_err(map_err)?,
-                    desc.number,
-                    updated,
-                )
-            };
-            scheme
-                .fcntl(number, F_SETFL, new_redox_flags as usize, token)
-                .map_err(map_err)?;
-            file.description.write(token.token()).flags = new_redox_flags;
-            Ok(0)
+            let description = file_description(fd, token).map_err(map_err)?;
+            let res = (|| {
+                let (scheme, number, new_redox_flags) = {
+                    let desc = description.read(token.token());
+                    let updated = apply_linux_setfl_to_redox(desc.flags, arg as u32);
+                    (
+                        desc.scheme_ref.upgrade().map_err(map_err)?,
+                        desc.number,
+                        updated,
+                    )
+                };
+                scheme
+                    .fcntl(number, F_SETFL, new_redox_flags as usize, token)
+                    .map_err(map_err)?;
+                description.write(token.token()).flags = new_redox_flags;
+                Ok(0)
+            })();
+            release_description(description, token);
+            res
         }
     }
 }

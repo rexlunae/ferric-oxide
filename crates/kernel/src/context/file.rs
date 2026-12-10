@@ -10,7 +10,7 @@ use crate::{
     syscall::error::Result,
 };
 use alloc::sync::{Arc, Weak};
-use ferric_abi::new_fd::APPENDS;
+use ferric_abi::new_fd::{APPENDS, NOOP_SEEK};
 use syscall::{schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, O_APPEND, O_NONBLOCK};
 
 pub type LockedFileDescription = RwLock<L6, FileDescription>;
@@ -78,6 +78,9 @@ bitflags::bitflags! {
         /// The scheme writes `O_APPEND` writes at the end of the file and reports that end
         /// through `fsize` ([`ferric_abi::new_fd::APPENDS`]).
         const APPENDS = 1 << 2;
+        /// Non-positioned description where Linux `lseek` succeeds returning `0`
+        /// ([`ferric_abi::new_fd::NOOP_SEEK`], e.g. `/dev/null` and `/dev/zero`).
+        const NOOP_SEEK = 1 << 3;
     }
 }
 impl FileDescription {
@@ -98,12 +101,13 @@ impl InternalFlags {
     /// is set.
     pub fn from_extra0(fl: u8) -> Option<Self> {
         let positioned = NewFdFlags::POSITIONED.bits();
-        if fl & !(positioned | APPENDS) != 0 {
+        if fl & !(positioned | APPENDS | NOOP_SEEK) != 0 {
             return None;
         }
         let mut flags = Self::empty();
         flags.set(Self::POSITIONED, fl & positioned != 0);
         flags.set(Self::APPENDS, fl & APPENDS != 0);
+        flags.set(Self::NOOP_SEEK, fl & NOOP_SEEK != 0);
         Some(flags)
     }
 }
