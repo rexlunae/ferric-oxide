@@ -40,11 +40,14 @@ use crate::{
         dup2,
         error::{Error, ENOSYS, EOPNOTSUPP},
         exit_this_context,
-        flag::{MapFlags, FUTEX_WAKE, F_SETFL, O_NONBLOCK as REDOX_O_NONBLOCK, O_RDONLY, O_WRONLY},
+        flag::{
+            MapFlags, MremapFlags, FUTEX_WAKE, F_SETFL, O_ACCMODE, O_NONBLOCK as REDOX_O_NONBLOCK,
+            O_RDONLY, O_STAT, O_WRONLY,
+        },
         fs::{duplicate_file, file_description, lseek_description, release_description},
         funmap, futex,
         futex::futex_wait_deadline,
-        mprotect, nanosleep, sched_yield, sys_read, sys_write,
+        mprotect, mremap, nanosleep, sched_yield, sys_read, sys_write,
         usercopy::{UserSlice, UserSliceRo, UserSliceWo},
     },
     time,
@@ -714,6 +717,17 @@ fn linux_mmap(
         let desc = file_description(fh, token).map_err(map_err)?;
         let (scheme, number, desc_flags) = {
             let d = desc.read(token.token());
+            let dflags = d.flags as usize;
+            if dflags & O_STAT != 0 {
+                drop(d);
+                release_description(desc, token);
+                return Err(LinuxErrno::EBADF);
+            }
+            if (dflags & O_ACCMODE) == O_WRONLY {
+                drop(d);
+                release_description(desc, token);
+                return Err(LinuxErrno::EACCES);
+            }
             match d.scheme_ref.upgrade() {
                 Ok(s) => (s, d.number, d.flags),
                 Err(err) => {
@@ -733,22 +747,26 @@ fn linux_mmap(
                 // Schemes such as `ramfs` do not implement `mmap_prep` on
                 // regular files; materialize a private copy-on-write snapshot
                 // into anonymous pages and apply the requested protection.
-                let mut anon_flags =
-                    MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
-                if redox_flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
-                    anon_flags |= MapFlags::MAP_FIXED_NOREPLACE;
-                } else if redox_flags.contains(MapFlags::MAP_FIXED) {
-                    anon_flags |= MapFlags::MAP_FIXED;
-                }
-                let anon_map = Map {
+                //
+                // Always stage into a fresh non-fixed mapping first when
+                // `MAP_FIXED` / `MAP_FIXED_NOREPLACE` is requested so a failed
+                // read or permission error never destroys an existing mapping
+                // at `addr`.
+                let is_fixed = redox_flags.contains(MapFlags::MAP_FIXED);
+                let is_fixed_noreplace = redox_flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
+                let stage_map = Map {
                     offset: 0,
                     size: aligned_len,
-                    flags: anon_flags,
-                    address: addr,
+                    flags: MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+                    address: if is_fixed || is_fixed_noreplace {
+                        0
+                    } else {
+                        addr
+                    },
                 };
-                let mapped = match MemoryScheme::fmap_anonymous(
+                let staged = match MemoryScheme::fmap_anonymous(
                     &addrspace,
-                    &anon_map,
+                    &stage_map,
                     false,
                     MemoryType::Writeback,
                     token,
@@ -759,7 +777,9 @@ fn linux_mmap(
                         return Err(map_err(e));
                     }
                 };
-                let populate_res = (|| -> LinuxResult<()> {
+                let req_prot = translate_prot(prot_raw);
+                let populate_res = (|| -> LinuxResult<usize> {
+                    let req_prot = req_prot?;
                     let mut kbuf = vec![0u8; PAGE_SIZE];
                     let mut copied = 0usize;
                     while copied < aligned_len {
@@ -774,23 +794,38 @@ fn linux_mmap(
                         if n == 0 {
                             break;
                         }
-                        let dst_addr = mapped.checked_add(copied).ok_or(LinuxErrno::EFAULT)?;
+                        let dst_addr = staged.checked_add(copied).ok_or(LinuxErrno::EFAULT)?;
                         let dst = UserSlice::wo(dst_addr, n).map_err(map_err)?;
                         let src = kbuf.get(..n).ok_or(LinuxErrno::EINVAL)?;
                         dst.copy_from_slice(src).map_err(map_err)?;
                         copied = copied.saturating_add(n);
                     }
-                    let req_prot = translate_prot(prot_raw)?;
                     if req_prot != (MapFlags::PROT_READ | MapFlags::PROT_WRITE) {
-                        mprotect(mapped, aligned_len, req_prot, token).map_err(map_err)?;
+                        mprotect(staged, aligned_len, req_prot, token).map_err(map_err)?;
                     }
-                    Ok(())
+                    if is_fixed_noreplace {
+                        let mflags = MremapFlags::FIXED.bits() | req_prot.bits();
+                        return mremap(staged, aligned_len, addr, aligned_len, mflags, token)
+                            .map_err(|e| {
+                                if e.errno == syscall::EBUSY {
+                                    LinuxErrno::EEXIST
+                                } else {
+                                    map_err(e)
+                                }
+                            });
+                    }
+                    if is_fixed {
+                        let mflags = MremapFlags::FIXED_REPLACE.bits() | req_prot.bits();
+                        return mremap(staged, aligned_len, addr, aligned_len, mflags, token)
+                            .map_err(map_err);
+                    }
+                    Ok(staged)
                 })();
                 release_description(desc, token);
                 match populate_res {
-                    Ok(()) => Ok(mapped),
+                    Ok(final_addr) => Ok(final_addr),
                     Err(e) => {
-                        let _ = funmap(mapped, aligned_len, token);
+                        let _ = funmap(staged, aligned_len, token);
                         Err(e)
                     }
                 }

@@ -841,6 +841,10 @@ pub struct FdTbl {
     /// Per-descriptor `FD_CLOEXEC` flags tracked for `Abi::Linux` contexts.
     #[cfg(feature = "linux_abi")]
     cloexec_fds: BTreeSet<usize>,
+    /// Lower descriptor slots currently reserved by in-flight Linux `openat`
+    /// calls so table-full (`EMFILE`) is detected before mutating a scheme.
+    #[cfg(feature = "linux_abi")]
+    reserved_lower_slots: BTreeSet<usize>,
 }
 
 pub type LockedFdTbl = RwLock<L5, FdTbl>;
@@ -853,16 +857,26 @@ impl FdTbl {
             active_count: 0,
             #[cfg(feature = "linux_abi")]
             cloexec_fds: BTreeSet::new(),
+            #[cfg(feature = "linux_abi")]
+            reserved_lower_slots: BTreeSet::new(),
         }
     }
 
     pub fn try_clone(&self) -> Result<Self> {
+        #[cfg(feature = "linux_abi")]
+        let cloned_active = self
+            .active_count
+            .saturating_sub(self.reserved_lower_slots.len());
+        #[cfg(not(feature = "linux_abi"))]
+        let cloned_active = self.active_count;
         Ok(Self {
             lower_fdtbl: self.lower_fdtbl.try_clone()?,
             upper_fdtbl: self.upper_fdtbl.try_clone()?,
-            active_count: self.active_count,
+            active_count: cloned_active,
             #[cfg(feature = "linux_abi")]
             cloexec_fds: self.cloexec_fds.clone(),
+            #[cfg(feature = "linux_abi")]
+            reserved_lower_slots: BTreeSet::new(),
         })
     }
 
@@ -969,7 +983,7 @@ impl FdTbl {
         }
         let mut slot = min_fd;
         while slot < super::CONTEXT_MAX_FILES {
-            if !self.lower_fdtbl.is_occupied(slot) {
+            if !self.lower_fdtbl.is_occupied(slot) && !self.reserved_lower_slots.contains(&slot) {
                 if slot >= self.lower_fdtbl.allocated_size {
                     let Some(target) = slot.checked_add(1) else {
                         return Err((Error::new(EMFILE), file));
@@ -993,6 +1007,68 @@ impl FdTbl {
             slot = next;
         }
         Err((Error::new(EMFILE), file))
+    }
+
+    /// Reserves the lowest free lower-table slot at or above `min_fd` before
+    /// invoking a scheme `openat` that may mutate the filesystem (`O_CREAT` /
+    /// `O_TRUNC`). Must be paired with either [`Self::commit_reserved_lower_slot`]
+    /// or [`Self::cancel_reserved_lower_slot`].
+    #[cfg(feature = "linux_abi")]
+    pub fn reserve_lower_slot(&mut self, min_fd: usize) -> Result<FileHandle> {
+        if min_fd >= super::CONTEXT_MAX_FILES || self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err(Error::new(EMFILE));
+        }
+        let mut slot = min_fd;
+        while slot < super::CONTEXT_MAX_FILES {
+            if !self.lower_fdtbl.is_occupied(slot) && !self.reserved_lower_slots.contains(&slot) {
+                if slot >= self.lower_fdtbl.allocated_size {
+                    let target = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
+                    self.lower_fdtbl.resize(target)?;
+                }
+                self.reserved_lower_slots.insert(slot);
+                self.active_count = self.active_count.saturating_add(1);
+                return Ok(FileHandle::from(slot));
+            }
+            slot = slot.checked_add(1).ok_or(Error::new(EMFILE))?;
+        }
+        Err(Error::new(EMFILE))
+    }
+
+    /// Installs `file` into a slot previously returned by
+    /// [`Self::reserve_lower_slot`].
+    #[cfg(feature = "linux_abi")]
+    pub fn commit_reserved_lower_slot(
+        &mut self,
+        handle: FileHandle,
+        file: FileDescriptor,
+        cloexec: bool,
+    ) -> core::result::Result<FileHandle, (Error, FileDescriptor)> {
+        let slot = handle.get();
+        if !self.reserved_lower_slots.remove(&slot) {
+            return Err((Error::new(EBADF), file));
+        }
+        // `active_count` was already incremented during reservation and
+        // `lower_fdtbl` was already resized to fit `slot`.
+        let old = self
+            .lower_fdtbl
+            .insert(slot, file)
+            .expect("reserved slot fits in lower_fdtbl");
+        debug_assert!(old.is_none());
+        if cloexec {
+            self.cloexec_fds.insert(slot);
+        } else {
+            self.cloexec_fds.remove(&slot);
+        }
+        Ok(handle)
+    }
+
+    /// Releases a slot previously returned by [`Self::reserve_lower_slot`]
+    /// after a failed open.
+    #[cfg(feature = "linux_abi")]
+    pub fn cancel_reserved_lower_slot(&mut self, handle: FileHandle) {
+        if self.reserved_lower_slots.remove(&handle.get()) {
+            self.active_count = self.active_count.saturating_sub(1);
+        }
     }
 
     /// Allocates the lowest unused descriptor in the upper file table

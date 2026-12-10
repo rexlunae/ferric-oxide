@@ -152,6 +152,18 @@ impl Handle {
         }
     }
 
+    /// The inode of a handle opened for reading.
+    ///
+    /// # Errors
+    /// `EBADF` for a handle not opened for reading (such as `O_STAT` / `O_PATH`
+    /// or `O_WRONLY`), `EBADFD` for one that is not an inode.
+    fn as_readable_inode(&self) -> Result<usize> {
+        match *self {
+            Self::Inode(inode, access) => access.check(Direction::Read).map(|()| inode),
+            _ => Err(Error::new(EBADFD)),
+        }
+    }
+
     /// The inode of a handle opened for writing.
     ///
     /// # Errors
@@ -871,7 +883,7 @@ impl SchemeSync for Scheme<'_> {
         let Ok(offset) = usize::try_from(opaque_offset) else {
             return Ok(buf);
         };
-        let inode = self.handles.get(fd)?.as_inode()?;
+        let inode = self.handles.get(fd)?.as_readable_inode()?;
         let file = self
             .filesystem
             .files
@@ -883,12 +895,19 @@ impl SchemeSync for Scheme<'_> {
         };
 
         for (i, (dent_name, Inode(dent_inode))) in dir.iter().enumerate().skip(offset) {
-            buf.entry(DirEntry {
+            if let Err(err) = buf.entry(DirEntry {
                 inode: *dent_inode as u64,
                 name: dent_name,
                 kind: DirentKind::Unspecified,
                 next_opaque_id: i as u64 + 1,
-            })?;
+            }) {
+                if err.errno == EINVAL && i > offset {
+                    // Return the already-packed entries when the buffer fills;
+                    // callers resume from the last entry's `next_opaque_id`.
+                    break;
+                }
+                return Err(err);
+            }
         }
         Ok(buf)
     }

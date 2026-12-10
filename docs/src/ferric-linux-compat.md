@@ -214,10 +214,11 @@ rules.
       `stat`/`lstat`/`newfstatat` (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`),
       `statx`, `access`/`faccessat`/`faccessat2`, `getcwd`, `chdir`, `fchdir`,
       `getdents64`, `readlink`/`readlinkat`, `mkdir`/`mkdirat`,
-      `unlink`/`rmdir`/`unlinkat`, `rename`/`renameat`/`renameat2`
-      (`RENAME_NOREPLACE`), `truncate`/`ftruncate`.
+      `unlink`/`rmdir`/`unlinkat`, `rename`/`renameat`/`renameat2` (`flags = 0`;
+      unsupported flags return `-EINVAL`), `truncate`/`ftruncate`.
     - Memory, TLS, sync, and identity: `brk`, `mmap` (anonymous and
-      file-backed), `mremap`, `munmap`, `mprotect`, `arch_prctl`, `futex`
+      file-backed), `mremap` (shrink/move and private anonymous growth),
+      `munmap`, `mprotect`, `arch_prctl`, `futex`
       (with relative-to-monotonic timeout conversion), clocks/sleep, identity,
       `umask`, `uname`, `getrandom`, and `exit`/`exit_group` (with
       `clear_child_tid` cleanup on all exit paths).

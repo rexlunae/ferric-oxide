@@ -90,10 +90,12 @@ impl<'a> Iterator for DirentIter<'a> {
             return None;
         }
         let header = unsafe { &*(self.0.as_ptr().cast::<DirentHeader>()) };
-        if self.0.len() < usize::from(header.record_len) {
+        let record_len = usize::from(header.record_len);
+        if record_len <= size_of::<DirentHeader>() || self.0.len() < record_len {
+            self.0 = &[];
             return Some(Err(Invalid));
         }
-        let (this, remaining) = self.0.split_at(usize::from(header.record_len));
+        let (this, remaining) = self.0.split_at(record_len);
         self.0 = remaining;
 
         let name_and_nul = &this[size_of::<DirentHeader>()..];

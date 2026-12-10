@@ -18,14 +18,17 @@ use ferric_linux_abi::{
     types::{
         encode_linux_dirent64, linux_open_flags_to_redox, Statx, StatxTimestamp, AT_EACCESS,
         AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_OK, MREMAP_DONTUNMAP,
-        MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_PATH, O_RDONLY, O_TRUNC,
-        RENAME_NOREPLACE, R_OK, STATX_BASIC_STATS, W_OK, X_OK,
+        MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_PATH, O_RDONLY, O_TRUNC, R_OK,
+        STATX_BASIC_STATS, W_OK, X_OK,
     },
 };
 use syscall::{
     data::{Map, Stat},
-    dirent::{DirentHeader, DirentIter},
-    flag::{MapFlags, MremapFlags, MODE_DIR, MODE_PERM, MODE_TYPE},
+    dirent::DirentHeader,
+    flag::{
+        MapFlags, MremapFlags, MODE_DIR, MODE_PERM, MODE_TYPE, O_ACCMODE as REDOX_O_ACCMODE,
+        O_WRONLY as REDOX_O_WRONLY,
+    },
     EACCES, EBADF, ENOSYS, EOPNOTSUPP, EXDEV, O_CREAT as REDOX_O_CREAT,
     O_DIRECTORY as REDOX_O_DIRECTORY, O_EXCL as REDOX_O_EXCL, O_NOFOLLOW as REDOX_O_NOFOLLOW,
     O_RDONLY as REDOX_O_RDONLY, O_STAT as REDOX_O_STAT, O_SYMLINK as REDOX_O_SYMLINK,
@@ -35,7 +38,7 @@ use crate::{
     context::{
         self,
         file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
-        memory::AddrSpace,
+        memory::{AddrSpace, Provider},
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
     scheme::{
@@ -306,6 +309,171 @@ fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Op
     }
 }
 
+/// Reads the raw Redox `fpath` of an already-open description.
+fn raw_fpath_of(desc: &Arc<LockedFileDescription>, token: &mut CleanLockToken) -> Option<String> {
+    let mut fbuf = vec![0u8; PATH_MAX];
+    let flen = {
+        let (scheme_res, num) = {
+            let d = desc.read(token.token());
+            (d.scheme_ref.upgrade(), d.number)
+        };
+        match scheme_res {
+            Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
+            Err(_) => 0,
+        }
+    };
+    let s = fbuf
+        .get(..flen)
+        .and_then(|b| core::str::from_utf8(b).ok())?
+        .trim_end_matches('\0');
+    if s.is_empty() {
+        None
+    } else {
+        Some(String::from(s))
+    }
+}
+
+/// Returns the live Linux working directory path by querying `cwd_fd`'s
+/// current `fpath` (so renames of the working directory are immediately
+/// reflected), falling back to the cached path only when `cwd_fd` is absent.
+fn live_cwd_path(
+    cwd_fd_opt: Option<FileHandle>,
+    cached_cwd: &str,
+    token: &mut CleanLockToken,
+) -> String {
+    if let Some(cwd_fd) = cwd_fd_opt
+        && let Ok(cwd_desc) = file_description(cwd_fd, token)
+    {
+        let live = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
+        release_description(cwd_desc, token);
+        if let Some(path) = live {
+            return path;
+        }
+    }
+    if cached_cwd.is_empty() {
+        String::from("/")
+    } else {
+        String::from(cached_cwd)
+    }
+}
+
+/// Splits a raw POSIX path into `(parent_dir, leaf_name, had_trailing_slash)`
+/// without collapsing `..` lexically or discarding trailing-slash constraints.
+fn split_parent_leaf_raw(raw_path: &str) -> LinuxResult<(&str, &str, bool)> {
+    if raw_path.is_empty() {
+        return Err(LinuxErrno::ENOENT);
+    }
+    let had_trailing_slash = raw_path.ends_with('/');
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        // Root `/` itself cannot be unlinked or renamed.
+        return Err(LinuxErrno::EBUSY);
+    }
+    let (parent_raw, leaf) = match trimmed.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some((p, name)) => (p, name),
+        None => (".", trimmed),
+    };
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return Err(LinuxErrno::EINVAL);
+    }
+    Ok((parent_raw, leaf, had_trailing_slash))
+}
+
+/// Walks a directory path component-by-component in filesystem order whenever
+/// `..` is present so symlinks and missing/non-directory intermediate segments
+/// follow Linux semantics rather than lexical collapse.
+fn resolve_dir_components(
+    start_dirfd: i32,
+    raw_dir: &str,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Arc<LockedFileDescription>> {
+    if !raw_dir.contains("..") {
+        if raw_dir == "." {
+            if start_dirfd == AT_FDCWD {
+                let (_, cwd_fd_opt, _, _, _) = current_ns_cwd(token);
+                if let Some(cwd_fd) = cwd_fd_opt
+                    && let Ok(cwd_desc) = file_description(cwd_fd, token)
+                {
+                    return Ok(cwd_desc);
+                }
+            } else {
+                let fh = usize::try_from(start_dirfd).map_err(|_| LinuxErrno::EBADF)?;
+                return file_description(FileHandle::from(fh), token).map_err(map_err);
+            }
+        }
+        return open_linux_description(
+            start_dirfd,
+            raw_dir,
+            REDOX_O_STAT | REDOX_O_DIRECTORY,
+            0,
+            token,
+        );
+    }
+
+    let mut cur_desc = if raw_dir.starts_with('/') {
+        open_linux_description(AT_FDCWD, "/", REDOX_O_STAT | REDOX_O_DIRECTORY, 0, token)?
+    } else if start_dirfd == AT_FDCWD {
+        let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
+        if let Some(cwd_fd) = cwd_fd_opt
+            && let Ok(cwd_desc) = file_description(cwd_fd, token)
+        {
+            cwd_desc
+        } else {
+            open_linux_description(
+                AT_FDCWD,
+                &cached_cwd,
+                REDOX_O_STAT | REDOX_O_DIRECTORY,
+                0,
+                token,
+            )?
+        }
+    } else {
+        let fh = usize::try_from(start_dirfd).map_err(|_| LinuxErrno::EBADF)?;
+        file_description(FileHandle::from(fh), token).map_err(map_err)?
+    };
+
+    for comp in raw_dir.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        let cur_linux = raw_fpath_of(&cur_desc, token)
+            .map(|s| redox_fpath_to_linux(&s))
+            .unwrap_or_else(|| String::from("/"));
+        let next_abs = if comp == ".." {
+            match cur_linux.rsplit_once('/') {
+                Some(("", _)) | None => String::from("/"),
+                Some((p, _)) => String::from(p),
+            }
+        } else if cur_linux == "/" {
+            format!("/{comp}")
+        } else {
+            format!("{cur_linux}/{comp}")
+        };
+        release_description(cur_desc, token);
+        cur_desc = open_linux_description(
+            AT_FDCWD,
+            &next_abs,
+            REDOX_O_STAT | REDOX_O_DIRECTORY,
+            0,
+            token,
+        )?;
+        let st = match stat_from_description(&cur_desc, token) {
+            Ok(s) => s,
+            Err(err) => {
+                release_description(cur_desc, token);
+                return Err(err);
+            }
+        };
+        if (st.st_mode & MODE_TYPE) != MODE_DIR {
+            release_description(cur_desc, token);
+            return Err(LinuxErrno::ENOTDIR);
+        }
+    }
+
+    Ok(cur_desc)
+}
+
 /// Resolves and opens `(dirfd, raw_path)` with the given Redox open flags,
 /// following cross-scheme symlinks up to `SYMLOOP_MAX`.
 fn open_linux_description(
@@ -319,7 +487,69 @@ fn open_linux_description(
         return Err(LinuxErrno::ENOENT);
     }
 
-    let (ns_fd_opt, cwd_fd_opt, cwd_path, root_prefix, _umask) = current_ns_cwd(token);
+    let (ns_fd_opt, cwd_fd_opt, cached_cwd, root_prefix, _umask) = current_ns_cwd(token);
+    let has_dotdot = raw_path.contains("..");
+    let had_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
+    let eff_flags = if had_trailing_slash && (redox_flags & REDOX_O_SYMLINK) == 0 {
+        redox_flags | REDOX_O_DIRECTORY
+    } else {
+        redox_flags
+    };
+
+    // If the path contains `..` segments, walk the parent directory in real
+    // filesystem order before opening the final component so symlink+`..` and
+    // missing intermediate directories are never collapsed lexically.
+    if has_dotdot && split_explicit_scheme(raw_path).is_none() {
+        let trimmed = raw_path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return open_absolute_with_ctx(
+                ns_fd_opt,
+                &root_prefix,
+                "/",
+                eff_flags,
+                redox_fcntl_flags,
+                token,
+            );
+        }
+        let (parent_raw, leaf) = match trimmed.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((p, name)) => (p, name),
+            None => (".", trimmed),
+        };
+        if leaf == "." || leaf == ".." {
+            let dir_desc = resolve_dir_components(dirfd_raw, trimmed, token)?;
+            let dir_linux = raw_fpath_of(&dir_desc, token)
+                .map(|s| redox_fpath_to_linux(&s))
+                .unwrap_or_else(|| String::from("/"));
+            release_description(dir_desc, token);
+            return open_absolute_with_ctx(
+                ns_fd_opt,
+                &root_prefix,
+                &dir_linux,
+                eff_flags,
+                redox_fcntl_flags,
+                token,
+            );
+        }
+        let parent_desc = resolve_dir_components(dirfd_raw, parent_raw, token)?;
+        let parent_linux = raw_fpath_of(&parent_desc, token)
+            .map(|s| redox_fpath_to_linux(&s))
+            .unwrap_or_else(|| String::from("/"));
+        release_description(parent_desc, token);
+        let target_abs = if parent_linux == "/" {
+            format!("/{leaf}")
+        } else {
+            format!("{parent_linux}/{leaf}")
+        };
+        return open_absolute_with_ctx(
+            ns_fd_opt,
+            &root_prefix,
+            &target_abs,
+            eff_flags,
+            redox_fcntl_flags,
+            token,
+        );
+    }
 
     // Relative path with an explicit dirfd (not AT_FDCWD): attempt directly on
     // dirfd first; fall back to scheme-root resolution on EXDEV (cross-scheme
@@ -328,7 +558,7 @@ fn open_linux_description(
     if !raw_path.starts_with('/') && dirfd_raw != AT_FDCWD {
         let dir_fh = usize::try_from(dirfd_raw).map_err(|_| LinuxErrno::EBADF)?;
         let base_desc = file_description(FileHandle::from(dir_fh), token).map_err(map_err)?;
-        let res = open_on_desc(&base_desc, raw_path, redox_flags, redox_fcntl_flags, token);
+        let res = open_on_desc(&base_desc, raw_path, eff_flags, redox_fcntl_flags, token);
         match res {
             Ok(desc) => {
                 release_description(base_desc, token);
@@ -338,31 +568,19 @@ fn open_linux_description(
                 let target = resolve_exdev_target(&base_desc, raw_path, token);
                 release_description(base_desc, token);
                 let next_path = target?;
-                return open_absolute_resolved(&next_path, redox_flags, redox_fcntl_flags, token);
+                return open_absolute_resolved(&next_path, eff_flags, redox_fcntl_flags, token);
             }
             Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
-                let mut fbuf = vec![0u8; PATH_MAX];
-                let flen = {
-                    let (scheme_res, num) = {
-                        let d = base_desc.read(token.token());
-                        (d.scheme_ref.upgrade(), d.number)
-                    };
-                    match scheme_res {
-                        Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
-                        Err(_) => 0,
-                    }
-                };
+                let base_str_opt = raw_fpath_of(&base_desc, token);
                 release_description(base_desc, token);
-                if let Some(base_str) = fbuf.get(..flen).and_then(|b| core::str::from_utf8(b).ok())
-                    && !base_str.is_empty()
-                {
-                    let base_linux = redox_fpath_to_linux(base_str);
+                if let Some(base_str) = base_str_opt {
+                    let base_linux = redox_fpath_to_linux(&base_str);
                     let abs = normalize_posix_path(&base_linux, raw_path);
                     return open_absolute_with_ctx(
                         ns_fd_opt,
                         &root_prefix,
                         &abs,
-                        redox_flags,
+                        eff_flags,
                         redox_fcntl_flags,
                         token,
                     );
@@ -377,13 +595,13 @@ fn open_linux_description(
     }
 
     // Relative path with AT_FDCWD: try cwd_fd directly if present, falling back
-    // to scheme-root resolution when the scheme restricts openat to its root
-    // inode (such as ramfs).
+    // to scheme-root resolution using the LIVE `cwd_fd` path when the scheme
+    // restricts openat to its root inode (such as ramfs).
     if !raw_path.starts_with('/') {
         if let Some(cwd_fd) = cwd_fd_opt
             && let Ok(cwd_desc) = file_description(cwd_fd, token)
         {
-            let res = open_on_desc(&cwd_desc, raw_path, redox_flags, redox_fcntl_flags, token);
+            let res = open_on_desc(&cwd_desc, raw_path, eff_flags, redox_fcntl_flags, token);
             match res {
                 Ok(desc) => {
                     release_description(cwd_desc, token);
@@ -393,15 +611,21 @@ fn open_linux_description(
                     let target = resolve_exdev_target(&cwd_desc, raw_path, token);
                     release_description(cwd_desc, token);
                     let next_path = target?;
-                    return open_absolute_resolved(
-                        &next_path,
-                        redox_flags,
+                    return open_absolute_resolved(&next_path, eff_flags, redox_fcntl_flags, token);
+                }
+                Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
+                    let live = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
+                    release_description(cwd_desc, token);
+                    let base = live.unwrap_or(cached_cwd);
+                    let abs = normalize_posix_path(&base, raw_path);
+                    return open_absolute_with_ctx(
+                        ns_fd_opt,
+                        &root_prefix,
+                        &abs,
+                        eff_flags,
                         redox_fcntl_flags,
                         token,
                     );
-                }
-                Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
-                    release_description(cwd_desc, token);
                 }
                 Err(err) => {
                     release_description(cwd_desc, token);
@@ -409,12 +633,12 @@ fn open_linux_description(
                 }
             }
         }
-        let abs = normalize_posix_path(&cwd_path, raw_path);
+        let abs = normalize_posix_path(&cached_cwd, raw_path);
         return open_absolute_with_ctx(
             ns_fd_opt,
             &root_prefix,
             &abs,
-            redox_flags,
+            eff_flags,
             redox_fcntl_flags,
             token,
         );
@@ -426,7 +650,7 @@ fn open_linux_description(
             ns_fd_opt,
             &root_prefix,
             raw_path,
-            redox_flags,
+            eff_flags,
             redox_fcntl_flags,
             token,
         );
@@ -436,7 +660,7 @@ fn open_linux_description(
         ns_fd_opt,
         &root_prefix,
         &abs,
-        redox_flags,
+        eff_flags,
         redox_fcntl_flags,
         token,
     )
@@ -520,28 +744,6 @@ fn open_absolute_with_ctx(
     Err(LinuxErrno::ELOOP)
 }
 
-fn install_lower_description(
-    description: Arc<LockedFileDescription>,
-    cloexec: bool,
-    token: &mut CleanLockToken,
-) -> LinuxResult {
-    let fd_obj = FileDescriptor { description };
-    let res = {
-        let current_lock = context::current();
-        let mut current = current_lock.read(token.token());
-        let (context, mut subtoken) = current.token_split();
-        let mut files = context.files.write(subtoken.token());
-        files.insert_file_at_least(0, fd_obj, cloexec)
-    };
-    match res {
-        Ok(handle) => Ok(handle.into()),
-        Err((err, uninserted)) => {
-            let _ = uninserted.close(token);
-            Err(map_err(err))
-        }
-    }
-}
-
 /// Linux `openat(2)` (and `open(2)` on `x86_64` with `AT_FDCWD`).
 pub(super) fn linux_openat(
     arch: Arch,
@@ -555,6 +757,18 @@ pub(super) fn linux_openat(
     let umask = context::current().read(token.token()).linux.umask;
     let flags_u32 = flags_raw as u32;
     let tr = linux_open_flags_to_redox(arch, flags_u32, mode_raw as u32, umask);
+
+    // Reserve a lower descriptor slot BEFORE invoking the backing scheme so
+    // `O_CREAT` / `O_TRUNC` can never mutate the filesystem when the table is
+    // already full (`EMFILE`).
+    let reserved = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut subtoken) = current.token_split();
+        let mut files = context.files.write(subtoken.token());
+        files.reserve_lower_slot(0).map_err(map_err)?
+    };
+
     let mut desc_res = open_linux_description(
         dirfd_raw,
         &path,
@@ -579,8 +793,55 @@ pub(super) fn linux_openat(
             token,
         );
     }
-    let desc = desc_res?;
-    install_lower_description(desc, tr.cloexec, token)
+
+    let desc = match desc_res {
+        Ok(d) => d,
+        Err(err) => {
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            context
+                .files
+                .write(subtoken.token())
+                .cancel_reserved_lower_slot(reserved);
+            return Err(err);
+        }
+    };
+
+    // If `O_PATH` or `O_DIRECTORY` was combined with a trailing slash on a
+    // non-directory, verify directory type before exposing the fd.
+    if path.ends_with('/') && path != "/" && (flags_u32 & O_PATH) != 0 {
+        let is_dir = stat_from_description(&desc, token)
+            .map(|st| (st.st_mode & MODE_TYPE) == MODE_DIR)
+            .unwrap_or(false);
+        if !is_dir {
+            release_description(desc, token);
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            context
+                .files
+                .write(subtoken.token())
+                .cancel_reserved_lower_slot(reserved);
+            return Err(LinuxErrno::ENOTDIR);
+        }
+    }
+
+    let fd_obj = FileDescriptor { description: desc };
+    let commit = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut subtoken) = current.token_split();
+        let mut files = context.files.write(subtoken.token());
+        files.commit_reserved_lower_slot(reserved, fd_obj, tr.cloexec)
+    };
+    match commit {
+        Ok(handle) => Ok(handle.into()),
+        Err((err, uninserted)) => {
+            let _ = uninserted.close(token);
+            Err(map_err(err))
+        }
+    }
 }
 
 fn stat_from_description(
@@ -835,15 +1096,8 @@ pub(super) fn linux_getcwd(buf_ptr: usize, size: usize, token: &mut CleanLockTok
     if size == 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let cwd = {
-        let ctx_lock = context::current();
-        let guard = ctx_lock.read(token.token());
-        if guard.linux.cwd_path.is_empty() {
-            String::from("/")
-        } else {
-            guard.linux.cwd_path.clone()
-        }
-    };
+    let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
+    let cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token);
     let needed = cwd.len().checked_add(1).ok_or(LinuxErrno::ENAMETOOLONG)?;
     if size < needed {
         return Err(LinuxErrno::ERANGE);
@@ -918,16 +1172,13 @@ pub(super) fn linux_chdir(path_ptr: usize, token: &mut CleanLockToken) -> LinuxR
         release_description(desc, token);
         return Err(LinuxErrno::ENOTDIR);
     }
-    let old_cwd = {
-        let ctx_lock = context::current();
-        let guard = ctx_lock.read(token.token());
-        if guard.linux.cwd_path.is_empty() {
-            String::from("/")
-        } else {
-            guard.linux.cwd_path.clone()
-        }
-    };
-    let new_cwd = normalize_posix_path(&old_cwd, &path);
+    let new_cwd = raw_fpath_of(&desc, token)
+        .map(|s| redox_fpath_to_linux(&s))
+        .unwrap_or_else(|| {
+            let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
+            let old_cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token);
+            normalize_posix_path(&old_cwd, &path)
+        });
     replace_cwd_upper_fd(desc, new_cwd, token)
 }
 
@@ -945,21 +1196,8 @@ pub(super) fn linux_fchdir(fd: FileHandle, token: &mut CleanLockToken) -> LinuxR
         release_description(desc, token);
         return Err(LinuxErrno::ENOTDIR);
     }
-    let mut fpath_buf = vec![0u8; PATH_MAX];
-    let fpath_len = {
-        let (scheme, number) = {
-            let d = desc.read(token.token());
-            (d.scheme_ref.upgrade().map_err(map_err), d.number)
-        };
-        match scheme {
-            Ok(s) => s.fpath_kernel(number, &mut fpath_buf, token).unwrap_or(0),
-            Err(_) => 0,
-        }
-    };
-    let new_cwd = fpath_buf
-        .get(..fpath_len)
-        .and_then(|b| core::str::from_utf8(b).ok())
-        .map(redox_fpath_to_linux)
+    let new_cwd = raw_fpath_of(&desc, token)
+        .map(|s| redox_fpath_to_linux(&s))
         .unwrap_or_else(|| String::from("/"));
 
     // Clone the description reference for the upper cwd_fd slot and release
@@ -983,6 +1221,13 @@ pub(super) fn linux_getdents64(
     let desc = file_description(fd, token).map_err(map_err)?;
     let (scheme, number, start_opaque) = {
         let d = desc.read(token.token());
+        let dflags = d.flags as usize;
+        // Linux rejects `O_PATH` (`O_STAT`) and write-only handles with `EBADF`.
+        if dflags & REDOX_O_STAT != 0 || (dflags & REDOX_O_ACCMODE) == REDOX_O_WRONLY {
+            drop(d);
+            release_description(desc, token);
+            return Err(LinuxErrno::EBADF);
+        }
         match d.scheme_ref.upgrade() {
             Ok(s) => (s, d.number, d.offset),
             Err(err) => {
@@ -1018,28 +1263,49 @@ pub(super) fn linux_getdents64(
     let mut last_opaque = start_opaque;
     let mut saw_any = false;
 
+    // Parse untrusted scheme dirent replies with strict bounds checks (never
+    // panicking on malformed `record_len` values).
     let raw = kbuf.get(..n).unwrap_or(&[]);
-    for entry in DirentIter::new(raw) {
-        let Ok((hdr, name_bytes)) = entry else {
+    let hdr_size = size_of::<DirentHeader>();
+    let mut cur = 0usize;
+    while cur.saturating_add(hdr_size) <= raw.len() {
+        let Some(hdr_bytes) = raw.get(cur..cur.saturating_add(hdr_size)) else {
             break;
         };
-        saw_any = true;
-        // Strip trailing NUL that Redox DirentHeader payloads include.
-        let clean_name = name_bytes.strip_suffix(&[0]).unwrap_or(name_bytes);
-        let Some(avail) = out.get_mut(out_pos..) else {
-            break;
-        };
-        let Some(written) = encode_linux_dirent64(
-            hdr.inode,
-            hdr.next_opaque_id as i64,
-            hdr.kind,
-            clean_name,
-            avail,
+        let (Ok(ino_arr), Ok(next_arr), Ok(rlen_arr), Some(&kind)) = (
+            hdr_bytes.get(0..8).unwrap_or(&[]).try_into(),
+            hdr_bytes.get(8..16).unwrap_or(&[]).try_into(),
+            hdr_bytes.get(16..18).unwrap_or(&[]).try_into(),
+            hdr_bytes.get(18),
         ) else {
             break;
         };
+        let inode = u64::from_ne_bytes(ino_arr);
+        let next_opaque_id = u64::from_ne_bytes(next_arr);
+        let record_len = usize::from(u16::from_ne_bytes(rlen_arr));
+        let Some(next_cur) = cur.checked_add(record_len) else {
+            break;
+        };
+        if record_len <= hdr_size || next_cur > raw.len() {
+            break;
+        }
+        let Some(name_and_nul) = raw.get(cur.saturating_add(hdr_size)..next_cur) else {
+            break;
+        };
+        cur = next_cur;
+        saw_any = true;
+        // Strip trailing NUL that Redox DirentHeader payloads include.
+        let clean_name = name_and_nul.strip_suffix(&[0]).unwrap_or(name_and_nul);
+        let Some(avail) = out.get_mut(out_pos..) else {
+            break;
+        };
+        let Some(written) =
+            encode_linux_dirent64(inode, next_opaque_id as i64, kind, clean_name, avail)
+        else {
+            break;
+        };
         out_pos = out_pos.saturating_add(written);
-        last_opaque = hdr.next_opaque_id;
+        last_opaque = next_opaque_id;
     }
 
     if out_pos == 0 {
@@ -1147,102 +1413,47 @@ pub(super) fn linux_unlinkat(
         return Err(LinuxErrno::EINVAL);
     }
     let raw_path = read_user_cstr(path_ptr)?;
-    if raw_path.is_empty() {
-        return Err(LinuxErrno::ENOENT);
+    let (parent_raw, leaf, had_trailing_slash) = split_parent_leaf_raw(&raw_path)?;
+
+    // Resolve the parent directory from the live descriptor (`cwd_fd` /
+    // `dirfd`) in real filesystem order (preserving symlink+`..` and
+    // non-directory parent errors).
+    let parent_desc = resolve_dir_components(dirfd_raw, parent_raw, token)?;
+
+    let parent_fpath = raw_fpath_of(&parent_desc, token).unwrap_or_default();
+
+    // Linux `unlink("path/")` (without `AT_REMOVEDIR`) must never delete a
+    // regular file: it returns `ENOTDIR` for non-directories and `EISDIR` for
+    // directories.
+    if had_trailing_slash && (flags & AT_REMOVEDIR) == 0 {
+        let parent_linux = redox_fpath_to_linux(&parent_fpath);
+        let child_abs = if parent_linux == "/" {
+            format!("/{leaf}")
+        } else {
+            format!("{parent_linux}/{leaf}")
+        };
+        release_description(parent_desc, token);
+        let child_desc = open_linux_description(
+            AT_FDCWD,
+            &child_abs,
+            REDOX_O_STAT | REDOX_O_NOFOLLOW,
+            0,
+            token,
+        )?;
+        let st = stat_from_description(&child_desc, token);
+        release_description(child_desc, token);
+        let st = st?;
+        return if (st.st_mode & MODE_TYPE) == MODE_DIR {
+            Err(LinuxErrno::EISDIR)
+        } else {
+            Err(LinuxErrno::ENOTDIR)
+        };
     }
 
-    let (ns_fd_opt, _cwd_fd_opt, cwd_path, root_prefix, _) = current_ns_cwd(token);
-
-    let abs = if raw_path.starts_with('/') {
-        normalize_posix_path("/", &raw_path)
-    } else if dirfd_raw == AT_FDCWD {
-        normalize_posix_path(&cwd_path, &raw_path)
-    } else {
-        let fh = usize::try_from(dirfd_raw).map_err(|_| LinuxErrno::EBADF)?;
-        let base_desc = file_description(FileHandle::from(fh), token).map_err(map_err)?;
-        let caller_ctx = context::current().read(token.token()).caller_ctx();
-        let direct = {
-            let (scheme_res, num) = {
-                let d = base_desc.read(token.token());
-                (d.scheme_ref.upgrade(), d.number)
-            };
-            match scheme_res {
-                Ok(s) => s.unlinkat(num, &raw_path, flags as usize, caller_ctx, token),
-                Err(e) => Err(e),
-            }
-        };
-        match direct {
-            Ok(()) => {
-                release_description(base_desc, token);
-                return Ok(0);
-            }
-            Err(err) if matches!(err.errno, EACCES | EXDEV | ENOSYS | EOPNOTSUPP) => {
-                let mut fbuf = vec![0u8; PATH_MAX];
-                let flen = {
-                    let (scheme_res, num) = {
-                        let d = base_desc.read(token.token());
-                        (d.scheme_ref.upgrade(), d.number)
-                    };
-                    match scheme_res {
-                        Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
-                        Err(_) => 0,
-                    }
-                };
-                release_description(base_desc, token);
-                let base_str = fbuf
-                    .get(..flen)
-                    .and_then(|b| core::str::from_utf8(b).ok())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| map_err(err))?;
-                normalize_posix_path(&redox_fpath_to_linux(base_str), &raw_path)
-            }
-            Err(err) => {
-                release_description(base_desc, token);
-                return Err(map_err(err));
-            }
-        }
-    };
-
-    let ns_fd = ns_fd_opt.ok_or(LinuxErrno::ENOENT)?;
-
-    let (parent_abs, leaf) = match abs.rsplit_once('/') {
-        Some(("", name)) => ("/", name),
-        Some((p, name)) => (p, name),
-        None => ("/", abs.as_str()),
-    };
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
-        return Err(LinuxErrno::EINVAL);
-    }
-
-    // Open the parent directory so cross-scheme symlinks (such as `/tmp` ->
-    // `/scheme/tmp`) are resolved, then invoke `unlinkat` on the parent's
-    // scheme root so schemes that only accept `ROOT_INODE` (such as `ramfs`)
-    // work uniformly alongside `redoxfs`.
-    let parent_desc = open_absolute_with_ctx(
-        Some(ns_fd),
-        &root_prefix,
-        parent_abs,
-        REDOX_O_STAT | REDOX_O_DIRECTORY,
-        0,
-        token,
-    )?;
-    let mut fbuf = vec![0u8; PATH_MAX];
-    let flen = {
-        let (scheme_res, num) = {
-            let d = parent_desc.read(token.token());
-            (d.scheme_ref.upgrade(), d.number)
-        };
-        match scheme_res {
-            Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
-            Err(_) => 0,
-        }
-    };
-    let parent_fpath = fbuf
-        .get(..flen)
-        .and_then(|b| core::str::from_utf8(b).ok())
-        .unwrap_or("")
-        .trim_end_matches('\0');
-    if let Some((scheme_name, parent_rel)) = split_explicit_scheme(parent_fpath) {
+    let (ns_fd_opt, _, _, _, _) = current_ns_cwd(token);
+    if let Some(ns_fd) = ns_fd_opt
+        && let Some((scheme_name, parent_rel)) = split_explicit_scheme(&parent_fpath)
+    {
         let scheme_name = String::from(scheme_name);
         let parent_rel = parent_rel.trim_matches('/');
         let full_rel = if parent_rel.is_empty() {
@@ -1276,82 +1487,22 @@ pub(super) fn linux_renameat2(
     flags: u32,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    if flags & !RENAME_NOREPLACE != 0 {
+    // Current Redox scheme `frename` does not carry atomic `RENAME_NOREPLACE`
+    // or `RENAME_EXCHANGE` flags; reject non-zero flags cleanly with `EINVAL`
+    // rather than emulating them with a racy pre-check.
+    if flags != 0 {
         return Err(LinuxErrno::EINVAL);
     }
     let old_path = read_user_cstr(oldpath_ptr)?;
     let new_path = read_user_cstr(newpath_ptr)?;
-    if old_path.is_empty() || new_path.is_empty() {
-        return Err(LinuxErrno::ENOENT);
-    }
+    let (old_parent_raw, old_leaf, old_trailing_slash) = split_parent_leaf_raw(&old_path)?;
+    let (dst_parent_raw, dst_leaf, dst_trailing_slash) = split_parent_leaf_raw(&new_path)?;
 
-    if flags & RENAME_NOREPLACE != 0 {
-        if let Ok(existing) = open_linux_description(
-            newdirfd,
-            &new_path,
-            REDOX_O_STAT | REDOX_O_NOFOLLOW,
-            0,
-            token,
-        ) {
-            release_description(existing, token);
-            return Err(LinuxErrno::EEXIST);
-        }
-    }
-
-    // Resolve destination parent directory so we verify both endpoints live on
-    // the same scheme (returning EXDEV otherwise) and compute the exact
-    // scheme-relative destination path regardless of whether `/tmp` lives on
-    // `tmp:` or `file:`.
-    let (_, _, cwd_path, _, _) = current_ns_cwd(token);
-    let new_abs = if new_path.starts_with('/') {
-        normalize_posix_path("/", &new_path)
-    } else if newdirfd == AT_FDCWD {
-        normalize_posix_path(&cwd_path, &new_path)
-    } else {
-        let fh = usize::try_from(newdirfd).map_err(|_| LinuxErrno::EBADF)?;
-        let dir_desc = file_description(FileHandle::from(fh), token).map_err(map_err)?;
-        let mut fbuf = vec![0u8; PATH_MAX];
-        let flen = {
-            let (s, num) = {
-                let d = dir_desc.read(token.token());
-                (d.scheme_ref.upgrade().map_err(map_err), d.number)
-            };
-            match s {
-                Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
-                Err(_) => 0,
-            }
-        };
-        release_description(dir_desc, token);
-        let base = fbuf
-            .get(..flen)
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .map(redox_fpath_to_linux)
-            .unwrap_or_else(|| String::from("/"));
-        normalize_posix_path(&base, &new_path)
-    };
-
-    let (dst_parent_abs, dst_leaf) = match new_abs.rsplit_once('/') {
-        Some(("", name)) => ("/", name),
-        Some((p, name)) => (p, name),
-        None => ("/", new_abs.as_str()),
-    };
-    if dst_leaf.is_empty() || dst_leaf == "." || dst_leaf == ".." {
-        return Err(LinuxErrno::EINVAL);
-    }
-
-    let dst_parent_desc = open_linux_description(
-        AT_FDCWD,
-        dst_parent_abs,
-        REDOX_O_STAT | REDOX_O_DIRECTORY,
-        0,
-        token,
-    )?;
+    // Resolve both parent directories in real filesystem order from their live
+    // directory descriptors (`dirfd` / `cwd_fd`).
+    let dst_parent_desc = resolve_dir_components(newdirfd, dst_parent_raw, token)?;
     let (dst_scheme_id, dst_parent_rel) = {
-        let mut fbuf = vec![0u8; PATH_MAX];
-        let (scheme_res, num) = {
-            let d = dst_parent_desc.read(token.token());
-            (d.scheme_ref.upgrade(), d.number)
-        };
+        let scheme_res = { dst_parent_desc.read(token.token()).scheme_ref.upgrade() };
         let scheme = match scheme_res {
             Ok(s) => s,
             Err(err) => {
@@ -1360,13 +1511,8 @@ pub(super) fn linux_renameat2(
             }
         };
         let sid = scheme.scheme_id();
-        let flen = scheme.fpath_kernel(num, &mut fbuf, token).unwrap_or(0);
-        let raw_fpath = fbuf
-            .get(..flen)
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .unwrap_or("")
-            .trim_end_matches('\0');
-        let rel = match split_explicit_scheme(raw_fpath) {
+        let raw_fpath = raw_fpath_of(&dst_parent_desc, token).unwrap_or_default();
+        let rel = match split_explicit_scheme(&raw_fpath) {
             Some((_, r)) => String::from(r.trim_matches('/')),
             None => String::from(raw_fpath.trim_matches('/')),
         };
@@ -1380,13 +1526,40 @@ pub(super) fn linux_renameat2(
         format!("{dst_parent_rel}/{dst_leaf}")
     };
 
+    let src_parent_desc = resolve_dir_components(olddirfd, old_parent_raw, token)?;
+    let src_parent_linux = raw_fpath_of(&src_parent_desc, token)
+        .map(|s| redox_fpath_to_linux(&s))
+        .unwrap_or_else(|| String::from("/"));
+    release_description(src_parent_desc, token);
+    let src_abs = if src_parent_linux == "/" {
+        format!("/{old_leaf}")
+    } else {
+        format!("{src_parent_linux}/{old_leaf}")
+    };
+
     let src_desc = open_linux_description(
-        olddirfd,
-        &old_path,
+        AT_FDCWD,
+        &src_abs,
         REDOX_O_STAT | REDOX_O_NOFOLLOW,
         0,
         token,
     )?;
+
+    // Trailing slash on either endpoint requires the source to be a directory.
+    if old_trailing_slash || dst_trailing_slash {
+        let st = match stat_from_description(&src_desc, token) {
+            Ok(s) => s,
+            Err(err) => {
+                release_description(src_desc, token);
+                return Err(err);
+            }
+        };
+        if (st.st_mode & MODE_TYPE) != MODE_DIR {
+            release_description(src_desc, token);
+            return Err(LinuxErrno::ENOTDIR);
+        }
+    }
+
     let src_scheme_res = { src_desc.read(token.token()).scheme_ref.upgrade() };
     let src_scheme_id = match src_scheme_res {
         Ok(s) => s.scheme_id(),
@@ -1415,6 +1588,10 @@ pub(super) fn linux_ftruncate(
 ) -> LinuxResult {
     let len = u64::try_from(length).map_err(|_| LinuxErrno::EINVAL)?;
     let desc = file_description(fd, token).map_err(map_err)?;
+    if (desc.read(token.token()).flags as usize) & REDOX_O_STAT != 0 {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
     let res = description_op(desc, token, |scheme, _, d, token| {
         scheme.ftruncate_kernel(d.number, len, token)
     });
@@ -1439,6 +1616,10 @@ pub(super) fn linux_truncate(
 /// Linux `fsync(2)` / `fdatasync(2)`.
 pub(super) fn linux_fsync(fd: FileHandle, token: &mut CleanLockToken) -> LinuxResult {
     let desc = file_description(fd, token).map_err(map_err)?;
+    if (desc.read(token.token()).flags as usize) & REDOX_O_STAT != 0 {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
     let res = description_op(desc, token, |scheme, _, d, token| {
         scheme.fsync(d.number, token)
     });
@@ -1456,10 +1637,17 @@ pub(super) fn linux_pread64(
     let off = u64::try_from(offset).map_err(|_| LinuxErrno::EINVAL)?;
     let buf = UserSlice::wo(buf_ptr, count).map_err(map_err)?;
     let desc = file_description(fd, token).map_err(map_err)?;
-    let positioned = desc
-        .read(token.token())
-        .internal_flags
-        .contains(InternalFlags::POSITIONED);
+    let (positioned, is_opath) = {
+        let d = desc.read(token.token());
+        (
+            d.internal_flags.contains(InternalFlags::POSITIONED),
+            (d.flags as usize) & REDOX_O_STAT != 0,
+        )
+    };
+    if is_opath {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
     if !positioned {
         release_description(desc, token);
         return Err(LinuxErrno::ESPIPE);
@@ -1481,10 +1669,17 @@ pub(super) fn linux_pwrite64(
     let off = u64::try_from(offset).map_err(|_| LinuxErrno::EINVAL)?;
     let buf = UserSlice::ro(buf_ptr, count).map_err(map_err)?;
     let desc = file_description(fd, token).map_err(map_err)?;
-    let positioned = desc
-        .read(token.token())
-        .internal_flags
-        .contains(InternalFlags::POSITIONED);
+    let (positioned, is_opath) = {
+        let d = desc.read(token.token());
+        (
+            d.internal_flags.contains(InternalFlags::POSITIONED),
+            (d.flags as usize) & REDOX_O_STAT != 0,
+        )
+    };
+    if is_opath {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
     if !positioned {
         release_description(desc, token);
         return Err(LinuxErrno::ESPIPE);
@@ -1521,17 +1716,32 @@ pub(super) fn linux_mremap(
     let aligned_new = align_up_page(new_size).ok_or(LinuxErrno::ENOMEM)?;
 
     // Preserve the existing mapping's protection flags (Redox mremap applies
-    // the PROT_* bits supplied in its flags argument).
+    // the PROT_* bits supplied in its flags argument) and verify whether the
+    // mapping is pure private anonymous memory before allowing growth.
     let addrspace = AddrSpace::current().map_err(map_err)?;
-    let prot_flags = {
+    let (prot_flags, is_pure_anon) = {
         let mut lock_token = token.token();
         let space = addrspace.acquire_read(lock_token.downgrade());
         let page = Page::containing_address(VirtualAddress::new(old_addr));
         let Some((_, grant)) = space.grants.contains(page) else {
             return Err(LinuxErrno::EFAULT);
         };
-        crate::context::memory::map_flags(grant.flags())
+        let pure_anon = matches!(
+            grant.provider,
+            Provider::Allocated {
+                cow_file_ref: None,
+                ..
+            }
+        );
+        (crate::context::memory::map_flags(grant.flags()), pure_anon)
     };
+
+    // Growing a file-backed or shared mapping cannot be emulated by appending
+    // private anonymous zero pages; reject cleanly until file-backed grant
+    // extension is implemented.
+    if aligned_new > aligned_old && !is_pure_anon {
+        return Err(LinuxErrno::EOPNOTSUPP);
+    }
 
     if flags & MREMAP_FIXED == 0 {
         if aligned_new == aligned_old {

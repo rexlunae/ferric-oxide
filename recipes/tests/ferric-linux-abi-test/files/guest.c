@@ -705,13 +705,48 @@ void guest_main(uintptr_t *sp) {
     }
     (void)sys1(NR_CLOSE, ffd);
 
-    /* getdents64 on "." must find "sample.txt" */
+    /* O_PATH directory handle must be rejected by getdents64 with -EBADF */
+    long opath_fd = sys4(NR_OPENAT, -100, (long)".", 010000000 | 02000000 /* O_PATH|O_CLOEXEC */, 0);
+    if (opath_fd < 0) {
+        fail(93, "openat O_PATH . failed");
+    }
+    uint8_t dbuf[1024];
+    if (sys3(NR_GETDENTS64, opath_fd, (long)dbuf, (long)sizeof(dbuf)) != -9 /* -EBADF */) {
+        fail(94, "getdents64 on O_PATH did not return -EBADF");
+    }
+    (void)sys1(NR_CLOSE, opath_fd);
+
+    /* Multi-page getdents64 on ramfs (>4 KiB of entries) */
+    char fname[16];
+    for (int idx = 0; idx < 160; idx++) {
+        fname[0] = 'e';
+        fname[1] = '_';
+        fname[2] = '0' + (char)((idx / 100) % 10);
+        fname[3] = '0' + (char)((idx / 10) % 10);
+        fname[4] = '0' + (char)(idx % 10);
+        fname[5] = '_';
+        fname[6] = 'p';
+        fname[7] = 'a';
+        fname[8] = 'd';
+        fname[9] = '0';
+        fname[10] = '1';
+        fname[11] = '2';
+        fname[12] = '3';
+        fname[13] = '\0';
+        long tfd = sys4(NR_OPENAT, -100, (long)fname, 1 | 0100 | 02000000 /* O_WRONLY|O_CREAT|O_CLOEXEC */, 0644);
+        if (tfd < 0) {
+            fail(95, "openat multi-page dirent fixture failed");
+        }
+        (void)sys1(NR_CLOSE, tfd);
+    }
+
+    /* getdents64 on "." must find "sample.txt" and all 160 extra entries */
     long dfd = sys4(NR_OPENAT, -100, (long)".", LINUX_O_DIRECTORY | 02000000, 0);
     if (dfd < 0) {
         fail(78, "openat . failed");
     }
-    uint8_t dbuf[1024];
     int saw_sample = 0;
+    int saw_extra = 0;
     for (;;) {
         long dn = sys3(NR_GETDENTS64, dfd, (long)dbuf, (long)sizeof(dbuf));
         if (dn < 0) {
@@ -729,22 +764,102 @@ void guest_main(uintptr_t *sp) {
             const char *name = (const char *)&dbuf[pos + 19];
             if (cstreq(name, "sample.txt")) {
                 saw_sample = 1;
+            } else if (starts_with(name, "e_")) {
+                saw_extra++;
             }
             pos += reclen;
         }
     }
-    if (!saw_sample) {
-        fail(81, "getdents64 did not list sample.txt");
+    if (!saw_sample || saw_extra != 160) {
+        fail(81, "getdents64 multi-page enumeration mismatch");
     }
     (void)sys1(NR_CLOSE, dfd);
+    for (int idx = 0; idx < 160; idx++) {
+        fname[0] = 'e';
+        fname[1] = '_';
+        fname[2] = '0' + (char)((idx / 100) % 10);
+        fname[3] = '0' + (char)((idx / 10) % 10);
+        fname[4] = '0' + (char)(idx % 10);
+        fname[5] = '_';
+        fname[6] = 'p';
+        fname[7] = 'a';
+        fname[8] = 'd';
+        fname[9] = '0';
+        fname[10] = '1';
+        fname[11] = '2';
+        fname[12] = '3';
+        fname[13] = '\0';
+        if (sys3(NR_UNLINKAT, -100, (long)fname, 0) != 0) {
+            fail(96, "unlinkat multi-page dirent cleanup failed");
+        }
+    }
 
-    /* renameat2(RENAME_NOREPLACE) + fchdir("/") + unlinkat file & dir */
-    if (sys5(NR_RENAMEAT2, -100, (long)"sample.txt", -100, (long)"renamed.txt", 1 /* RENAME_NOREPLACE */) != 0) {
+    /* Failed MAP_FIXED of a write-only ramfs file must preserve the existing mapping */
+    long wofd = sys4(NR_OPENAT, -100, (long)"sample.txt", 1 | 02000000 /* O_WRONLY|O_CLOEXEC */, 0);
+    if (wofd < 0) {
+        fail(97, "openat O_WRONLY sample.txt failed");
+    }
+    long keep_map = sys6(NR_MMAP, 0, 4096, 0x3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (keep_map < 0) {
+        fail(98, "mmap keep_map failed");
+    }
+    *(volatile uint64_t *)(uintptr_t)keep_map = 0x5566778899AABBCCULL;
+    if (sys6(NR_MMAP, keep_map, 4096, 0x1 /* PROT_READ */, 0x12 /* MAP_PRIVATE|MAP_FIXED */, wofd, 0) != -13 /* -EACCES */) {
+        fail(99, "MAP_FIXED on O_WRONLY file did not return -EACCES");
+    }
+    if (*(volatile uint64_t *)(uintptr_t)keep_map != 0x5566778899AABBCCULL) {
+        fail(100, "failed MAP_FIXED corrupted original mapping");
+    }
+    (void)sys2(NR_MUNMAP, keep_map, 4096);
+    (void)sys1(NR_CLOSE, wofd);
+
+    /* Unsupported renameat2(RENAME_NOREPLACE) must return -EINVAL; flags=0 renames */
+    if (sys5(NR_RENAMEAT2, -100, (long)"sample.txt", -100, (long)"renamed.txt", 1 /* RENAME_NOREPLACE */) != -22 /* -EINVAL */) {
+        fail(101, "renameat2(RENAME_NOREPLACE) did not return -EINVAL");
+    }
+    if (sys5(NR_RENAMEAT2, -100, (long)"sample.txt", -100, (long)"renamed.txt", 0) != 0) {
         fail(82, "renameat2 failed");
     }
     if (sys3(NR_FACCESSAT, -100, (long)"sample.txt", 0) != -2 /* -ENOENT */ ||
         sys3(NR_FACCESSAT, -100, (long)"renamed.txt", 0) != 0) {
         fail(83, "renameat2 post-check failed");
+    }
+
+    /* Trailing slash on a regular file and missing intermediate dir before '..' must fail */
+    if (sys3(NR_UNLINKAT, -100, (long)"renamed.txt/", 0) != -20 /* -ENOTDIR */) {
+        fail(102, "unlinkat trailing slash on regular file did not return -ENOTDIR");
+    }
+    if (sys3(NR_UNLINKAT, -100, (long)"no-such-dir/../renamed.txt", 0) != -2 /* -ENOENT */) {
+        fail(103, "unlinkat missing-parent/.. did not return -ENOENT");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"renamed.txt", 0) != 0) {
+        fail(104, "rejected unlinkat unexpectedly deleted renamed.txt");
+    }
+
+    /* Rename current working directory and recreate old name: relative ops must follow moved dir */
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved/renamed.txt", 0);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved", 0x200);
+    if (sys5(NR_RENAMEAT2, -100, (long)"/tmp/ferric-linux-l2b", -100, (long)"/tmp/ferric-linux-l2b-moved", 0) != 0) {
+        fail(105, "rename of cwd failed");
+    }
+    if (sys3(NR_MKDIRAT, -100, (long)"/tmp/ferric-linux-l2b", 0755) != 0) {
+        fail(106, "recreate old cwd name failed");
+    }
+    long repl_fd = sys4(NR_OPENAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 1 | 0100 | 02000000, 0644);
+    if (repl_fd < 0) {
+        fail(107, "create file in replacement dir failed");
+    }
+    (void)sys1(NR_CLOSE, repl_fd);
+    cwd_len = sys2(NR_GETCWD, (long)cwd_buf, (long)sizeof(cwd_buf));
+    if (cwd_len <= 0 || !cstreq(cwd_buf, "/tmp/ferric-linux-l2b-moved")) {
+        fail(108, "getcwd after cwd rename did not report moved path");
+    }
+    if (sys3(NR_UNLINKAT, -100, (long)"renamed.txt", 0) != 0) {
+        fail(109, "relative unlinkat in moved cwd failed");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"/tmp/ferric-linux-l2b-moved/renamed.txt", 0) != -2 ||
+        sys3(NR_FACCESSAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
+        fail(110, "relative unlinkat targeted replacement dir instead of moved cwd");
     }
     if (sys1(NR_FCHDIR, root_fd) != 0) {
         fail(84, "fchdir(root_fd) failed");
@@ -755,9 +870,10 @@ void guest_main(uintptr_t *sp) {
         fail(85, "getcwd after fchdir(/) mismatch");
     }
     if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
-        fail(86, "unlinkat renamed.txt failed");
+        fail(86, "unlinkat replacement renamed.txt failed");
     }
-    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0) {
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0 ||
+        sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved", 0x200 /* AT_REMOVEDIR */) != 0) {
         fail(87, "unlinkat AT_REMOVEDIR failed");
     }
 

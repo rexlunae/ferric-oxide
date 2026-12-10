@@ -459,6 +459,24 @@ impl UserInner {
         buf: &[u8],
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
+        if buf.is_empty() {
+            return Ok(CaptureGuard {
+                destroyed: false,
+                base: DANGLING,
+                len: 0,
+                head: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                tail: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                span: PageSpan::empty(),
+                middle: Bounce::none(),
+                addrsp: None,
+            });
+        }
         let dst_addr_space = {
             Arc::clone(
                 self.context
