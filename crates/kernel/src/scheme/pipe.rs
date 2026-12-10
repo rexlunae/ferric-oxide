@@ -328,7 +328,17 @@ impl KernelScheme for PipeScheme {
                 return Err(Error::new(EPIPE));
             }
 
+            const PIPE_BUF: usize = 4096;
             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
+            // POSIX/Linux: nonblocking writes <= PIPE_BUF are atomic — either
+            // the entire buffer fits or EAGAIN is returned without writing.
+            if fcntl_flags & O_NONBLOCK as u32 != 0
+                && !user_buf.is_empty()
+                && user_buf.len() <= PIPE_BUF
+                && bytes_left < user_buf.len()
+            {
+                return Err(Error::new(EAGAIN));
+            }
             let bytes_to_write = core::cmp::min(bytes_left, user_buf.len());
             let src_buf = user_buf
                 .limit(bytes_to_write)

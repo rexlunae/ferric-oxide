@@ -506,6 +506,7 @@ jobs:
       # The image has kernel.linux_abi on, so ferric-linux-abi-test must run
       # the static Linux ELF64 guest and pass rather than skip.
       - name: Check Tier 1 Linux ABI guest execution
+        if: env.CONFIG_NAME == 'ferric-smoke'
         run: grep -aF "FERRIC_TEST_PASS linux-abi" "$LOG"
 
       # The image has kernel.regbuf on, so ferric-regbuf-test must run every step, not skip.

@@ -303,6 +303,33 @@ pub fn fexec_impl(
         (abi, main_brk)
     };
 
+    let is_linux = target_abi == ferric_linux_abi::Abi::Linux;
+    // Validate kernel Linux ABI support before handing off to an interpreter or
+    // mutating any live process state (signal handlers, process name, setpgid).
+    let linux_abi_fd = if is_linux {
+        Some(
+            thread_fd
+                .dup_into_upper(b"abi")
+                .map_err(|_| Error::new(ENOEXEC))?,
+        )
+    } else {
+        None
+    };
+
+    // Reserve contiguous virtual address headroom above `initial_brk` so
+    // loader-created mappings (interpreter, startup strings/auxv) and later
+    // anonymous mmaps do not land directly at the program break and block
+    // Linux `brk` heap expansion (including static PIEs with ASLR off).
+    if is_linux {
+        const LINUX_BRK_GAP: usize = 64 * 1024 * 1024;
+        let brk_floor = initial_brk.saturating_add(LINUX_BRK_GAP);
+        if brk_floor > min_mmap_addr {
+            min_mmap_addr = brk_floor;
+        }
+        let mmap_min_fd = grants_fd.dup_into_upper(b"mmap-min-addr")?;
+        let _ = mmap_min_fd.write(&usize::to_ne_bytes(min_mmap_addr));
+    }
+
     if let Some(interpreter_path) = interpreter {
         return Ok(Some(FexecResult::Interp {
             path: interpreter_path,
@@ -381,7 +408,6 @@ pub fn fexec_impl(
     };
 
     let exec_name = interp_override.as_ref().map_or(path, |o| &o.name);
-    let is_linux = target_abi == ferric_linux_abi::Abi::Linux;
 
     // System V AMD64 and AAPCS64 require SP to be 16-byte aligned at `_start`.
     // Every auxv entry pushes 2 words (16 bytes), so pad 1 word when the count
@@ -488,9 +514,16 @@ pub fn fexec_impl(
         if is_linux {
             use ferric_linux_abi::elf::AuxvType;
             let mut random_bytes = [0u8; 16];
-            if let Ok(raw_fd) = crate::sys::open_into_upper("/scheme/rand", syscall::O_RDONLY | O_CLOEXEC) {
-                let rand_fd = FdGuard::new(raw_fd);
-                let _ = rand_fd.read(&mut random_bytes);
+            let raw_fd = crate::sys::open_into_upper("/scheme/rand", syscall::O_RDONLY | O_CLOEXEC)?;
+            let rand_fd = FdGuard::new(raw_fd);
+            let mut filled = 0usize;
+            while filled < random_bytes.len() {
+                match rand_fd.read(&mut random_bytes[filled..]) {
+                    Ok(0) => return Err(Error::new(EIO)),
+                    Ok(n) => filled += n,
+                    Err(Error { errno: EINTR }) => continue,
+                    Err(err) => return Err(err),
+                }
             }
             let random_addr = append(&random_bytes)?;
             push(random_addr)?;
@@ -588,10 +621,7 @@ pub fn fexec_impl(
         let _ = mmap_min_fd.write(&usize::to_ne_bytes(min_mmap_addr));
     }
 
-    if is_linux {
-        let abi_fd = thread_fd
-            .dup_into_upper(b"abi")
-            .map_err(|_| Error::new(ENOEXEC))?;
+    if let Some(abi_fd) = linux_abi_fd {
         let cfg = ferric_linux_abi::AbiConfig::new(
             ferric_linux_abi::Abi::Linux,
             initial_brk as u64,

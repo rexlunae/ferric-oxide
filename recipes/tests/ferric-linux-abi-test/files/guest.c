@@ -340,6 +340,47 @@ void guest_main(uintptr_t *sp) {
         sys2(NR_FCNTL, d, 1 /* F_GETFD */) != 1) {
         fail(32, "dup3 O_CLOEXEC failed");
     }
+    /* Nonblocking write <= PIPE_BUF must fail atomically with -EAGAIN when
+     * fewer bytes remain than the write size, without enqueueing a partial record. */
+    if (sys3(NR_FCNTL, fds[1], 4 /* F_SETFL */, 04000 /* O_NONBLOCK */) != 0) {
+        fail(36, "fcntl F_SETFL O_NONBLOCK on pipe writer failed");
+    }
+    char fill_buf[4096];
+    for (size_t i = 0; i < sizeof(fill_buf); i++) {
+        fill_buf[i] = 0x5a;
+    }
+    size_t filled_total = 0;
+    while (filled_total < 65536 - 128) {
+        size_t want = (65536 - 128) - filled_total;
+        if (want > sizeof(fill_buf)) {
+            want = sizeof(fill_buf);
+        }
+        long wn = sys3(NR_WRITE, fds[1], (long)fill_buf, (long)want);
+        if (wn <= 0) {
+            fail(37, "pipe prefill write failed");
+        }
+        filled_total += (size_t)wn;
+    }
+    if (sys3(NR_WRITE, fds[1], (long)fill_buf, 256) != -11 /* -EAGAIN */) {
+        fail(38, "atomic nonblocking <=PIPE_BUF write did not return -EAGAIN");
+    }
+    if (sys3(NR_FCNTL, fds[0], 4 /* F_SETFL */, 04000 /* O_NONBLOCK */) != 0) {
+        fail(39, "fcntl F_SETFL O_NONBLOCK on pipe reader failed");
+    }
+    size_t drained = 0;
+    for (;;) {
+        long rn = sys3(NR_READ, fds[0], (long)fill_buf, (long)sizeof(fill_buf));
+        if (rn == -11 /* -EAGAIN */) {
+            break;
+        }
+        if (rn <= 0) {
+            fail(40, "pipe drain read failed");
+        }
+        drained += (size_t)rn;
+    }
+    if (drained != filled_total) {
+        fail(41, "atomic nonblocking pipe write leaked partial bytes");
+    }
     (void)sys1(NR_CLOSE, d);
     (void)sys1(NR_CLOSE, fds[0]);
     (void)sys1(NR_CLOSE, fds[1]);
