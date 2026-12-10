@@ -57,6 +57,27 @@ pub fn pipe_pair(token: &mut CleanLockToken) -> Result<(usize, usize)> {
     create_pipe(true, token)
 }
 
+/// Creates a fresh handle reference to an existing pipe endpoint (for
+/// reopening pipes via `/proc/self/fd/<n>` with independent open file flags).
+#[cfg(feature = "linux_abi")]
+pub fn reopen_end(id: usize, token: &mut CleanLockToken) -> Result<usize> {
+    let (is_write_not_read, key) = from_raw_id(id);
+    let pipe = PipeScheme::get_pipe(key, token)?;
+    let _queue = pipe.queue.lock(token.token());
+    if is_write_not_read {
+        if !pipe.writer_is_alive.load(Ordering::SeqCst) {
+            return Err(Error::new(EBADF));
+        }
+        pipe.writer_refs.fetch_add(1, Ordering::SeqCst);
+    } else {
+        if !pipe.reader_is_alive.load(Ordering::SeqCst) {
+            return Err(Error::new(EBADF));
+        }
+        pipe.reader_refs.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(id)
+}
+
 fn create_pipe(writer_claimed: bool, token: &mut CleanLockToken) -> Result<(usize, usize)> {
     // Bit 0 is used for WRITE_NOT_READ_BIT
     let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
@@ -69,6 +90,8 @@ fn create_pipe(writer_claimed: bool, token: &mut CleanLockToken) -> Result<(usiz
             write_condition: WaitCondition::new(),
             writer_is_alive: AtomicBool::new(true),
             reader_is_alive: AtomicBool::new(true),
+            reader_refs: AtomicUsize::new(1),
+            writer_refs: AtomicUsize::new(1),
             has_run_dup: AtomicBool::new(writer_claimed),
             fd_queue: Mutex::new(VecDeque::new()),
         })),
@@ -287,22 +310,30 @@ impl KernelScheme for PipeScheme {
             let queue = pipe.queue.lock(token.token());
             let (_queue, mut subtoken) = queue.into_split();
             if is_write_not_read {
-                pipe.writer_is_alive.store(false, Ordering::SeqCst);
-                event::trigger_locked(scheme_id, key, EVENT_READ, subtoken.token());
-                pipe.read_condition.notify_locked(subtoken.token());
-
-                !pipe.reader_is_alive.load(Ordering::SeqCst)
+                let prev = pipe.writer_refs.fetch_sub(1, Ordering::SeqCst);
+                if prev <= 1 {
+                    pipe.writer_is_alive.store(false, Ordering::SeqCst);
+                    event::trigger_locked(scheme_id, key, EVENT_READ, subtoken.token());
+                    pipe.read_condition.notify_locked(subtoken.token());
+                    !pipe.reader_is_alive.load(Ordering::SeqCst)
+                } else {
+                    false
+                }
             } else {
-                pipe.reader_is_alive.store(false, Ordering::SeqCst);
-                event::trigger_locked(
-                    scheme_id,
-                    key | WRITE_NOT_READ_BIT,
-                    EVENT_WRITE,
-                    subtoken.token(),
-                );
-                pipe.write_condition.notify_locked(subtoken.token());
-
-                !pipe.writer_is_alive.load(Ordering::SeqCst)
+                let prev = pipe.reader_refs.fetch_sub(1, Ordering::SeqCst);
+                if prev <= 1 {
+                    pipe.reader_is_alive.store(false, Ordering::SeqCst);
+                    event::trigger_locked(
+                        scheme_id,
+                        key | WRITE_NOT_READ_BIT,
+                        EVENT_WRITE,
+                        subtoken.token(),
+                    );
+                    pipe.write_condition.notify_locked(subtoken.token());
+                    !pipe.writer_is_alive.load(Ordering::SeqCst)
+                } else {
+                    false
+                }
             }
         };
 
@@ -700,8 +731,10 @@ pub struct Pipe {
     read_condition: WaitCondition, // signals whether there are available bytes to read
     write_condition: WaitCondition, // signals whether there is room for additional bytes
     queue: Mutex<L1, VecDeque<u8>>,
-    reader_is_alive: AtomicBool, // starts set, unset when reader closes
-    writer_is_alive: AtomicBool, // starts set, unset when writer closes
+    reader_is_alive: AtomicBool, // starts set, unset when last reader closes
+    writer_is_alive: AtomicBool, // starts set, unset when last writer closes
+    reader_refs: AtomicUsize,
+    writer_refs: AtomicUsize,
     has_run_dup: AtomicBool,
     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
 }

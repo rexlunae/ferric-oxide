@@ -795,6 +795,23 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         _fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        // Reopening an existing handle by empty relative path (used by Linux
+        // `/proc/self/fd/<n>`): open its exact inode directly so file identity
+        // is preserved even if the original pathname was unlinked or replaced.
+        if path.is_empty() {
+            if let Some(res) = Handle::get_resource_or(self.handles.get(&dirfd))? {
+                let node_ptr = res.node_ptr();
+                let was_unlinked = self.unlinked_handles.contains(&dirfd);
+                let empty_ref = RedoxReference::new("").ok_or(Error::new(EINVAL))?;
+                let result = self.open_internal(node_ptr, empty_ref, flags, ctx)?;
+                if was_unlinked {
+                    if let OpenResult::ThisScheme { number, .. } = result {
+                        self.unlinked_handles.insert(number);
+                    }
+                }
+                return Ok(result);
+            }
+        }
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
         if path.is_relative() && self.unlinked_handles.contains(&dirfd) {
             return Err(Error::new(ENOENT));

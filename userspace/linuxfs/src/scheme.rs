@@ -5,11 +5,13 @@
 //! and to `ferric_ready` (`FERRIC_READY=stdout`), and dispatches synchronous
 //! scheme requests until the socket closes.
 
+use ferric_abi::new_fd::APPENDS;
 use redox_scheme::scheme::{SchemeState, SchemeSync, register_sync_scheme};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
 use syscall::data::{Stat, StatVfs};
 use syscall::dirent::{DirEntry, DirentBuf};
 use syscall::error::{EINVAL, EOPNOTSUPP};
+use syscall::flag::{MapFlags, MunmapFlags};
 use syscall::schemev2::NewFdFlags;
 use thiserror::Error;
 
@@ -69,9 +71,13 @@ impl<F: VirtualFs> SchemeSync for Adapter<F> {
             .fs
             .open_relative(dirfd, path, flags, caller_from_ctx(ctx))
             .map_err(map_err)?;
+        let mut fd_flags = NewFdFlags::POSITIONED;
+        if self.fs.supports_append(number) {
+            fd_flags |= NewFdFlags::from_bits_retain(APPENDS);
+        }
         Ok(OpenResult::ThisScheme {
             number,
-            flags: NewFdFlags::POSITIONED,
+            flags: fd_flags,
         })
     }
 
@@ -108,10 +114,34 @@ impl<F: VirtualFs> SchemeSync for Adapter<F> {
         id: usize,
         buf: &[u8],
         offset: u64,
-        _fcntl_flags: u32,
+        fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> syscall::Result<usize> {
-        self.fs.write(id, offset, buf).map_err(map_err)
+        self.fs
+            .write_with_flags(id, offset, buf, fcntl_flags)
+            .map_err(map_err)
+    }
+
+    fn mmap_prep(
+        &mut self,
+        id: usize,
+        offset: u64,
+        size: usize,
+        flags: MapFlags,
+        _ctx: &CallerCtx,
+    ) -> syscall::Result<usize> {
+        self.fs.mmap_prep(id, offset, size, flags).map_err(map_err)
+    }
+
+    fn munmap(
+        &mut self,
+        id: usize,
+        offset: u64,
+        size: usize,
+        _flags: MunmapFlags,
+        _ctx: &CallerCtx,
+    ) -> syscall::Result<()> {
+        self.fs.munmap(id, offset, size).map_err(map_err)
     }
 
     fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> syscall::Result<u64> {

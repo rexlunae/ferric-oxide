@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use syscall::data::{Stat, StatVfs};
 use syscall::flag::{
-    O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC,
-    O_WRONLY,
+    AT_REMOVEDIR, MapFlags, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
+    O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
 };
 
 use crate::vfs::{
@@ -20,7 +20,19 @@ use crate::vfs::{
 };
 
 const DEVFS_SALT: u64 = 0x4445_5646_5300_0003;
+const SHM_PAGE_SIZE: usize = 4096;
 const SHM_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const SHM_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy, Debug)]
+struct AlignedPage([u8; SHM_PAGE_SIZE]);
+
+impl Default for AlignedPage {
+    fn default() -> Self {
+        Self([0u8; SHM_PAGE_SIZE])
+    }
+}
 
 /// Host/Redox backend supplying randomness and PTY enumeration to [`DevFs`].
 pub trait DevBackend {
@@ -67,12 +79,78 @@ impl DevBackend for MockDevBackend {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ShmFile {
+#[derive(Debug)]
+struct ShmInode {
     uid: u32,
     gid: u32,
     perm: u16,
-    data: Vec<u8>,
+    pages: Vec<AlignedPage>,
+    len: usize,
+    open_handles: usize,
+    active_maps: usize,
+    unlinked: bool,
+}
+
+impl ShmInode {
+    fn allocated_bytes(&self) -> usize {
+        self.pages.len().saturating_mul(SHM_PAGE_SIZE)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let Ok(start) = usize::try_from(offset) else {
+            return 0;
+        };
+        if start >= self.len || buf.is_empty() {
+            return 0;
+        }
+        let avail = self.len.saturating_sub(start).min(buf.len());
+        let mut done = 0usize;
+        while done < avail {
+            let pos = start.saturating_add(done);
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(avail.saturating_sub(done));
+            let Some(page) = self.pages.get(page_idx) else {
+                break;
+            };
+            buf[done..done + chunk].copy_from_slice(&page.0[page_off..page_off + chunk]);
+            done = done.saturating_add(chunk);
+        }
+        done
+    }
+
+    fn write_bytes_in_bounds(&mut self, start: usize, buf: &[u8]) {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = start.saturating_add(done);
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(buf.len().saturating_sub(done));
+            if let Some(page) = self.pages.get_mut(page_idx) {
+                page.0[page_off..page_off + chunk].copy_from_slice(&buf[done..done + chunk]);
+            }
+            done = done.saturating_add(chunk);
+        }
+    }
+
+    fn zero_range(&mut self, start: usize, end: usize) {
+        let mut pos = start;
+        while pos < end {
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(end.saturating_sub(pos));
+            if let Some(page) = self.pages.get_mut(page_idx) {
+                page.0[page_off..page_off + chunk].fill(0);
+            }
+            pos = pos.saturating_add(chunk);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +162,7 @@ enum DevHandleKind {
     Full,
     Random,
     ShmFile {
-        name: String,
+        inode_id: u64,
         readable: bool,
         writable: bool,
     },
@@ -103,18 +181,111 @@ struct DevHandle {
 pub struct DevFs<B: DevBackend> {
     backend: B,
     handles: HandleTable<DevHandle>,
-    shm: BTreeMap<String, ShmFile>,
+    shm_names: BTreeMap<String, u64>,
+    shm_inodes: BTreeMap<u64, ShmInode>,
+    next_shm_inode: u64,
+    shm_allocated_bytes: usize,
+    shm_total_cap: usize,
 }
 
 impl<B: DevBackend> DevFs<B> {
     /// Creates a new [`DevFs`] backed by `backend`.
     #[must_use]
     pub fn new(backend: B) -> Self {
+        Self::with_shm_quota(backend, SHM_MAX_TOTAL_BYTES)
+    }
+
+    /// Creates a new [`DevFs`] with an explicit total `/dev/shm` byte quota.
+    #[must_use]
+    pub fn with_shm_quota(backend: B, shm_total_cap: usize) -> Self {
         Self {
             backend,
             handles: HandleTable::new(),
-            shm: BTreeMap::new(),
+            shm_names: BTreeMap::new(),
+            shm_inodes: BTreeMap::new(),
+            next_shm_inode: 1,
+            shm_allocated_bytes: 0,
+            shm_total_cap,
         }
+    }
+
+    fn reclaim_shm_if_unused(&mut self, inode_id: u64) {
+        let should_drop = self.shm_inodes.get(&inode_id).is_some_and(|inode| {
+            inode.unlinked && inode.open_handles == 0 && inode.active_maps == 0
+        });
+        if should_drop && let Some(removed) = self.shm_inodes.remove(&inode_id) {
+            self.shm_allocated_bytes = self
+                .shm_allocated_bytes
+                .saturating_sub(removed.allocated_bytes());
+        }
+    }
+
+    fn ensure_shm_pages(&mut self, inode_id: u64, needed_pages: usize) -> Result<(), FsError> {
+        let needed_bytes = needed_pages
+            .checked_mul(SHM_PAGE_SIZE)
+            .ok_or(FsError::NoSpace)?;
+        if needed_bytes > SHM_MAX_FILE_BYTES {
+            return Err(FsError::NoSpace);
+        }
+        let Some(inode) = self.shm_inodes.get(&inode_id) else {
+            return Err(FsError::NotFound);
+        };
+        let cur_pages = inode.pages.len();
+        if needed_pages <= cur_pages {
+            return Ok(());
+        }
+        if inode.active_maps > 0 {
+            return Err(FsError::Busy);
+        }
+        let delta_bytes = needed_pages
+            .saturating_sub(cur_pages)
+            .saturating_mul(SHM_PAGE_SIZE);
+        let next_total = self
+            .shm_allocated_bytes
+            .checked_add(delta_bytes)
+            .ok_or(FsError::NoSpace)?;
+        if next_total > self.shm_total_cap {
+            return Err(FsError::NoSpace);
+        }
+        let inode = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        inode.pages.resize(needed_pages, AlignedPage::default());
+        self.shm_allocated_bytes = next_total;
+        Ok(())
+    }
+
+    fn resize_shm_inode(&mut self, inode_id: u64, new_len: usize) -> Result<(), FsError> {
+        if new_len > SHM_MAX_FILE_BYTES {
+            return Err(FsError::NoSpace);
+        }
+        let needed_pages = new_len.div_ceil(SHM_PAGE_SIZE);
+        self.ensure_shm_pages(inode_id, needed_pages)?;
+        let inode = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        let old_len = inode.len;
+        if new_len < old_len {
+            if inode.active_maps > 0 {
+                // Keep backing pages pinned at their existing addresses while mapped.
+                inode.zero_range(new_len, old_len);
+            } else {
+                let old_bytes = inode.allocated_bytes();
+                inode.pages.truncate(needed_pages);
+                let new_bytes = inode.allocated_bytes();
+                self.shm_allocated_bytes = self
+                    .shm_allocated_bytes
+                    .saturating_sub(old_bytes.saturating_sub(new_bytes));
+                let tail_end = needed_pages.saturating_mul(SHM_PAGE_SIZE);
+                if new_len < tail_end {
+                    inode.zero_range(new_len, tail_end);
+                }
+            }
+        }
+        inode.len = new_len;
+        Ok(())
     }
 
     fn insert_handle(
@@ -163,6 +334,57 @@ impl<B: DevBackend> DevFs<B> {
         Ok(self.insert_handle(path.to_owned(), DevHandleKind::Symlink(target), 0, 0, 0o777))
     }
 
+    fn reopen_shm_inode(
+        &mut self,
+        inode_id: u64,
+        path: String,
+        flags: usize,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        let is_stat = (flags & O_STAT) != 0;
+        let wants_dir = (flags & O_DIRECTORY) != 0;
+        if wants_dir {
+            return Err(FsError::NotDirectory);
+        }
+        let accmode = flags & O_ACCMODE;
+        let readable =
+            !is_stat && (accmode == O_RDONLY || accmode == (O_RDONLY | O_WRONLY) || accmode == 0);
+        let writable = !is_stat && (accmode == O_WRONLY || accmode == (O_RDONLY | O_WRONLY));
+        let trunc = (flags & O_TRUNC) != 0;
+
+        let (uid, gid, perm) = {
+            let existing = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
+            if !is_stat {
+                check_perm(
+                    existing.uid,
+                    existing.gid,
+                    existing.perm,
+                    caller,
+                    readable,
+                    writable,
+                )?;
+            }
+            (existing.uid, existing.gid, existing.perm)
+        };
+        if !is_stat && trunc && writable {
+            self.resize_shm_inode(inode_id, 0)?;
+        }
+        if let Some(existing) = self.shm_inodes.get_mut(&inode_id) {
+            existing.open_handles = existing.open_handles.saturating_add(1);
+        }
+        Ok(self.insert_handle(
+            path,
+            DevHandleKind::ShmFile {
+                inode_id,
+                readable,
+                writable,
+            },
+            uid,
+            gid,
+            perm,
+        ))
+    }
+
     fn open_shm_file(
         &mut self,
         name: &str,
@@ -184,56 +406,38 @@ impl<B: DevBackend> DevFs<B> {
         let writable = !is_stat && (accmode == O_WRONLY || accmode == (O_RDONLY | O_WRONLY));
         let create = (flags & O_CREAT) != 0;
         let excl = (flags & O_EXCL) != 0;
-        let trunc = (flags & O_TRUNC) != 0;
 
-        if let Some(existing) = self.shm.get_mut(name) {
+        if let Some(&inode_id) = self.shm_names.get(name) {
             if create && excl {
                 return Err(FsError::AlreadyExists);
             }
-            if !is_stat {
-                check_perm(
-                    existing.uid,
-                    existing.gid,
-                    existing.perm,
-                    caller,
-                    readable,
-                    writable,
-                )?;
-                if trunc && writable {
-                    existing.data.clear();
-                }
-            }
-            let (uid, gid, perm) = (existing.uid, existing.gid, existing.perm);
-            return Ok(self.insert_handle(
-                format!("/shm/{name}"),
-                DevHandleKind::ShmFile {
-                    name: name.to_owned(),
-                    readable,
-                    writable,
-                },
-                uid,
-                gid,
-                perm,
-            ));
+            return self.reopen_shm_inode(inode_id, format!("/shm/{name}"), flags, caller);
         }
 
         if !create {
             return Err(FsError::NotFound);
         }
         let mode = ((flags & 0o777) as u16).max(0o600);
-        self.shm.insert(
-            name.to_owned(),
-            ShmFile {
+        let inode_id = self.next_shm_inode;
+        self.next_shm_inode = self.next_shm_inode.saturating_add(1);
+        self.shm_names.insert(name.to_owned(), inode_id);
+        self.shm_inodes.insert(
+            inode_id,
+            ShmInode {
                 uid: caller.uid,
                 gid: caller.gid,
                 perm: mode,
-                data: Vec::new(),
+                pages: Vec::new(),
+                len: 0,
+                open_handles: 1,
+                active_maps: 0,
+                unlinked: false,
             },
         );
         Ok(self.insert_handle(
             format!("/shm/{name}"),
             DevHandleKind::ShmFile {
-                name: name.to_owned(),
+                inode_id,
                 readable,
                 writable,
             },
@@ -331,9 +535,13 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 }
                 check_readonly_open_flags(NodeKind::Directory, flags, path)?;
                 let entries = self
-                    .shm
-                    .keys()
-                    .map(|name| dir_rec(&format!("/shm/{name}"), name, NodeKind::Regular))
+                    .shm_names
+                    .iter()
+                    .map(|(name, &inode_id)| DirRecord {
+                        ino: shm_inode_number(inode_id),
+                        name: name.clone(),
+                        kind: NodeKind::Regular,
+                    })
                     .collect();
                 Ok(self.insert_handle(
                     String::from("/shm"),
@@ -368,8 +576,33 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         }
     }
 
+    fn open_relative(
+        &mut self,
+        dirfd: HandleId,
+        path: &str,
+        flags: usize,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        if path.is_empty() {
+            let h = self.handles.get(dirfd)?.clone();
+            if let DevHandleKind::ShmFile { inode_id, .. } = h.kind {
+                return self.reopen_shm_inode(inode_id, h.path, flags, caller);
+            }
+        }
+        let base = self.path(dirfd)?.to_owned();
+        let joined = join_relative_path(&base, path)?;
+        self.open(&joined, flags, caller)
+    }
+
     fn close(&mut self, id: HandleId) {
-        let _ = self.handles.remove(id);
+        if let Some(removed) = self.handles.remove(id)
+            && let DevHandleKind::ShmFile { inode_id, .. } = removed.kind
+        {
+            if let Some(inode) = self.shm_inodes.get_mut(&inode_id) {
+                inode.open_handles = inode.open_handles.saturating_sub(1);
+            }
+            self.reclaim_shm_if_unused(inode_id);
+        }
     }
 
     fn read(&mut self, id: HandleId, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -383,56 +616,140 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 Ok(buf.len())
             }
             DevHandleKind::Random => self.backend.fill_random(buf),
-            DevHandleKind::ShmFile { name, readable, .. } => {
+            DevHandleKind::ShmFile {
+                inode_id, readable, ..
+            } => {
                 if !readable {
                     return Err(FsError::BadHandle);
                 }
-                let file = self.shm.get(&name).ok_or(FsError::NotFound)?;
-                Ok(read_slice_at(&file.data, offset, buf))
+                let file = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
+                Ok(file.read_at(offset, buf))
             }
         }
     }
 
     fn write(&mut self, id: HandleId, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.write_with_flags(id, offset, buf, 0)
+    }
+
+    fn write_with_flags(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        buf: &[u8],
+        fcntl_flags: u32,
+    ) -> Result<usize, FsError> {
         let kind = self.handles.get(id)?.kind.clone();
         match kind {
             DevHandleKind::Directory(_) => Err(FsError::IsDirectory),
             DevHandleKind::Symlink(_) => Err(FsError::BadHandle),
             DevHandleKind::Null | DevHandleKind::Zero | DevHandleKind::Random => Ok(buf.len()),
             DevHandleKind::Full => Err(FsError::NoSpace),
-            DevHandleKind::ShmFile { name, writable, .. } => {
+            DevHandleKind::ShmFile {
+                inode_id, writable, ..
+            } => {
                 if !writable {
                     return Err(FsError::BadHandle);
                 }
-                let file = self.shm.get_mut(&name).ok_or(FsError::NotFound)?;
-                let start = usize::try_from(offset).map_err(|_| FsError::NoSpace)?;
+                let cur_len = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?.len;
+                let start = if (fcntl_flags as usize & O_APPEND) != 0 {
+                    cur_len
+                } else {
+                    usize::try_from(offset).map_err(|_| FsError::NoSpace)?
+                };
                 let end = start.checked_add(buf.len()).ok_or(FsError::NoSpace)?;
                 if end > SHM_MAX_FILE_BYTES {
                     return Err(FsError::NoSpace);
                 }
-                if end > file.data.len() {
-                    file.data.resize(end, 0);
+                let needed_pages = end.div_ceil(SHM_PAGE_SIZE);
+                self.ensure_shm_pages(inode_id, needed_pages)?;
+                let file = self
+                    .shm_inodes
+                    .get_mut(&inode_id)
+                    .ok_or(FsError::NotFound)?;
+                if start > file.len {
+                    file.zero_range(file.len, start);
                 }
-                file.data[start..end].copy_from_slice(buf);
+                file.write_bytes_in_bounds(start, buf);
+                if end > file.len {
+                    file.len = end;
+                }
                 Ok(buf.len())
             }
         }
     }
 
+    fn supports_append(&self, id: HandleId) -> bool {
+        self.handles
+            .get(id)
+            .is_ok_and(|h| matches!(h.kind, DevHandleKind::ShmFile { .. }))
+    }
+
+    fn mmap_prep(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        size: usize,
+        flags: MapFlags,
+    ) -> Result<usize, FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        let DevHandleKind::ShmFile {
+            inode_id,
+            readable,
+            writable,
+        } = kind
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if size == 0 || !offset.is_multiple_of(SHM_PAGE_SIZE as u64) {
+            return Err(FsError::InvalidArgument);
+        }
+        if !readable {
+            return Err(FsError::PermissionDenied);
+        }
+        if flags.contains(MapFlags::MAP_SHARED) && flags.contains(MapFlags::PROT_WRITE) && !writable
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        let off_usize = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+        let end = off_usize
+            .checked_add(size)
+            .ok_or(FsError::InvalidArgument)?;
+        let needed_pages = end.div_ceil(SHM_PAGE_SIZE);
+        self.ensure_shm_pages(inode_id, needed_pages)?;
+        let file = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        file.active_maps = file.active_maps.saturating_add(1);
+        let base_addr = file.pages.as_ptr() as usize;
+        base_addr
+            .checked_add(off_usize)
+            .ok_or(FsError::InvalidArgument)
+    }
+
+    fn munmap(&mut self, id: HandleId, _offset: u64, _size: usize) -> Result<(), FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        if let DevHandleKind::ShmFile { inode_id, .. } = kind {
+            if let Some(file) = self.shm_inodes.get_mut(&inode_id) {
+                file.active_maps = file.active_maps.saturating_sub(1);
+            }
+            self.reclaim_shm_if_unused(inode_id);
+        }
+        Ok(())
+    }
+
     fn truncate(&mut self, id: HandleId, len: u64) -> Result<(), FsError> {
         let kind = self.handles.get(id)?.kind.clone();
         match kind {
-            DevHandleKind::ShmFile { name, writable, .. } => {
+            DevHandleKind::ShmFile {
+                inode_id, writable, ..
+            } => {
                 if !writable {
                     return Err(FsError::InvalidArgument);
                 }
                 let new_len = usize::try_from(len).map_err(|_| FsError::NoSpace)?;
-                if new_len > SHM_MAX_FILE_BYTES {
-                    return Err(FsError::NoSpace);
-                }
-                let file = self.shm.get_mut(&name).ok_or(FsError::NotFound)?;
-                file.data.resize(new_len, 0);
-                Ok(())
+                self.resize_shm_inode(inode_id, new_len)
             }
             _ => Err(FsError::ReadOnly),
         }
@@ -442,7 +759,7 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         &mut self,
         dirfd: HandleId,
         path: &str,
-        _flags: usize,
+        flags: usize,
         caller: Caller,
     ) -> Result<(), FsError> {
         let base = self.path(dirfd)?.to_owned();
@@ -453,13 +770,21 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         if name.is_empty() || name.contains('/') {
             return Err(FsError::NotFound);
         }
-        let file = self.shm.get(name).ok_or(FsError::NotFound)?;
+        let &inode_id = self.shm_names.get(name).ok_or(FsError::NotFound)?;
+        if (flags & AT_REMOVEDIR) != 0 {
+            return Err(FsError::NotDirectory);
+        }
+        let file = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
         // `/dev/shm` carries the sticky bit (0o1777): only root or the file
         // owner may unlink an entry.
         if caller.uid != 0 && caller.uid != file.uid {
             return Err(FsError::NotPermitted);
         }
-        self.shm.remove(name);
+        self.shm_names.remove(name);
+        if let Some(inode) = self.shm_inodes.get_mut(&inode_id) {
+            inode.unlinked = true;
+        }
+        self.reclaim_shm_if_unused(inode_id);
         Ok(())
     }
 
@@ -469,23 +794,41 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
 
     fn stat(&self, id: HandleId) -> Result<Stat, FsError> {
         let h = self.handles.get(id)?;
-        let ino = synthetic_inode(DEVFS_SALT, &h.path);
-        let (kind, size, uid, gid, perm) = match &h.kind {
-            DevHandleKind::Directory(_) => (NodeKind::Directory, 0, h.uid, h.gid, h.perm),
-            DevHandleKind::Symlink(target) => {
-                (NodeKind::Symlink, target.len() as u64, h.uid, h.gid, h.perm)
-            }
+        let (ino, kind, size, uid, gid, perm) = match &h.kind {
+            DevHandleKind::Directory(_) => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::Directory,
+                0,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
+            DevHandleKind::Symlink(target) => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::Symlink,
+                target.len() as u64,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
             DevHandleKind::Null
             | DevHandleKind::Zero
             | DevHandleKind::Full
-            | DevHandleKind::Random => (NodeKind::CharDevice, 0, h.uid, h.gid, h.perm),
-            DevHandleKind::ShmFile { name, .. } => {
-                let f = self.shm.get(name);
-                let sz = f.map_or(0, |f| f.data.len() as u64);
+            | DevHandleKind::Random => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::CharDevice,
+                0,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
+            DevHandleKind::ShmFile { inode_id, .. } => {
+                let f = self.shm_inodes.get(inode_id);
+                let sz = f.map_or(0, |f| f.len as u64);
                 let u = f.map_or(h.uid, |f| f.uid);
                 let g = f.map_or(h.gid, |f| f.gid);
                 let p = f.map_or(h.perm, |f| f.perm);
-                (NodeKind::Regular, sz, u, g, p)
+                (shm_inode_number(*inode_id), NodeKind::Regular, sz, u, g, p)
             }
         };
         Ok(make_stat(ino, kind, perm, uid, gid, size))
@@ -493,12 +836,11 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
 
     fn statvfs(&self, id: HandleId) -> Result<StatVfs, FsError> {
         let _ = self.handles.get(id)?;
-        let used: u64 = self.shm.values().map(|f| f.data.len() as u64).sum();
-        let total_blocks = (SHM_MAX_FILE_BYTES as u64) / 4096;
-        let used_blocks = used.div_ceil(4096);
+        let total_blocks = (self.shm_total_cap as u64) / (SHM_PAGE_SIZE as u64);
+        let used_blocks = (self.shm_allocated_bytes as u64).div_ceil(SHM_PAGE_SIZE as u64);
         let free_blocks = total_blocks.saturating_sub(used_blocks);
         Ok(StatVfs {
-            f_bsize: 4096,
+            f_bsize: SHM_PAGE_SIZE as u32,
             f_blocks: total_blocks,
             f_bfree: free_blocks,
             f_bavail: free_blocks,
@@ -512,6 +854,10 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             _ => Err(FsError::NotDirectory),
         }
     }
+}
+
+fn shm_inode_number(inode_id: u64) -> u64 {
+    DEVFS_SALT ^ inode_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 fn dir_rec(full_path: &str, name: &str, kind: NodeKind) -> DirRecord {
@@ -641,5 +987,89 @@ mod tests {
             fs.open("stdin", O_RDONLY, caller).expect_err("exdev"),
             FsError::CrossSchemeSymlink
         );
+    }
+
+    #[test]
+    fn shm_append_rmdir_stale_fd_quota_and_mmap_prep_work() {
+        let mut fs = DevFs::with_shm_quota(MockDevBackend::default(), 2 * SHM_PAGE_SIZE);
+        let alice = Caller::new(10, 1000, 1000);
+        let bob = Caller::new(11, 2000, 2000);
+
+        // O_APPEND appends at end instead of overwriting offset 0.
+        let fd_a = fs
+            .open("shm/app", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("create app");
+        assert!(fs.supports_append(fd_a));
+        assert_eq!(fs.write_with_flags(fd_a, 0, b"abc", 0).expect("w1"), 3);
+        assert_eq!(
+            fs.write_with_flags(fd_a, 0, b"X", O_APPEND as u32)
+                .expect("w2"),
+            1
+        );
+        let mut buf = [0u8; 8];
+        let n = fs.read(fd_a, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"abcX");
+
+        // AT_REMOVEDIR rejects regular shm files with ENOTDIR and preserves file.
+        let root = fs.open("/", O_RDONLY | O_DIRECTORY, alice).expect("root");
+        assert_eq!(
+            fs.unlink(root, "shm/app", AT_REMOVEDIR, alice)
+                .expect_err("enotdir"),
+            FsError::NotDirectory
+        );
+        assert_eq!(fs.stat(fd_a).expect("still exists").st_size, 4);
+
+        // Stale descriptor isolation: unlink + recreate by Bob does NOT expose
+        // Bob's file to Alice's old descriptor.
+        fs.unlink(root, "shm/app", 0, alice).expect("unlink");
+        let fd_b = fs
+            .open("shm/app", O_RDWR | O_CREAT | O_EXCL | 0o600, bob)
+            .expect("bob create");
+        assert_eq!(fs.write(fd_b, 0, b"secret").expect("bob write"), 6);
+        let n = fs.read(fd_a, 0, &mut buf).expect("alice still reads old");
+        assert_eq!(&buf[..n], b"abcX");
+        assert_ne!(
+            fs.stat(fd_a).expect("stat a").st_ino,
+            fs.stat(fd_b).expect("stat b").st_ino
+        );
+
+        // Global quota cap: two files already use 2 pages (8 KiB); a third fails with NoSpace.
+        let fd_c = fs
+            .open("shm/over", O_RDWR | O_CREAT | O_EXCL | 0o600, bob)
+            .expect("over");
+        assert_eq!(
+            fs.truncate(fd_c, 4096).expect_err("quota"),
+            FsError::NoSpace
+        );
+        // Closing Alice's unlinked descriptor frees its backing page.
+        fs.close(fd_a);
+        fs.truncate(fd_c, 4096).expect("freed quota");
+
+        // MAP_SHARED mmap_prep returns a page-aligned backing address and
+        // rejects writable shared mappings on read-only handles.
+        let addr = fs
+            .mmap_prep(
+                fd_c,
+                0,
+                4096,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+            )
+            .expect("mmap_prep");
+        assert_eq!(addr % SHM_PAGE_SIZE, 0);
+        let ro = fs.open("shm/over", O_RDONLY, bob).expect("ro");
+        assert_eq!(
+            fs.mmap_prep(
+                ro,
+                0,
+                4096,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE
+            )
+            .expect_err("eacces"),
+            FsError::PermissionDenied
+        );
+        fs.munmap(fd_c, 0, 4096).expect("munmap");
+        fs.close(ro);
+        fs.close(fd_b);
+        fs.close(fd_c);
     }
 }

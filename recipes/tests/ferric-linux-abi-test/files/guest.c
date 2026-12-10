@@ -1745,6 +1745,34 @@ void guest_main(uintptr_t *sp) {
     if (!cstrcontains(linkbuf, "ferric-linux-abi-guest")) {
         fail(200, "readlinkat /proc/self/exe did not contain guest name");
     }
+    /* Follow a virtual cross-scheme symlink (/proc/self/exe) via openat (not just readlink) */
+    {
+        long exe_fd = sys4(NR_OPENAT, -100, (long)"/proc/self/exe", 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+        if (exe_fd < 0) {
+            fail(200, "openat /proc/self/exe (virtual symlink follow) failed");
+        }
+        uint8_t elf_hdr[4] = {0};
+        if (sys3(NR_READ, exe_fd, (long)elf_hdr, 4) != 4 ||
+            elf_hdr[0] != 0x7f || elf_hdr[1] != 'E' || elf_hdr[2] != 'L' || elf_hdr[3] != 'F') {
+            fail(200, "read from followed /proc/self/exe did not start with ELF magic");
+        }
+        (void)sys1(NR_CLOSE, exe_fd);
+    }
+
+    /* /proc/thread-self readlink and status */
+    rlen = sys4(NR_READLINKAT, -100, (long)"/proc/thread-self", (long)linkbuf, sizeof(linkbuf) - 1);
+    if (rlen <= 0) {
+        fail(201, "readlinkat /proc/thread-self failed");
+    }
+    linkbuf[rlen] = '\0';
+    if (!cstrcontains(linkbuf, "/task/")) {
+        fail(201, "readlinkat /proc/thread-self did not contain /task/");
+    }
+    if (read_text_file("/proc/thread-self/status", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "Tgid:\t")) {
+        fail(201, "read /proc/thread-self/status failed");
+    }
+
     rlen = sys4(NR_READLINKAT, -100, (long)"/proc/self/cwd", (long)linkbuf, sizeof(linkbuf) - 1);
     if (rlen <= 0) {
         fail(201, "readlinkat /proc/self/cwd failed");
@@ -1797,6 +1825,49 @@ void guest_main(uintptr_t *sp) {
     (void)sys1(NR_CLOSE, reopened_fd);
     (void)sys1(NR_CLOSE, pfd_l3[0]);
     (void)sys1(NR_CLOSE, pfd_l3[1]);
+
+    /* Reopening a regular file via /proc/self/fd/<n> creates an independent cursor */
+    {
+        (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-reopen", 0);
+        long rf = sys4(NR_OPENAT, -100, (long)"/tmp/ferric-l3-reopen", 2 | 0100 | 01000 | 02000000, 0600);
+        if (rf < 0 || sys3(NR_WRITE, rf, (long)"hello", 5) != 5) {
+            fail(206, "setup /tmp/ferric-l3-reopen failed");
+        }
+        /* Cursor on `rf` is now at EOF (5). Reopen via /proc/self/fd/<rf>. */
+        char rf_path[64];
+        const char *pfx = "/proc/self/fd/";
+        size_t pos = 0;
+        while (pfx[pos]) {
+            rf_path[pos] = pfx[pos];
+            pos++;
+        }
+        int v = (int)rf;
+        char digits[16];
+        size_t d = 0;
+        if (v == 0) {
+            digits[d++] = '0';
+        } else {
+            while (v > 0 && d < sizeof(digits)) {
+                digits[d++] = (char)('0' + (v % 10));
+                v /= 10;
+            }
+        }
+        while (d > 0) {
+            rf_path[pos++] = digits[--d];
+        }
+        rf_path[pos] = '\0';
+        long rf2 = sys4(NR_OPENAT, -100, (long)rf_path, 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+        if (rf2 < 0) {
+            fail(206, "reopen regular file via /proc/self/fd/<n> failed");
+        }
+        char rbuf2[8] = {0};
+        if (sys3(NR_READ, rf2, (long)rbuf2, 5) != 5 || !cstreq(rbuf2, "hello")) {
+            fail(206, "reopened /proc/self/fd regular file shared EOF cursor");
+        }
+        (void)sys1(NR_CLOSE, rf2);
+        (void)sys1(NR_CLOSE, rf);
+        (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-reopen", 0);
+    }
 
     /* /sys (sysfsd) CPU topology, PCI bus, DRM/input classes */
     if (read_text_file("/sys/devices/system/cpu/online", l3buf, sizeof(l3buf)) <= 0 ||
@@ -1862,7 +1933,72 @@ void guest_main(uintptr_t *sp) {
     if (sys2(NR_FTRUNCATE, shm_fd, 3) != 0) {
         fail(219, "ftruncate /dev/shm/ferric-l3-shm failed");
     }
+    /* O_APPEND on /dev/shm must append at end (offset 3), not overwrite offset 0 */
+    {
+        long app_fd = sys4(
+            NR_OPENAT,
+            -100,
+            (long)"/dev/shm/ferric-l3-shm",
+            2 | 02000 | 02000000 /* O_RDWR|O_APPEND|O_CLOEXEC */,
+            0
+        );
+        if (app_fd < 0 || sys3(NR_WRITE, app_fd, (long)"-app", 4) != 4) {
+            fail(219, "O_APPEND write to /dev/shm/ferric-l3-shm failed");
+        }
+        char app_rb[16] = {0};
+        if (sys4(NR_PREAD64, app_fd, (long)app_rb, 7, 0) != 7 || !cstreq(app_rb, "shm-app")) {
+            fail(219, "O_APPEND on /dev/shm overwrote instead of appending");
+        }
+        (void)sys1(NR_CLOSE, app_fd);
+    }
+    /* MAP_SHARED on /dev/shm must share writes across two processes */
+    {
+        if (sys2(NR_FTRUNCATE, shm_fd, 4096) != 0) {
+            fail(219, "ftruncate /dev/shm to 4096 for MAP_SHARED failed");
+        }
+        char *p_map = (char *)sys6(NR_MMAP, 0, 4096, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, shm_fd, 0);
+        if ((long)p_map < 0 && (long)p_map >= -4095) {
+            fail(219, "mmap(MAP_SHARED) on /dev/shm failed");
+        }
+        p_map[0] = 'P';
+        p_map[1] = '1';
+        p_map[2] = '\0';
+        long shm_pid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+        if (shm_pid < 0) {
+            fail(219, "fork for /dev/shm MAP_SHARED test failed");
+        }
+        if (shm_pid == 0) {
+            long cfd = sys4(NR_OPENAT, -100, (long)"/dev/shm/ferric-l3-shm", 2 | 02000000, 0);
+            if (cfd < 0) {
+                sys1(NR_EXIT_GROUP, 51);
+            }
+            char *c_map = (char *)sys6(NR_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, cfd, 0);
+            if ((long)c_map < 0 && (long)c_map >= -4095) {
+                sys1(NR_EXIT_GROUP, 52);
+            }
+            if (c_map[0] != 'P' || c_map[1] != '1') {
+                sys1(NR_EXIT_GROUP, 53);
+            }
+            c_map[0] = 'C';
+            c_map[1] = '2';
+            (void)sys2(NR_MUNMAP, (long)c_map, 4096);
+            (void)sys1(NR_CLOSE, cfd);
+            sys1(NR_EXIT_GROUP, 0);
+        }
+        wstatus = 0;
+        wpid = sys4(NR_WAIT4, shm_pid, (long)&wstatus, 0, 0);
+        if (wpid != shm_pid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 0) {
+            fail(219, "/dev/shm MAP_SHARED child failed");
+        }
+        if (p_map[0] != 'C' || p_map[1] != '2') {
+            fail(219, "parent did not observe child MAP_SHARED write on /dev/shm");
+        }
+        (void)sys2(NR_MUNMAP, (long)p_map, 4096);
+    }
     (void)sys1(NR_CLOSE, shm_fd);
+    if (sys3(NR_UNLINKAT, -100, (long)"/dev/shm/ferric-l3-shm", 0x200 /* AT_REMOVEDIR */) != -20 /* -ENOTDIR */) {
+        fail(220, "rmdir on regular /dev/shm file did not return -ENOTDIR");
+    }
     if (sys3(NR_UNLINKAT, -100, (long)"/dev/shm/ferric-l3-shm", 0) != 0) {
         fail(220, "unlinkat /dev/shm/ferric-l3-shm failed");
     }
@@ -1914,10 +2050,21 @@ void guest_main(uintptr_t *sp) {
         if (sys2(NR_GETCWD, (long)ch_cwd, sizeof(ch_cwd)) <= 0 || !cstreq(ch_cwd, "/")) {
             sys1(NR_EXIT_GROUP, 63);
         }
+        /* `chdir("..")` from chroot root must stay clamped at `/` */
+        if (sys1(NR_CHDIR, (long)"..") != 0) {
+            sys1(NR_EXIT_GROUP, 67);
+        }
+        if (sys2(NR_GETCWD, (long)ch_cwd, sizeof(ch_cwd)) <= 0 || !cstreq(ch_cwd, "/")) {
+            sys1(NR_EXIT_GROUP, 68);
+        }
         char ch_rb[64] = {0};
         if (read_text_file("/etc/hello.txt", ch_rb, sizeof(ch_rb)) != 13 ||
             !cstreq(ch_rb, "inside-chroot")) {
             sys1(NR_EXIT_GROUP, 64);
+        }
+        if (read_text_file("/etc/../etc/hello.txt", ch_rb, sizeof(ch_rb)) != 13 ||
+            !cstreq(ch_rb, "inside-chroot")) {
+            sys1(NR_EXIT_GROUP, 69);
         }
         /* Bind-shared ABI filesystems remain accessible inside chroot */
         char ch_proc[128] = {0};

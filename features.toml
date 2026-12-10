@@ -1188,8 +1188,8 @@ help = """
 Compile the kernel's Tier 1 Linux ABI personality (Phase L): per-context
 Abi::Linux selection through proc:<id>/abi, in-kernel Linux syscall dispatch
 for x86_64 and aarch64 over Ferric's memory, futex, time, and descriptor
-primitives, and the procfsd/sysfsd/devfsd ABI filesystem daemons
-(recipes/core/ferric-linuxfs)."""
+primitives, `/scheme/sys/proc` process introspection (`sys_proc`), and the
+procfsd/sysfsd/devfsd ABI filesystem daemons (recipes/core/ferric-linuxfs)."""
 
 [[option.effect]]
 when = "value"

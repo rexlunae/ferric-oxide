@@ -196,27 +196,22 @@ fn resolve_exdev_target(
     )
     .map_err(map_err)?;
     let mut path_buf = vec![0u8; PATH_MAX];
-    let fpath_res = {
+    // Read the symlink payload first (`devfs`/`procfs`/`sysfs` and regular
+    // RedoxFS symlinks store their target as the symlink's readable contents).
+    // Only fall back to `fpath_kernel` when `read_kernel` fails (for example
+    // RedoxFS `Handle::ResourceExternal`, which returns `EXDEV` on read and
+    // exposes the external target via `fpath`) or returns zero bytes.
+    let read_res = {
         let (scheme, num) = {
             let d = sym_desc.read(token.token());
             (d.scheme_ref.upgrade().map_err(map_err), d.number)
         };
         match scheme {
-            Ok(s) => s.fpath_kernel(num, &mut path_buf, token),
+            Ok(s) => match s.read_kernel(num, &mut path_buf, 0, 0, token) {
+                Ok(n) if n > 0 => Ok(n),
+                _ => s.fpath_kernel(num, &mut path_buf, token),
+            },
             Err(_) => Err(Error::new(EBADF)),
-        }
-    };
-    let read_res = match fpath_res {
-        Ok(n) if n > 0 => Ok(n),
-        _ => {
-            let (scheme, num) = {
-                let d = sym_desc.read(token.token());
-                (d.scheme_ref.upgrade().map_err(map_err), d.number)
-            };
-            match scheme {
-                Ok(s) => s.read_kernel(num, &mut path_buf, 0, 0, token),
-                Err(_) => Err(Error::new(EBADF)),
-            }
         }
     };
     release_description(sym_desc, token);
@@ -563,10 +558,10 @@ fn resolve_dir_components(
         );
     }
 
+    let (_, cwd_fd_opt, cached_cwd, root_prefix, _) = current_ns_cwd(token);
     let mut cur_desc = if raw_dir.starts_with('/') {
         open_linux_description(AT_FDCWD, "/", REDOX_O_STAT | REDOX_O_DIRECTORY, 0, token)?
     } else if start_dirfd == AT_FDCWD {
-        let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
         if let Some(cwd_fd) = cwd_fd_opt
             && let Ok(cwd_desc) = file_description(cwd_fd, token)
         {
@@ -590,7 +585,7 @@ fn resolve_dir_components(
             continue;
         }
         let cur_linux = match raw_fpath_of(&cur_desc, token) {
-            Ok(s) => redox_fpath_to_linux(&s),
+            Ok(s) => fpath_to_linux_in_root(&s, &root_prefix),
             Err(err) => {
                 release_description(cur_desc, token);
                 return Err(err);
@@ -675,7 +670,7 @@ pub(super) fn open_linux_description(
         if leaf == "." || leaf == ".." {
             let dir_desc = resolve_dir_components(dirfd_raw, trimmed, token)?;
             let dir_linux = match raw_fpath_of(&dir_desc, token) {
-                Ok(s) => redox_fpath_to_linux(&s),
+                Ok(s) => fpath_to_linux_in_root(&s, &root_prefix),
                 Err(err) => {
                     release_description(dir_desc, token);
                     return Err(err);
@@ -693,7 +688,7 @@ pub(super) fn open_linux_description(
         }
         let parent_desc = resolve_dir_components(dirfd_raw, parent_raw, token)?;
         let parent_linux = match raw_fpath_of(&parent_desc, token) {
-            Ok(s) => redox_fpath_to_linux(&s),
+            Ok(s) => fpath_to_linux_in_root(&s, &root_prefix),
             Err(err) => {
                 release_description(parent_desc, token);
                 return Err(err);
@@ -738,7 +733,7 @@ pub(super) fn open_linux_description(
                 let base_str_res = raw_fpath_of(&base_desc, token);
                 release_description(base_desc, token);
                 let base_str = base_str_res?;
-                let base_linux = redox_fpath_to_linux(&base_str);
+                let base_linux = fpath_to_linux_in_root(&base_str, &root_prefix);
                 let abs = normalize_posix_path(&base_linux, raw_path);
                 return open_absolute_with_ctx(
                     ns_fd_opt,
@@ -776,7 +771,8 @@ pub(super) fn open_linux_description(
                     return open_absolute_resolved(&next_path, eff_flags, redox_fcntl_flags, token);
                 }
                 Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
-                    let live_res = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
+                    let live_res = raw_fpath_of(&cwd_desc, token)
+                        .map(|s| fpath_to_linux_in_root(&s, &root_prefix));
                     release_description(cwd_desc, token);
                     let base = live_res?;
                     let abs = normalize_posix_path(&base, raw_path);
@@ -859,7 +855,21 @@ fn open_absolute_with_ctx(
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<LockedFileDescription>> {
     let ns_fd = ns_fd_opt.ok_or(LinuxErrno::ENOENT)?;
-    let mut cur_path = String::from(initial_path);
+    let (own_pid, own_tid) = {
+        let cur = context::current();
+        let g = cur.read(token.token());
+        let tid = if g.linux.tid != 0 { g.linux.tid } else { g.pid };
+        (g.pid, tid)
+    };
+    let mut cur_path = if initial_path == "/proc/thread-self"
+        && (redox_flags & (REDOX_O_SYMLINK | REDOX_O_NOFOLLOW)) == 0
+    {
+        format!("/proc/{own_pid}/task/{own_tid}")
+    } else if let Some(rest) = initial_path.strip_prefix("/proc/thread-self/") {
+        format!("/proc/{own_pid}/task/{own_tid}/{rest}")
+    } else {
+        String::from(initial_path)
+    };
 
     for _ in 0..SYMLOOP_MAX {
         let (scheme_name, rel_path, fallback_file_rel) =
@@ -904,6 +914,128 @@ fn open_absolute_with_ctx(
         }
     }
     Err(LinuxErrno::ELOOP)
+}
+
+/// Reopens an existing file description (for `/proc/self/fd/<n>` and
+/// `/dev/{fd/<n>,stdin,stdout,stderr}`), producing a fresh `FileDescription`
+/// with an independent cursor and the caller's requested open flags while
+/// preserving inode identity.
+fn reopen_existing_description(
+    existing: Arc<LockedFileDescription>,
+    flags_u32: u32,
+    redox_flags: usize,
+    redox_fcntl_flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Arc<LockedFileDescription>> {
+    let (scheme_ref, num, dflags, internal_flags) = {
+        let d = existing.read(token.token());
+        (
+            d.scheme_ref.clone(),
+            d.number,
+            d.flags as usize,
+            d.internal_flags,
+        )
+    };
+
+    // Kernel pipe: allocate a fresh FileDescription with only the newly
+    // requested status flags (so `O_NONBLOCK` is never inherited from the
+    // original description) and increment the pipe endpoint refcount.
+    if matches!(
+        scheme_ref,
+        crate::context::file::KernelSchemeRef::Global(syscall::data::GlobalSchemes::Pipe)
+    ) {
+        if (redox_flags & REDOX_O_DIRECTORY) != 0 {
+            release_description(existing, token);
+            return Err(LinuxErrno::ENOTDIR);
+        }
+        let acc_ok = if (flags_u32 & O_PATH) != 0 {
+            true
+        } else {
+            let req_acc = flags_u32 & O_ACCMODE;
+            let is_writer = (num & 1) != 0;
+            let want_read = req_acc != O_WRONLY;
+            let want_write = req_acc != O_RDONLY;
+            (!want_read || !is_writer) && (!want_write || is_writer)
+        };
+        if !acc_ok {
+            release_description(existing, token);
+            return Err(LinuxErrno::EACCES);
+        }
+        let new_num = match crate::scheme::pipe::reopen_end(num, token) {
+            Ok(id) => id,
+            Err(err) => {
+                release_description(existing, token);
+                return Err(map_err(err));
+            }
+        };
+        release_description(existing, token);
+        return Ok(Arc::new(RwLock::new(FileDescription {
+            offset: 0,
+            internal_flags,
+            scheme_ref,
+            number: new_num,
+            flags: redox_flags as u32,
+        })));
+    }
+
+    // Try inode-preserving empty-path reopen (`RedoxFS`, `ramfs`, `devfs`).
+    match open_on_desc(&existing, "", redox_flags, redox_fcntl_flags, token) {
+        Ok(fresh) => {
+            release_description(existing, token);
+            return Ok(fresh);
+        }
+        Err(err)
+            if matches!(
+                err.errno,
+                syscall::error::EACCES
+                    | syscall::error::EPERM
+                    | syscall::error::ENOTDIR
+                    | syscall::error::EISDIR
+                    | syscall::error::EROFS
+                    | syscall::error::EBUSY
+            ) =>
+        {
+            release_description(existing, token);
+            return Err(map_err(err));
+        }
+        Err(_) => {}
+    }
+
+    // Fallback for non-seekable character/device/socket schemes that do not
+    // implement empty-path reopen. Never silently share a regular-file cursor.
+    let st = stat_from_description(&existing, token).ok();
+    if st
+        .as_ref()
+        .is_some_and(|s| (s.st_mode & MODE_TYPE) == syscall::flag::MODE_FILE)
+    {
+        release_description(existing, token);
+        return Err(LinuxErrno::EOPNOTSUPP);
+    }
+    let acc_ok = if (flags_u32 & O_PATH) != 0 {
+        true
+    } else {
+        let req_acc = flags_u32 & O_ACCMODE;
+        let have_acc = dflags & REDOX_O_ACCMODE;
+        let want_read = req_acc != O_WRONLY;
+        let want_write = req_acc != O_RDONLY;
+        let have_read = have_acc != REDOX_O_WRONLY;
+        let have_write = have_acc != REDOX_O_RDONLY;
+        (!want_read || have_read) && (!want_write || have_write)
+    };
+    if !acc_ok {
+        release_description(existing, token);
+        return Err(LinuxErrno::EACCES);
+    }
+    if (redox_flags & REDOX_O_DIRECTORY) != 0 {
+        let is_dir = st
+            .as_ref()
+            .is_some_and(|s| (s.st_mode & MODE_TYPE) == MODE_DIR);
+        if !is_dir {
+            release_description(existing, token);
+            return Err(LinuxErrno::ENOTDIR);
+        }
+    }
+    Ok(existing)
 }
 
 /// Linux `openat(2)` (and `open(2)` on `x86_64` with `AT_FDCWD`).
@@ -960,10 +1092,12 @@ pub(super) fn linux_openat(
 
     // Fast path for opening process-self file descriptor aliases
     // (`/proc/self/fd/<n>`, `/proc/<own_pid>/fd/<n>`, `/dev/fd/<n>`,
-    // `/dev/stdin`, `/dev/stdout`, `/dev/stderr`) so reopening pipes, sockets,
-    // or anonymous fds works without needing a backing filesystem path.
+    // `/dev/stdin`, `/dev/stdout`, `/dev/stderr`). Creates a fresh open file
+    // description with independent cursor and requested flags whenever the
+    // underlying scheme supports inode-preserving reopen (`RedoxFS`, `ramfs`,
+    // `devfs`, `pipe`), without relying on a potentially replaced pathname.
     let mut desc_res = None;
-    if (flags_u32 & (O_CREAT | O_EXCL | O_TRUNC)) == 0
+    if (flags_u32 & (O_CREAT | O_EXCL)) == 0
         && (tr.redox_flags & (REDOX_O_NOFOLLOW | REDOX_O_SYMLINK)) == 0
         && (dirfd_raw == AT_FDCWD || path.starts_with('/'))
     {
@@ -980,36 +1114,13 @@ pub(super) fn linux_openat(
         if let Some(target_fd) = parse_own_fd_alias(&norm_abs, own_pid) {
             desc_res = Some(match super::lower_fd(target_fd) {
                 Ok(fh) => match file_description(fh, token) {
-                    Ok(existing) => {
-                        let dflags = existing.read(token.token()).flags as usize;
-                        let acc_ok = if (flags_u32 & O_PATH) != 0 {
-                            true
-                        } else {
-                            let req_acc = flags_u32 & O_ACCMODE;
-                            let have_acc = dflags & REDOX_O_ACCMODE;
-                            let want_read = req_acc != O_WRONLY;
-                            let want_write = req_acc != O_RDONLY;
-                            let have_read = have_acc != REDOX_O_WRONLY;
-                            let have_write = have_acc != REDOX_O_RDONLY;
-                            (!want_read || have_read) && (!want_write || have_write)
-                        };
-                        if !acc_ok {
-                            release_description(existing, token);
-                            Err(LinuxErrno::EACCES)
-                        } else if (tr.redox_flags & REDOX_O_DIRECTORY) != 0 {
-                            let is_dir = stat_from_description(&existing, token)
-                                .map(|st| (st.st_mode & MODE_TYPE) == MODE_DIR)
-                                .unwrap_or(false);
-                            if is_dir {
-                                Ok(existing)
-                            } else {
-                                release_description(existing, token);
-                                Err(LinuxErrno::ENOTDIR)
-                            }
-                        } else {
-                            Ok(existing)
-                        }
-                    }
+                    Ok(existing) => reopen_existing_description(
+                        existing,
+                        flags_u32,
+                        tr.redox_flags,
+                        tr.redox_fcntl_flags,
+                        token,
+                    ),
                     Err(_) => Err(LinuxErrno::ENOENT),
                 },
                 Err(_) => Err(LinuxErrno::ENOENT),
@@ -1605,11 +1716,13 @@ pub(super) fn linux_readlinkat(
     // Linux exec path, live chroot-relative cwd, and exact per-fd paths even
     // for pipes or when `kernel.sys_proc` is disabled.
     if dirfd_raw == AT_FDCWD || path.starts_with('/') {
-        let (own_pid, exec_path, cwd_fd_opt, cached_cwd, root_prefix) = {
+        let (own_pid, own_tid, exec_path, cwd_fd_opt, cached_cwd, root_prefix) = {
             let cur_lock = context::current();
             let g = cur_lock.read(token.token());
+            let tid = if g.linux.tid != 0 { g.linux.tid } else { g.pid };
             (
                 g.pid,
+                tid,
                 g.linux.exec_path.clone(),
                 g.linux.cwd_fd,
                 g.linux.cwd_path.clone(),
@@ -1622,7 +1735,9 @@ pub(super) fn linux_readlinkat(
             normalize_posix_path(&cached_cwd, &path)
         };
 
-        let synthetic = if is_own_proc_leaf(&norm_abs, own_pid, "exe") {
+        let synthetic = if norm_abs == "/proc/thread-self" {
+            Some(Ok(format!("{own_pid}/task/{own_tid}")))
+        } else if is_own_proc_leaf(&norm_abs, own_pid, "exe") {
             if !exec_path.is_empty() {
                 Some(Ok(exec_path))
             } else {
@@ -1765,7 +1880,8 @@ pub(super) fn linux_unlinkat(
     // regular file: it returns `ENOTDIR` for non-directories and `EISDIR` for
     // directories.
     if had_trailing_slash && (flags & AT_REMOVEDIR) == 0 {
-        let parent_linux = redox_fpath_to_linux(&parent_fpath);
+        let (_, _, _, root_prefix, _) = current_ns_cwd(token);
+        let parent_linux = fpath_to_linux_in_root(&parent_fpath, &root_prefix);
         let child_abs = if parent_linux == "/" {
             format!("/{leaf}")
         } else {
@@ -1873,9 +1989,10 @@ pub(super) fn linux_renameat2(
         format!("{dst_parent_rel}/{dst_leaf}")
     };
 
+    let (_, _, _, root_prefix, _) = current_ns_cwd(token);
     let src_parent_desc = resolve_dir_components(olddirfd, old_parent_raw, token)?;
     let src_parent_linux = match raw_fpath_of(&src_parent_desc, token) {
-        Ok(s) => redox_fpath_to_linux(&s),
+        Ok(s) => fpath_to_linux_in_root(&s, &root_prefix),
         Err(err) => {
             release_description(src_parent_desc, token);
             return Err(err);

@@ -625,7 +625,7 @@ impl<D: ProcDataSource> ProcFs<D> {
                             0o444,
                             group.euid,
                             group.egid,
-                            format_pid_status(group).into_bytes(),
+                            format_task_status(group, u64::from(tid)).into_bytes(),
                         ))
                     }
                     ["stat"] => {
@@ -682,17 +682,23 @@ impl<D: ProcDataSource> VirtualFs for ProcFs<D> {
             ["thread-self"] => {
                 let is_symlink_open = (flags & O_SYMLINK) != 0
                     || ((flags & O_STAT) != 0 && (flags & O_NOFOLLOW) != 0);
-                let target = format!("{}/task/{}", caller.pid, caller.pid);
+                let target = format!("{}/task/{}", caller.pid, caller.tid);
                 if is_symlink_open {
                     return Ok(self.insert_symlink(String::from("/thread-self"), 0, 0, target));
                 }
                 if (flags & O_NOFOLLOW) != 0 {
                     return Err(FsError::SymlinkLoop);
                 }
-                self.open_pid_path(caller.pid as u64, &[], flags, path, caller)
+                let tid_str = caller.tid.to_string();
+                self.open_pid_path(caller.pid as u64, &["task", &tid_str], flags, path, caller)
             }
             ["thread-self", rest @ ..] => {
-                self.open_pid_path(caller.pid as u64, rest, flags, path, caller)
+                let tid_str = caller.tid.to_string();
+                let mut segs: Vec<&str> = Vec::with_capacity(rest.len().saturating_add(2));
+                segs.push("task");
+                segs.push(&tid_str);
+                segs.extend_from_slice(rest);
+                self.open_pid_path(caller.pid as u64, &segs, flags, path, caller)
             }
             ["meminfo"] => {
                 check_readonly_open_flags(NodeKind::Regular, flags, path)?;
@@ -907,7 +913,7 @@ fn group_processes(procs: &[Process<'_>]) -> BTreeMap<u64, ProcessGroup> {
 
 fn short_comm(name: &str) -> &str {
     let base = name.rsplit('/').next().unwrap_or(name);
-    let end = base.len().min(15);
+    let end = base.floor_char_boundary(base.len().min(15));
     &base[..end]
 }
 
@@ -922,6 +928,10 @@ fn status_code_and_label(status: Status) -> (char, &'static str) {
 }
 
 fn format_pid_status(g: &ProcessGroup) -> String {
+    format_task_status(g, g.pid)
+}
+
+fn format_task_status(g: &ProcessGroup, task_tid: u64) -> String {
     let (_, state_str) = status_code_and_label(g.status);
     let vm_size_kb = g.private_bytes.saturating_add(g.shared_bytes) / 1024;
     let vm_rss_kb = vm_size_kb;
@@ -946,7 +956,7 @@ fn format_pid_status(g: &ProcessGroup) -> String {
          SigCgt:\t0000000000000000\n",
         short_comm(&g.name),
         g.pid,
-        g.pid,
+        task_tid,
         u = g.euid,
         gid = g.egid,
     )
@@ -1309,5 +1319,40 @@ mod tests {
             fs.open("meminfo", O_WRONLY, root).expect_err("ro"),
             FsError::ReadOnly
         );
+    }
+
+    #[test]
+    fn short_comm_handles_multibyte_utf8_spanning_byte_15() {
+        // 14 ASCII bytes + 4-byte emoji spans byte index 15.
+        let name = "/usr/bin/0123456789abcd🦀tail";
+        assert_eq!(short_comm(name), "0123456789abcd");
+    }
+
+    #[test]
+    fn thread_self_resolves_to_caller_tid_task_directory() {
+        let mut src = MockProcDataSource::default();
+        src.sys_proc.get_or_insert_default().push_str(
+            "context 1048576 pid 42 euid 1000 egid 1000 status runnable cpu 1 running yes active_ns 100 sched_ns 100 name /usr/bin/app\n\
+             memory private 4096 shared 0 kernel 4096\n",
+        );
+        let mut fs = ProcFs::new(src);
+        let worker = Caller::with_tid(42, 1_048_576, 1000, 1000);
+
+        let link = fs
+            .open("thread-self", O_SYMLINK | O_RDONLY, worker)
+            .expect("thread-self link");
+        assert_eq!(read_all(&mut fs, link), "42/task/1048576");
+
+        let dir = fs
+            .open("thread-self", O_RDONLY | O_DIRECTORY, worker)
+            .expect("thread-self dir");
+        assert_eq!(fs.path(dir).expect("path"), "/42/task/1048576");
+
+        let status = fs
+            .open("thread-self/status", O_RDONLY, worker)
+            .expect("thread-self/status");
+        let txt = read_all(&mut fs, status);
+        assert!(txt.contains("Tgid:\t42\n"));
+        assert!(txt.contains("Pid:\t1048576\n"));
     }
 }

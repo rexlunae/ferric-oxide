@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use syscall::data::{Stat, StatVfs};
 use syscall::dirent::DirentKind;
 use syscall::error::{
-    EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOSPC, ENOTDIR, EOPNOTSUPP, EPERM,
-    EROFS, EXDEV,
+    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOSPC, ENOTDIR, EOPNOTSUPP,
+    EPERM, EROFS, EXDEV,
 };
 use syscall::flag::{
-    MODE_CHR, MODE_DIR, MODE_FILE, MODE_SYMLINK, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL,
+    MODE_CHR, MODE_DIR, MODE_FILE, MODE_SYMLINK, MapFlags, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL,
     O_NOFOLLOW, O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
 };
 use thiserror::Error;
@@ -18,11 +18,13 @@ use thiserror::Error;
 /// Opaque handle identifier returned by [`VirtualFs::open`].
 pub type HandleId = usize;
 
-/// Effective identity of the process issuing a scheme call.
+/// Effective identity of the process/thread issuing a scheme call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
-    /// Calling process ID.
+    /// Calling process ID (thread group ID).
     pub pid: usize,
+    /// Calling thread ID (equals `pid` for the thread-group leader).
+    pub tid: usize,
     /// Calling effective user ID.
     pub uid: u32,
     /// Calling effective group ID.
@@ -30,20 +32,32 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// Returns a privileged root caller (`pid = 1, uid = 0, gid = 0`).
+    /// Returns a privileged root caller (`pid = 1, tid = 1, uid = 0, gid = 0`).
     #[must_use]
     pub const fn root() -> Self {
         Self {
             pid: 1,
+            tid: 1,
             uid: 0,
             gid: 0,
         }
     }
 
-    /// Creates a caller with explicit `pid`, `uid`, and `gid`.
+    /// Creates a caller with explicit `pid`, `uid`, and `gid` (`tid = pid`).
     #[must_use]
     pub const fn new(pid: usize, uid: u32, gid: u32) -> Self {
-        Self { pid, uid, gid }
+        Self {
+            pid,
+            tid: pid,
+            uid,
+            gid,
+        }
+    }
+
+    /// Creates a caller with explicit `pid`, `tid`, `uid`, and `gid`.
+    #[must_use]
+    pub const fn with_tid(pid: usize, tid: usize, uid: u32, gid: u32) -> Self {
+        Self { pid, tid, uid, gid }
     }
 }
 
@@ -90,6 +104,9 @@ pub enum FsError {
     /// Operation not supported by this virtual filesystem (`EOPNOTSUPP`).
     #[error("operation not supported")]
     Unsupported,
+    /// Resource is busy (for example resizing a mapped shared-memory buffer, `EBUSY`).
+    #[error("device or resource busy")]
+    Busy,
 }
 
 impl FsError {
@@ -110,6 +127,7 @@ impl FsError {
             Self::SymlinkLoop => ELOOP,
             Self::InvalidArgument => EINVAL,
             Self::Unsupported => EOPNOTSUPP,
+            Self::Busy => EBUSY,
         }
     }
 }
@@ -219,6 +237,56 @@ pub trait VirtualFs {
     /// Returns [`FsError::ReadOnly`] on read-only virtual filesystems,
     /// [`FsError::NoSpace`] on `/dev/full`, or [`FsError::BadHandle`].
     fn write(&mut self, id: HandleId, offset: u64, buf: &[u8]) -> Result<usize, FsError>;
+
+    /// Writes bytes to handle `id` honoring `fcntl_flags` (such as `O_APPEND`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::write`].
+    fn write_with_flags(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        buf: &[u8],
+        fcntl_flags: u32,
+    ) -> Result<usize, FsError> {
+        let _ = fcntl_flags;
+        self.write(id, offset, buf)
+    }
+
+    /// Returns `true` when handle `id` honors `O_APPEND` writes so the kernel
+    /// updates its file cursor to `fsize` after appending.
+    fn supports_append(&self, id: HandleId) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Prepares a page-aligned backing address for `mmap(2)` (`MmapPrep`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] unless the handle supports memory
+    /// mapping (for example `/dev/shm` files).
+    fn mmap_prep(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        size: usize,
+        flags: MapFlags,
+    ) -> Result<usize, FsError> {
+        let _ = (id, offset, size, flags);
+        Err(FsError::Unsupported)
+    }
+
+    /// Releases a previously prepared mapping for handle `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::BadHandle`] if `id` is unknown.
+    fn munmap(&mut self, id: HandleId, offset: u64, size: usize) -> Result<(), FsError> {
+        let _ = (id, offset, size);
+        Ok(())
+    }
 
     /// Resizes an open file handle (`ftruncate`).
     ///

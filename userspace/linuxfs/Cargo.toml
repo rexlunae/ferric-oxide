@@ -27,6 +27,7 @@ name = "devfsd"
 path = "src/bin/devfsd.rs"
 
 [dependencies]
+ferric-abi = { path = "../../crates/abi" }
 ferric-procinfo = { path = "../../crates/procinfo", features = ["alloc"] }
 ferric-ready = { path = "../../crates/ready" }
 redox_syscall = { version = "0.9.5", features = ["std"] }
