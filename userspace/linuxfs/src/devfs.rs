@@ -481,7 +481,8 @@ pub fn map_orb_scancode_to_linux_key(scancode: u8) -> Option<u16> {
         0x51 => Some(109), // KEY_PAGEDOWN
         0x52 => Some(110), // KEY_INSERT
         0x53 => Some(111), // KEY_DELETE
-        // F11, F12.
+        // ISO/UK 102nd key (`0x56` -> `KEY_102ND = 86`), F11, F12.
+        0x56 => Some(86), // KEY_102ND
         0x57 => Some(87), // KEY_F11
         0x58 => Some(88), // KEY_F12
         // System / Super / Menu keys.

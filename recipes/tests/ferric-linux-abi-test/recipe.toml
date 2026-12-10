@@ -21,7 +21,7 @@ esac
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/lib"
 guest_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-abi-guest"
-clang --target="${linux_target}" -ffreestanding -nostdlib -static -O2 -fno-stack-protector \
+clang --target="${linux_target}" -ffreestanding -fno-builtin -nostdlib -static -O2 -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fuse-ld=lld -Wl,--build-id=none \
     "${COOKBOOK_SOURCE}/guest.c" -o "${guest_out}"
 # Stamp EI_OSABI = ELFOSABI_LINUX (3) so static freestanding ELF64 is detected
