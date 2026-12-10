@@ -1214,6 +1214,7 @@ impl AddrSpaceWrapper {
                     provider,
                     Provider::Allocated {
                         cow_file_ref: None,
+                        cow_lease: None,
                         phys_contiguous: false,
                     } | Provider::AllocatedShared {
                         is_pinned_userscheme_borrow: false,
