@@ -25,7 +25,7 @@ use crate::{
 
 use self::context::Kstack;
 #[cfg(feature = "linux_abi")]
-pub use self::context::{LinuxContextState, PendingLinuxExec};
+pub use self::context::{LinuxContextState, LinuxSignalTable, PendingLinuxExec, VforkWait};
 pub use self::{
     context::{BorrowedHtBuf, Context, Status},
     switch::{switch, ScheduleReason},

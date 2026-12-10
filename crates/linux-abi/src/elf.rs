@@ -23,10 +23,115 @@ pub const ELFOSABI_NONE: u8 = 0;
 /// `EI_OSABI` value for GNU/Linux (`ELFOSABI_LINUX`).
 pub const ELFOSABI_LINUX: u8 = 3;
 
+/// ELF file type: executable (`ET_EXEC`).
+pub const ET_EXEC: u16 = 2;
+/// ELF file type: shared object / PIE executable (`ET_DYN`).
+pub const ET_DYN: u16 = 3;
+
+/// Program header type for loadable segment (`PT_LOAD`).
+pub const PT_LOAD: u32 = 1;
 /// Program header type for dynamic interpreter path (`PT_INTERP`).
 pub const PT_INTERP: u32 = 3;
 /// Program header type for auxiliary note section (`PT_NOTE`).
 pub const PT_NOTE: u32 = 4;
+/// Program header type for the program header table itself (`PT_PHDR`).
+pub const PT_PHDR: u32 = 6;
+
+/// Program header permission flag: executable (`PF_X`).
+pub const PF_X: u32 = 0x1;
+/// Program header permission flag: writable (`PF_W`).
+pub const PF_W: u32 = 0x2;
+/// Program header permission flag: readable (`PF_R`).
+pub const PF_R: u32 = 0x4;
+
+/// Parsed ELF64 little-endian file header metadata needed by loaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elf64HeaderInfo {
+    /// Target architecture decoded from `e_machine`.
+    pub arch: Arch,
+    /// Object type (`ET_EXEC` or `ET_DYN`).
+    pub e_type: u16,
+    /// Entry virtual address (`e_entry`).
+    pub e_entry: u64,
+    /// File offset of the program header table (`e_phoff`).
+    pub e_phoff: u64,
+    /// Size of one program header entry in bytes (`e_phentsize`).
+    pub e_phentsize: u16,
+    /// Number of program header entries (`e_phnum`).
+    pub e_phnum: u16,
+}
+
+/// Parsed ELF64 little-endian program header entry (`Elf64_Phdr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elf64PhdrInfo {
+    /// Segment type (`PT_LOAD`, `PT_INTERP`, `PT_PHDR`, ...).
+    pub p_type: u32,
+    /// Segment permission flags (`PF_R | PF_W | PF_X`).
+    pub p_flags: u32,
+    /// Segment file offset (`p_offset`).
+    pub p_offset: u64,
+    /// Segment virtual address (`p_vaddr`).
+    pub p_vaddr: u64,
+    /// Size of initialized segment data in the file (`p_filesz`).
+    pub p_filesz: u64,
+    /// Total segment size in memory (`p_memsz`, `>= p_filesz`).
+    pub p_memsz: u64,
+    /// Required segment alignment (`p_align`).
+    pub p_align: u64,
+}
+
+/// Parses and validates an ELF64 little-endian executable header (`ET_EXEC` or
+/// `ET_DYN`) for `x86_64` or `aarch64`.
+///
+/// # Errors
+///
+/// Returns [`ElfClassifyError`] if the header is truncated, not 64-bit
+/// little-endian, or targets an unsupported machine.
+pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64HeaderInfo, ElfClassifyError> {
+    let hdr = Elf64Header::read(bytes).ok_or(ElfClassifyError::InvalidHeader)?;
+    if hdr.e_ident.get(..4) != Some(&ELF_MAGIC)
+        || hdr.e_ident.get(4) != Some(&ELFCLASS64)
+        || hdr.e_ident.get(5) != Some(&ELFDATA2LSB)
+    {
+        return Err(ElfClassifyError::InvalidHeader);
+    }
+    let arch = match hdr.e_machine {
+        62 => Arch::X86_64,
+        183 => Arch::Aarch64,
+        machine => return Err(ElfClassifyError::UnsupportedMachine { machine }),
+    };
+    if hdr.e_phnum > 0 && usize::from(hdr.e_phentsize) < size_of::<Elf64PhdrWire>() {
+        return Err(ElfClassifyError::TruncatedProgramHeaders);
+    }
+    Ok(Elf64HeaderInfo {
+        arch,
+        e_type: hdr.e_type,
+        e_entry: hdr.e_entry,
+        e_phoff: hdr.e_phoff,
+        e_phentsize: hdr.e_phentsize,
+        e_phnum: hdr.e_phnum,
+    })
+}
+
+/// Parses a single ELF64 little-endian program header from the beginning of
+/// `bytes`.
+///
+/// # Errors
+///
+/// Returns [`ElfClassifyError::TruncatedProgramHeaders`] if `bytes` is shorter
+/// than 56 bytes.
+pub fn parse_elf64_phdr(bytes: &[u8]) -> Result<Elf64PhdrInfo, ElfClassifyError> {
+    let ph = Elf64Phdr::read(bytes).ok_or(ElfClassifyError::TruncatedProgramHeaders)?;
+    Ok(Elf64PhdrInfo {
+        p_type: ph.p_type,
+        p_flags: ph.p_flags,
+        p_offset: ph.p_offset,
+        p_vaddr: ph.p_vaddr,
+        p_filesz: ph.p_filesz,
+        p_memsz: ph.p_memsz,
+        p_align: ph.p_align,
+    })
+}
 
 /// GNU ABI tag note type (`NT_GNU_ABI_TAG`).
 pub const NT_GNU_ABI_TAG: u32 = 1;

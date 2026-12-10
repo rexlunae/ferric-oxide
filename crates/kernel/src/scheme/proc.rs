@@ -174,6 +174,22 @@ struct Handle {
     context: Arc<ContextLock>,
     kind: ContextHandle,
 }
+/// Extracts the underlying `Context` from a kernel `proc:` scheme handle
+/// number (`ContextHandle::OpenViaDup`), used by Linux `fork`/`clone` after
+/// requesting a managed child process or thread from `procmgr`.
+#[cfg(feature = "linux_abi")]
+pub fn context_from_handle(
+    number: usize,
+    token: &mut CleanLockToken,
+) -> Option<Arc<crate::context::ContextLock>> {
+    let handles = HANDLES.read(token.token());
+    let handle = handles.get(&number)?;
+    match &handle.kind {
+        ContextHandle::OpenViaDup => Some(Arc::clone(&handle.context)),
+        _ => None,
+    }
+}
+
 pub struct ProcScheme;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1343,6 +1359,7 @@ impl ContextHandle {
                     umask: cfg.umask & 0o777,
                     ns_fd: to_fh(cfg.ns_fd)?,
                     cwd_fd: to_fh(cfg.cwd_fd)?,
+                    proc_fd: to_fh(cfg.proc_fd)?,
                     cwd_path,
                 };
                 let mut ctx = context.write(token.token());
@@ -1641,9 +1658,15 @@ impl ContextHandle {
             #[cfg(feature = "linux_abi")]
             ContextHandle::Abi => {
                 let ctx = context.read(token.token());
+                let (exit_status, exit_signal) = match ctx.linux.exit_status {
+                    Some(raw) if raw >= 0x100 => (None, Some(((raw >> 8) & 0x7f) as u8)),
+                    Some(raw) => (Some((raw & 0xff) as u8), None),
+                    None => (None, None),
+                };
                 let status = ferric_linux_abi::AbiStatus {
                     abi: ctx.abi,
-                    exit_status: ctx.linux.exit_status.map(|code| (code & 0xff) as u8),
+                    exit_status,
+                    exit_signal,
                 };
                 let wire = status.to_wire();
                 buf.copy_common_bytes_from_slice(&wire)

@@ -162,6 +162,8 @@ pub unsafe extern "C" fn __inner_syscall_instruction(stack: *mut InterruptStack)
             );
             crate::trace::trace_event!(ferric_trace::kernel::SYSCALL_EXIT, nr, ret);
             (*stack).scratch.rax = ret;
+            #[cfg(feature = "linux_abi")]
+            crate::syscall::linux::deliver_pending_signal(&mut token);
         }
 
         ptrace::breakpoint_callback(PTRACE_STOP_POST_SYSCALL, None, &mut token);

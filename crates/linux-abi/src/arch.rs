@@ -180,6 +180,8 @@ pub mod x86_64 {
         pub const READLINK: usize = 89;
         /// `umask(2)`.
         pub const UMASK: usize = 95;
+        /// `getrlimit(2)`.
+        pub const GETRLIMIT: usize = 97;
         /// `getuid(2)`.
         pub const GETUID: usize = 102;
         /// `getgid(2)`.
@@ -188,12 +190,36 @@ pub mod x86_64 {
         pub const GETEUID: usize = 107;
         /// `getegid(2)`.
         pub const GETEGID: usize = 108;
+        /// `setpgid(2)`.
+        pub const SETPGID: usize = 109;
         /// `getppid(2)`.
         pub const GETPPID: usize = 110;
+        /// `getpgrp(2)`.
+        pub const GETPGRP: usize = 111;
+        /// `setsid(2)`.
+        pub const SETSID: usize = 112;
+        /// `getresuid(2)`.
+        pub const GETRESUID: usize = 118;
+        /// `getresgid(2)`.
+        pub const GETRESGID: usize = 120;
+        /// `getpgid(2)`.
+        pub const GETPGID: usize = 121;
+        /// `getsid(2)`.
+        pub const GETSID: usize = 124;
+        /// `rt_sigpending(2)`.
+        pub const RT_SIGPENDING: usize = 127;
+        /// `sigaltstack(2)`.
+        pub const SIGALTSTACK: usize = 131;
+        /// `prctl(2)`.
+        pub const PRCTL: usize = 157;
         /// `arch_prctl(2)`.
         pub const ARCH_PRCTL: usize = 158;
+        /// `setrlimit(2)`.
+        pub const SETRLIMIT: usize = 160;
         /// `gettid(2)`.
         pub const GETTID: usize = 186;
+        /// `tkill(2)`.
+        pub const TKILL: usize = 200;
         /// `futex(2)`.
         pub const FUTEX: usize = 202;
         /// `getdents64(2)`.
@@ -212,6 +238,8 @@ pub mod x86_64 {
         pub const EPOLL_CTL: usize = 233;
         /// `tgkill(2)`.
         pub const TGKILL: usize = 234;
+        /// `waitid(2)`.
+        pub const WAITID: usize = 247;
         /// `openat(2)`.
         pub const OPENAT: usize = 257;
         /// `mkdirat(2)`.
@@ -232,6 +260,10 @@ pub mod x86_64 {
         pub const FACCESSAT: usize = 269;
         /// `ppoll(2)`.
         pub const PPOLL: usize = 271;
+        /// `set_robust_list(2)`.
+        pub const SET_ROBUST_LIST: usize = 273;
+        /// `get_robust_list(2)`.
+        pub const GET_ROBUST_LIST: usize = 274;
         /// `epoll_pwait(2)`.
         pub const EPOLL_PWAIT: usize = 281;
         /// `eventfd2(2)`.
@@ -448,10 +480,16 @@ pub mod aarch64 {
         pub const EXIT: usize = 93;
         /// `exit_group(2)`.
         pub const EXIT_GROUP: usize = 94;
+        /// `waitid(2)`.
+        pub const WAITID: usize = 95;
         /// `set_tid_address(2)`.
         pub const SET_TID_ADDRESS: usize = 96;
         /// `futex(2)`.
         pub const FUTEX: usize = 98;
+        /// `set_robust_list(2)`.
+        pub const SET_ROBUST_LIST: usize = 99;
+        /// `get_robust_list(2)`.
+        pub const GET_ROBUST_LIST: usize = 100;
         /// `nanosleep(2)`.
         pub const NANOSLEEP: usize = 101;
         /// `clock_gettime(2)`.
@@ -462,18 +500,38 @@ pub mod aarch64 {
         pub const SCHED_YIELD: usize = 124;
         /// `kill(2)`.
         pub const KILL: usize = 129;
+        /// `tkill(2)`.
+        pub const TKILL: usize = 130;
         /// `tgkill(2)`.
         pub const TGKILL: usize = 131;
+        /// `sigaltstack(2)`.
+        pub const SIGALTSTACK: usize = 132;
         /// `rt_sigaction(2)`.
         pub const RT_SIGACTION: usize = 134;
         /// `rt_sigprocmask(2)`.
         pub const RT_SIGPROCMASK: usize = 135;
+        /// `rt_sigpending(2)`.
+        pub const RT_SIGPENDING: usize = 136;
         /// `rt_sigreturn(2)`.
         pub const RT_SIGRETURN: usize = 139;
+        /// `getresuid(2)`.
+        pub const GETRESUID: usize = 148;
+        /// `getresgid(2)`.
+        pub const GETRESGID: usize = 150;
+        /// `setpgid(2)`.
+        pub const SETPGID: usize = 154;
+        /// `getpgid(2)`.
+        pub const GETPGID: usize = 155;
+        /// `getsid(2)`.
+        pub const GETSID: usize = 156;
+        /// `setsid(2)`.
+        pub const SETSID: usize = 157;
         /// `uname(2)`.
         pub const UNAME: usize = 160;
         /// `umask(2)`.
         pub const UMASK: usize = 166;
+        /// `prctl(2)`.
+        pub const PRCTL: usize = 167;
         /// `getpid(2)`.
         pub const GETPID: usize = 172;
         /// `getppid(2)`.
@@ -755,10 +813,42 @@ pub enum LinuxSyscall {
     ExitGroup,
     /// `wait4(2)`.
     Wait4,
+    /// `waitid(2)`.
+    Waitid,
     /// `kill(2)`.
     Kill,
+    /// `tkill(2)`.
+    Tkill,
     /// `tgkill(2)`.
     Tgkill,
+    /// `rt_sigpending(2)`.
+    RtSigpending,
+    /// `sigaltstack(2)`.
+    Sigaltstack,
+    /// `prctl(2)`.
+    Prctl,
+    /// `getrlimit(2)` (`x86_64`).
+    Getrlimit,
+    /// `setrlimit(2)` (`x86_64`).
+    Setrlimit,
+    /// `getpgid(2)`.
+    Getpgid,
+    /// `getpgrp(2)` (`x86_64`).
+    Getpgrp,
+    /// `setpgid(2)`.
+    Setpgid,
+    /// `getsid(2)`.
+    Getsid,
+    /// `setsid(2)`.
+    Setsid,
+    /// `getresuid(2)`.
+    Getresuid,
+    /// `getresgid(2)`.
+    Getresgid,
+    /// `set_robust_list(2)`.
+    SetRobustList,
+    /// `get_robust_list(2)`.
+    GetRobustList,
     /// `uname(2)`.
     Uname,
     /// `fcntl(2)`.
@@ -914,13 +1004,26 @@ impl LinuxSyscall {
             n::SYMLINK => Some(Self::Symlink),
             n::READLINK => Some(Self::Readlink),
             n::UMASK => Some(Self::Umask),
+            n::GETRLIMIT => Some(Self::Getrlimit),
             n::GETUID => Some(Self::Getuid),
             n::GETGID => Some(Self::Getgid),
             n::GETEUID => Some(Self::Geteuid),
             n::GETEGID => Some(Self::Getegid),
+            n::SETPGID => Some(Self::Setpgid),
             n::GETPPID => Some(Self::Getppid),
+            n::GETPGRP => Some(Self::Getpgrp),
+            n::SETSID => Some(Self::Setsid),
+            n::GETRESUID => Some(Self::Getresuid),
+            n::GETRESGID => Some(Self::Getresgid),
+            n::GETPGID => Some(Self::Getpgid),
+            n::GETSID => Some(Self::Getsid),
+            n::RT_SIGPENDING => Some(Self::RtSigpending),
+            n::SIGALTSTACK => Some(Self::Sigaltstack),
+            n::PRCTL => Some(Self::Prctl),
             n::ARCH_PRCTL => Some(Self::ArchPrctl),
+            n::SETRLIMIT => Some(Self::Setrlimit),
             n::GETTID => Some(Self::Gettid),
+            n::TKILL => Some(Self::Tkill),
             n::FUTEX => Some(Self::Futex),
             n::GETDENTS64 => Some(Self::Getdents64),
             n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
@@ -930,6 +1033,7 @@ impl LinuxSyscall {
             n::EPOLL_WAIT => Some(Self::EpollWait),
             n::EPOLL_CTL => Some(Self::EpollCtl),
             n::TGKILL => Some(Self::Tgkill),
+            n::WAITID => Some(Self::Waitid),
             n::OPENAT => Some(Self::OpenAt),
             n::MKDIRAT => Some(Self::MkdirAt),
             n::NEWFSTATAT => Some(Self::NewFstatAt),
@@ -940,6 +1044,8 @@ impl LinuxSyscall {
             n::READLINKAT => Some(Self::ReadlinkAt),
             n::FACCESSAT => Some(Self::FaccessAt),
             n::PPOLL => Some(Self::Ppoll),
+            n::SET_ROBUST_LIST => Some(Self::SetRobustList),
+            n::GET_ROBUST_LIST => Some(Self::GetRobustList),
             n::EPOLL_PWAIT => Some(Self::EpollPwait),
             n::EVENTFD2 => Some(Self::Eventfd2),
             n::EPOLL_CREATE1 => Some(Self::EpollCreate1),
@@ -997,19 +1103,32 @@ impl LinuxSyscall {
             n::FDATASYNC => Some(Self::Fdatasync),
             n::EXIT => Some(Self::Exit),
             n::EXIT_GROUP => Some(Self::ExitGroup),
+            n::WAITID => Some(Self::Waitid),
             n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
             n::FUTEX => Some(Self::Futex),
+            n::SET_ROBUST_LIST => Some(Self::SetRobustList),
+            n::GET_ROBUST_LIST => Some(Self::GetRobustList),
             n::NANOSLEEP => Some(Self::Nanosleep),
             n::CLOCK_GETTIME => Some(Self::ClockGettime),
             n::CLOCK_GETRES => Some(Self::ClockGetres),
             n::SCHED_YIELD => Some(Self::SchedYield),
             n::KILL => Some(Self::Kill),
+            n::TKILL => Some(Self::Tkill),
             n::TGKILL => Some(Self::Tgkill),
+            n::SIGALTSTACK => Some(Self::Sigaltstack),
             n::RT_SIGACTION => Some(Self::RtSigaction),
             n::RT_SIGPROCMASK => Some(Self::RtSigprocmask),
+            n::RT_SIGPENDING => Some(Self::RtSigpending),
             n::RT_SIGRETURN => Some(Self::RtSigreturn),
+            n::GETRESUID => Some(Self::Getresuid),
+            n::GETRESGID => Some(Self::Getresgid),
+            n::SETPGID => Some(Self::Setpgid),
+            n::GETPGID => Some(Self::Getpgid),
+            n::GETSID => Some(Self::Getsid),
+            n::SETSID => Some(Self::Setsid),
             n::UNAME => Some(Self::Uname),
             n::UMASK => Some(Self::Umask),
+            n::PRCTL => Some(Self::Prctl),
             n::GETPID => Some(Self::Getpid),
             n::GETPPID => Some(Self::Getppid),
             n::GETUID => Some(Self::Getuid),
