@@ -63,7 +63,6 @@ cargo xtask build -- REPO_BINARY=0
 cargo xtask run -- QEMU_MEM=4096 kvm=no
 cargo xtask run --no-build --headless
 cargo xtask --dry-run build
-cargo xtask --podman build
 ```
 
 In `make menuconfig`, **Processor baseline → x86-64 CPU support** and
@@ -87,8 +86,7 @@ image is future work. Prebuilt application packages retain their published
 CPU baseline; only locally built components acquire the selected flags.
 Variant dry runs print the configuration query without executing it.
 
-`--podman` opts into the inherited Linux recipe toolchain and requires a working
-Podman installation. Existing Make targets remain available for component work,
+Existing Make targets remain available for component work,
 including `make r.kernel` and `make menuconfig`. Native LLVM is currently for
 `x86_64-unknown-redox` and `aarch64-unknown-redox`; see the
 [build chapter](../../docs/src/ferric-build.md) for its sysroot, driver adapter, ABI runtime requirements and limitations.

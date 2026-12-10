@@ -63,14 +63,11 @@ endif
 static_clean: | $(FSTOOLS_TAG)
 	$(MAKE) c.relibc
 	$(MAKE) c.base,extrautils,kernel,redoxfs
-	$(MAKE) c.luajit,gettext,libgcc,libstdcxx,openssl1,openssl3,pcre2,sdl1,zstd,zlib,bzip2,xz
-	$(MAKE) c.expat,freetype2,libffi,libiconv,libjpeg,liborbital,libpng,libxml2,ncurses,ncursesw,termcap
+	$(MAKE) c.gettext,libgcc,libstdcxx,openssl3,pcre2,zstd,zlib,bzip2,xz
+	$(MAKE) c.expat,freetype2,libffi,libiconv,libpng,libxml2,ncurses,ncursesw
 	rm -rf $(REPO_TAG)
 
-$(PREFIX)/sysroot: $(PREFIX)/clang-install $(PREFIX)/rust-install $(PREFIX)/gcc-install | $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/sysroot: $(PREFIX)/clang-install $(PREFIX)/rust-install $(PREFIX)/gcc-install | $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding sysroot\033[0m"
 	rm -rf "$@.partial" "$@"
 	mkdir "$@.partial"
@@ -104,7 +101,6 @@ endif
 	sed 's|/usr/share|$(ROOT)/$@/share|g' "$@/bin/libtoolize.orig" > "$@/bin/libtoolize"
 	chmod 0755 "$@/bin/libtoolize"
 	touch "$@"
-endif
 
 $(PREFIX)/relibc-install.tar.gz: $(PREFIX)/sysroot
 	tar \
@@ -121,52 +117,33 @@ ifeq ($(PREFIX_BINARY),1)
 # PREFIX_BINARY FOR LINUX -----------------------------------------
 ifneq ($(HOSTED_REDOX),1)
 
-$(PREFIX)/%.tar.gz: | $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/%.tar.gz:
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.redox-os.org/toolchain/$(HOST_TARGET)/$(TARGET)/$(@F)"
 	mv $@.partial $@
-endif
 
-$(PREFIX)/gcc-install $(PREFIX)/rust-install $(PREFIX)/clang-install: %: %.tar.gz | $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/gcc-install $(PREFIX)/rust-install $(PREFIX)/clang-install: %: %.tar.gz |
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
 	tar --extract --file "$<" --directory "$@.partial" --no-same-owner --strip-components=1
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
 # PREFIX_BINARY FOR REDOX -----------------------------------------
 else
 
-$(PREFIX)/id_ed25519.pub.toml: | $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/id_ed25519.pub.toml:
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.redox-os.org/pkg/id_ed25519.pub.toml"
 	mv $@.partial $@
-endif
 
-$(PREFIX)/%.pkgar: $(PREFIX)/id_ed25519.pub.toml | $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/%.pkgar: $(PREFIX)/id_ed25519.pub.toml |
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.redox-os.org/pkg/$(TARGET)/$(@F)"
 	mv $@.partial $@
-endif
 
 
-$(PREFIX)/gcc-install: $(PREFIX)/gcc13.pkgar $(PREFIX)/gcc13.cxx.pkgar $(PREFIX)/libgcc.pkgar $(PREFIX)/libstdcxx.pkgar $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/gcc-install: $(PREFIX)/gcc13.pkgar $(PREFIX)/gcc13.cxx.pkgar $(PREFIX)/libgcc.pkgar $(PREFIX)/libstdcxx.pkgar
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
 	pkgar extract --pkey $(PREFIX)/id_ed25519.pub.toml --archive "$(PREFIX)/gcc13.pkgar" "$@.partial"
@@ -177,12 +154,8 @@ else
 	rmdir "$@.partial/usr"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/rust-install: $(PREFIX)/llvm21.pkgar $(PREFIX)/rust.pkgar $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/rust-install: $(PREFIX)/llvm21.pkgar $(PREFIX)/rust.pkgar
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
 	pkgar extract --pkey $(PREFIX)/id_ed25519.pub.toml --archive "$(PREFIX)/llvm21.pkgar" "$@.partial"
@@ -191,12 +164,8 @@ else
 	rmdir "$@.partial/usr"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/clang-install: $(PREFIX)/llvm21.runtime.pkgar $(PREFIX)/clang21.pkgar $(PREFIX)/lld21.pkgar $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/clang-install: $(PREFIX)/llvm21.runtime.pkgar $(PREFIX)/clang21.pkgar $(PREFIX)/lld21.pkgar
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
 	pkgar extract --pkey $(PREFIX)/id_ed25519.pub.toml --archive "$(PREFIX)/llvm21.runtime.pkgar" "$@.partial"
@@ -206,7 +175,6 @@ else
 	rmdir "$@.partial/usr"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
 endif
 
@@ -221,10 +189,7 @@ $(PREFIX)/%.tar.gz: $(PREFIX)/%
 		.
 
 # BUILD GCC ---------------------------------------------------
-$(PREFIX)/libtool-install: | $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/libtool-install: | $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding libtool-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
@@ -237,12 +202,8 @@ else
 	chmod 0755 "$@.partial/bin/libtoolize"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/binutils-install: | $(PREFIX)/libtool-install $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/binutils-install: | $(PREFIX)/libtool-install $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding binutils-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
@@ -252,12 +213,8 @@ else
 	cp -r "$(BINUTILS_TARGET)/stage/usr/". "$@.partial"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/gcc-freestanding-install: $(PREFIX)/binutils-install | $(PREFIX)/libtool-install $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/gcc-freestanding-install: $(PREFIX)/binutils-install | $(PREFIX)/libtool-install $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding gcc-freestanding-install\033[0m"
 	rm -rf "$@.partial" "$@" $(PREFIX)/relibc-freestanding-install $(PREFIX)/sysroot
 	mkdir -p "$@.partial" $(PREFIX)/relibc-freestanding-install/$(GNU_TARGET)/include
@@ -272,12 +229,8 @@ else
 	rm -rf $(PREFIX)/relibc-freestanding-install
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/relibc-freestanding-install: $(PREFIX)/gcc-freestanding-install | $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/relibc-freestanding-install: $(PREFIX)/gcc-freestanding-install | $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding relibc-freestanding-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
@@ -289,12 +242,8 @@ else
 	cp -r "$(RELIBC_FREESTANDING_TARGET)/stage/usr/". "$@.partial/$(GNU_TARGET)"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
-$(PREFIX)/gcc-install: $(PREFIX)/relibc-freestanding-install | $(PREFIX)/libtool-install $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/gcc-install: $(PREFIX)/relibc-freestanding-install | $(PREFIX)/libtool-install $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding gcc-install\033[0m"
 	rm -rf "$@.partial" "$@-build.partial" "$@"
 	if [ ! -d "$(ROOT)/$(GCC_TARGET)" ]; then \
@@ -331,7 +280,6 @@ else
 	mv "$@.partial" "$@"
 # no longer needed, delete build files to save disk space
 	rm -rf $(BINUTILS_TARGET) $(LIBTOOL_TARGET) $(GCC_TARGET) $(LIBSTDCXX_TARGET) $(RELIBC_FREESTANDING_TARGET)
-endif
 
 # RUST FROM UPSTREAM COMPILER ---------------------------------------------------
 ifeq ($(PREFIX_USE_UPSTREAM_RUST_COMPILER),1)
@@ -349,27 +297,16 @@ $(PREFIX_RUST_VERSION_TAG):
 	touch $@
 
 $(PREFIX)/rustc-install.tar.xz $(PREFIX)/cargo-install.tar.xz: $(PREFIX)/%-install.tar.xz: | $(PREFIX_RUST_VERSION_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.rust-lang.org/dist/$(UPSTREAM_RUSTC_VERSION)/$*-nightly-$(HOST_TARGET).tar.xz"
 	mv $@.partial $@
-endif
 
 $(PREFIX)/rust-std-host-install.tar.xz: | $(PREFIX_RUST_VERSION_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.rust-lang.org/dist/$(UPSTREAM_RUSTC_VERSION)/rust-std-nightly-$(HOST_TARGET).tar.xz"
 	mv $@.partial $@
-endif
 
 $(PREFIX)/rust-std-target-install.tar.xz: | $(PREFIX_RUST_VERSION_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	mkdir -p "$(@D)"
 ifeq ($(TARGET),x86_64-unknown-redox)
 	$(WGET) -O $@.partial "https://static.rust-lang.org/dist/$(UPSTREAM_RUSTC_VERSION)/rust-std-nightly-$(TARGET).tar.xz"
@@ -377,21 +314,13 @@ ifeq ($(TARGET),x86_64-unknown-redox)
 else
 	touch $@
 endif
-endif
 
 $(PREFIX)/rust-src-install.tar.xz: | $(PREFIX_RUST_VERSION_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	mkdir -p "$(@D)"
 	$(WGET) -O $@.partial "https://static.rust-lang.org/dist/$(UPSTREAM_RUSTC_VERSION)/rust-src-nightly.tar.xz"
 	mv $@.partial $@
-endif
 
 $(PREFIX)/rust-install: $(PREFIX)/rustc-install.tar.xz $(PREFIX)/cargo-install.tar.xz $(PREFIX)/rust-std-host-install.tar.xz $(PREFIX)/rust-std-target-install.tar.xz $(PREFIX)/rust-src-install.tar.xz
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
 	@echo "\033[1;36;49mBuilding rust-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	mkdir -p "$@.partial"
@@ -405,15 +334,11 @@ endif
 	rm -f "$@.partial/manifest.in"
 	touch "$@.partial"
 	mv "$@.partial" "$@"
-endif
 
 # BUILD RUST ---------------------------------------------------
 else
 
-$(PREFIX)/wasip1-libc-install: $(PREFIX)/clang-install | $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/wasip1-libc-install: $(PREFIX)/clang-install | $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding wasip1-libc-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	export REDOXER_TOOLCHAIN=$(ROOT)/$(PREFIX)/clang-install $(PREFIX_CONFIG) PATH="$(ROOT)/$(PREFIX)/clang-install/bin:$$PATH" \
@@ -425,12 +350,8 @@ else
 	ln -s "../../include" "$@.partial/share/wasi-sysroot/include"
 	mv "$@.partial" "$@"
 # TODO: Cache from WASIP1_LIBC_TARGET is currently not cleared.
-endif
 
-$(PREFIX)/rust-install: | $(PREFIX)/wasip1-libc-install $(PREFIX)/gcc-install $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/rust-install: | $(PREFIX)/wasip1-libc-install $(PREFIX)/gcc-install $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding rust-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	export PATH="$(LIBTOOL_PATH)/bin:$(ROOT)/$(PREFIX)/gcc-install/bin:$$PATH" WASI_SDK_PATH=$(ROOT)/$(PREFIX)/wasip1-libc-install \
@@ -441,15 +362,11 @@ else
 # TODO: Cache from RUST_TARGET and LLVM_TARGET is currently not cleared.
 # TIP: If you're developing std for rust, remove COOKBOOK_CLEAN_BUILD=true
 #      at the top of this file so your next rust build reuses the build cache
-endif
 
 endif
 
 # BUILD CLANG ---------------------------------------------------
-$(PREFIX)/clang-install: | $(PREFIX)/gcc-install $(FSTOOLS_TAG) $(CONTAINER_TAG)
-ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
-else
+$(PREFIX)/clang-install: | $(PREFIX)/gcc-install $(FSTOOLS_TAG)
 	@echo "\033[1;36;49mBuilding clang-install\033[0m"
 	rm -rf "$@.partial" "$@"
 	export PATH="$(LIBTOOL_PATH)/bin:$$PATH" $(PREFIX_CONFIG) \
@@ -471,7 +388,6 @@ else
 	mv "$@.partial" "$@"
 # no longer needed, delete build files to save disk space
 	rm -rf $(CLANG_TARGET) $(LLD_TARGET) $(LLVM_RT_TARGET)
-endif
 
 endif
 

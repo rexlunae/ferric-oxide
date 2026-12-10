@@ -11,7 +11,7 @@ extrautils = {}
 findutils = {}
 gnu-make = {}
 ion = {}
-pkgutils = {}
+fox = "source"
 relibc = {}
 sed = {}
 

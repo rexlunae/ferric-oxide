@@ -215,9 +215,7 @@ endif
 ifeq ($(net),no)
 	QEMUFLAGS+=-net none
 else
-	ifeq ($(net),rtl8139) # RTL8139
-		QEMUFLAGS+=-device rtl8139,netdev=net0
-	else ifeq ($(net),virtio) # virtio-net
+	ifeq ($(net),virtio) # virtio-net
 		QEMUFLAGS+=-device virtio-net,netdev=net0
 	else ifeq ($(net),usb-net)
 		QEMUFLAGS+=-device usb-net,netdev=net0
@@ -226,10 +224,6 @@ else
 	endif
 
 	EXTRANETARGS=
-	ifeq ($(netboot),yes)
-		EXTRANETARGS+=,tftp=$(BUILD),bootfile=redox.ipxe
-		QEMUFLAGS+=-kernel /usr/lib/ipxe/ipxe-amd64.efi
-	endif
 
 	ifneq ($(bridge),)
 		QEMUFLAGS+=-netdev bridge,br=$(bridge),id=net0

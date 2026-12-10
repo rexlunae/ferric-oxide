@@ -1,26 +1,110 @@
-# Default build system configuration
+# Default COSMIC Wayland desktop configuration
 
-include = ["desktop-minimal.toml", "server.toml"]
+include = ["server.toml"]
 
 # General settings
 [general]
 # Filesystem size in MiB
-filesystem_size = 650
+filesystem_size = 2048
 
 # Package settings
 [packages]
+cosmic-app-library = {}
+cosmic-applets = {}
+cosmic-bg = {}
+cosmic-comp = {}
 cosmic-edit = {}
 cosmic-files = {}
 cosmic-icons = {}
+cosmic-notifications = {}
+cosmic-osd = {}
+cosmic-panel = {}
+cosmic-settings = {}
 cosmic-term = {}
+cosmic-wallpapers = {}
 dejavu = {}
 file = {}
+fontconfig = {}
 freefont = {}
+freetype2 = {}
 hicolor-icon-theme = {}
-installer-gui = {}
-netsurf = {}
+libcosmic-wayland = {}
+libdrm = {}
+libwayland = {}
+libxkbcommon = {}
+mesa = {}
 patchelf = {}
+pixman = {}
 pop-icon-theme = {}
+"pop-icon-theme.cursors" = {}
+seatd = {}
 shared-mime-info = {}
-# orbterm from desktop-minimal should be ignored
-orbterm = "ignore"
+wayland-protocols = {}
+xkeyboard-config = {}
+
+# Launch the COSMIC Wayland compositor directly on VT 3.
+[[files]]
+path = "/usr/lib/init.d/20_cosmic"
+data = """
+requires_weak 10_net.target 20_audiod.service
+nowait VT=3 cosmic-session
+"""
+
+# Override console config so boot stays on the COSMIC session instead of VT 2.
+[[files]]
+path = "/usr/lib/init.d/30_console_switch"
+data = """
+"""
+
+[[files]]
+path = "/usr/bin/cosmic-session"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+
+set -e
+
+# Prepare Wayland environment
+unset DISPLAY
+export HOME=/root
+export XCURSOR_THEME=Pop
+export XDG_CURRENT_DESKTOP=COSMIC
+export XDG_SESSION_TYPE=wayland
+export XDG_RUNTIME_DIR=/tmp/run/user/0
+
+if [ "${COSMIC_DEBUG:-0}" = "1" ]; then
+    set -x
+    export LD_DEBUG=all
+    export RUST_BACKTRACE=full
+    export RUST_LOG=debug
+    export WAYLAND_DEBUG=1
+fi
+
+# Create XDG runtime directory
+mkdir -p /tmp/run
+mkdir -p /tmp/run/user
+mkdir -p /tmp/run/user/0
+
+# Launch COSMIC compositor directly on Wayland/DRM (no Orbital wrapper)
+exec cosmic-comp wayland-session
+"""
+
+[[files]]
+path = "/usr/bin/wayland-session"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+
+set -e
+
+if [ "${COSMIC_DEBUG:-0}" = "1" ]; then
+    set -x
+    printenv
+fi
+
+cosmic-bg &
+cosmic-panel &
+cosmic-notifications &
+cosmic-osd &
+exec cosmic-term
+"""

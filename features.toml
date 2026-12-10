@@ -157,9 +157,7 @@ rebuild = ["*"]
 help = """
 psABI microarchitecture level for all userspace code.
 
-  v1  baseline x86-64 (SSE2). Runs anywhere; no gain.
-  v2  + SSE4.2, POPCNT, SSSE3, CMPXCHG16B. Nehalem / Bulldozer and newer.
-  v3  + AVX, AVX2, BMI1/2, FMA, F16C, LZCNT, MOVBE, XSAVE.
+  v3  AVX, AVX2, BMI1/2, FMA, F16C, LZCNT, MOVBE, XSAVE.
       Haswell / Excavator / Zen and newer.
   v4  + AVX-512 F/BW/CD/DQ/VL. Skylake-SP, Ice Lake, Zen 4 and newer.
 
@@ -170,31 +168,20 @@ checks at boot and halts with a list of the missing features.
 v4 needs a kernel with AVX-512 state support (kernel.cpu.avx512), which
 v4 turns on by default.
 
-With packages.manager = "fox", v3 and v4 also pick the level of the
-prebuilt and source-built fox packages synced into the image.
+v3 and v4 also pick the level of the prebuilt and source-built fox
+packages synced into the image.
 This baseline is independent of the variant checkboxes below. Normal builds use
 the baseline; cargo xtask build --all-variants builds the checked variants."""
 choices = [
-  { value = "v1", title = "v1 (baseline)" },
-  { value = "v2", title = "v2" },
   { value = "v3", title = "v3 (AVX2)" },
   { value = "v4", title = "v4 (AVX-512)" },
 ]
 
-[[option.effect]]
-when = "target.arch == 'x86_64' && value == 'v1'"
-make = { QEMU_CPU = "core2duo" }
-
 # The kernel checks the CPU against the level at boot and halts with a list of
 # missing features, instead of user space dying later with an invalid opcode.
 [[option.effect]]
-when = "target.arch == 'x86_64' && value != 'v1'"
+when = "target.arch == 'x86_64'"
 kernel_config = { "arch.x86_64.level" = "{value}" }
-
-[[option.effect]]
-when = "target.arch == 'x86_64' && value == 'v2'"
-make = { QEMU_CPU = "Nehalem" }
-make_append = { FERRIC_TARGET_RUSTFLAGS = "-C target-cpu=x86-64-v2", FERRIC_TARGET_CPPFLAGS = "-march=x86-64-v2" }
 
 [[option.effect]]
 when = "target.arch == 'x86_64' && value == 'v3'"
@@ -1452,17 +1439,11 @@ ferric-perf runs the process, pipe, logging and file microbenchmarks
 They retain your configured CPU and kernel options; CI's forced test settings
 are separate from these image-content choices."""
 choices = [
+  { value = "desktop", title = "desktop: COSMIC Wayland desktop" },
   { value = "native", title = "native: local OS components and prebuilt applications" },
   { value = "minimal", title = "minimal: console only" },
   { value = "server", title = "server: console and network services" },
-  { value = "desktop-minimal", title = "desktop-minimal: Orbital and a terminal" },
-  { value = "desktop", title = "desktop: the default desktop" },
-  { value = "dev", title = "dev: desktop plus compilers" },
-  { value = "demo", title = "demo: desktop plus apps and games" },
-  { value = "full", title = "full: everything that builds (x86-64)" },
-  { value = "wayland", title = "wayland: Wayland session" },
-  { value = "x11", title = "x11: X11 session" },
-  { value = "tests", title = "tests: test suites" },
+  { value = "dev", title = "dev: COSMIC desktop plus compilers" },
   { value = "ferric-smoke", title = "ferric-smoke: Ferric CI smoke tests (x86-64)" },
   { value = "ferric-fuzz", title = "ferric-fuzz: extended syscall fuzzing (x86-64)" },
   { value = "ferric-sched-bench", title = "ferric-sched-bench: scheduler and ring baseline measurements (x86-64)" },
@@ -1734,45 +1715,11 @@ make_append = { FERRIC_FATD_FEATURES = "exfat" }
 # ---------------------------------------------------------------- packages
 
 [[option]]
-id = "packages.manager"
-menu = "packages"
-type = "choice"
-title = "Package manager"
-default = "fox"
-help = """
-The package manager on the target.
-
-  fox       Ferric Oxide's fox (tools/fox), built from this repository.
-            It verifies every archive against the keys in /etc/fox/keys
-            (the installer puts the key that signed the image's packages
-            there), and on first boot adopts the packages the installer
-            put in the image (fox adopt-pkg), so fox list, fox verify
-            --installed and fox remove cover the whole system.
-            fox fetches registries, git sources and prebuilt
-            artifacts over https:// on the target as on the host.
-            The image build finishes the root with the host fox: it
-            adopts the installed packages at build time, syncs
-            packages.set if one is given, and writes the image SBOM to
-            build/<arch>/<config>/image.cdx.json. Sets FERRIC_FOX_IMAGE=1.
-  pkgutils  upstream Redox's pkg, which can fetch from package servers."""
-choices = [
-  { value = "fox", title = "fox: verify, install and remove signed local packages" },
-  { value = "pkgutils", title = "pkgutils: upstream pkg" },
-]
-
-[[option.effect]]
-when = "value == 'fox'"
-source_packages = ["fox"]
-ignore_packages = ["pkgutils"]
-make = { FERRIC_FOX_IMAGE = "1" }
-
-[[option]]
 id = "packages.set"
 menu = "packages"
 type = "string"
 title = "Package set synced into the image"
 default = ""
-depends = "packages.manager == 'fox'"
 make_var = "FERRIC_FOX_PACKAGES"
 help = """
 A fox package set (fox-packages/1: registries, packages and policy; see
@@ -1789,7 +1736,7 @@ menu = "packages"
 type = "bool"
 title = "Require every package to be locked"
 default = false
-depends = "packages.manager == 'fox' && packages.set != ''"
+depends = "packages.set != ''"
 make_var = "FERRIC_FOX_LOCKED"
 help = """
 Fail the image build unless fox.lock beside packages.set already pins
@@ -1816,21 +1763,12 @@ every package."""
 # ---------------------------------------------------------------- build
 
 [[option]]
-id = "build.podman"
-menu = "build"
-type = "bool"
-title = "Build inside Podman"
-default = false
-make_var = "PODMAN_BUILD"
-help = "Opt into the Linux container for recipes that need it. Native builds are the default for configured Ferric builds. Sets PODMAN_BUILD."
-
-[[option]]
 id = "build.toolchain"
 menu = "build"
 type = "choice"
 title = "Cross toolchain"
 default = "llvm"
-defaults = [{ when = "build.podman || target.arch == 'riscv64gc'", value = "recipe" }]
+defaults = [{ when = "target.arch == 'riscv64gc'", value = "recipe" }]
 choices = ["llvm", "recipe"]
 make_var = "PREFIX_TOOLCHAIN"
 rebuild = ["*"]
@@ -2056,7 +1994,7 @@ message = "Offline builds use only sources and prebuilt packages already downloa
 
 [[rule]]
 level = "warn"
-when = "build.repo_binary && target.arch == 'x86_64' && cpu.x86_64_level != 'v1'"
+when = "build.repo_binary && target.arch == 'x86_64'"
 message = "Prebuilt packages are compiled for baseline x86-64; only packages you build locally use the selected level."
 
 [[rule]]
@@ -2108,11 +2046,6 @@ message = "QEMU cannot emulate AVX-512 without KVM; run `make qemu` with KVM on 
 level = "error"
 when = "target.arch == 'x86_64' && cpu.x86_64_level in ['v3', 'v4'] && kernel.cpu.xsave == 'never'"
 message = "Level v3 and up use AVX state, which the kernel can only save with XSAVE; kernel.cpu.xsave cannot be \"never\"."
-
-[[rule]]
-level = "error"
-when = "image.config == 'full' && target.arch != 'x86_64'"
-message = "The full configuration only exists for x86_64."
 
 [[rule]]
 level = "error"

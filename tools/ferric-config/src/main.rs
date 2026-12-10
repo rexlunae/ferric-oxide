@@ -205,7 +205,6 @@ fn dotconfig_shadowing(root: &Path) -> Vec<Diag> {
         "ARCH",
         "BOARD",
         "CONFIG_NAME",
-        "PODMAN_BUILD",
         "PREFIX_BINARY",
         "REPO_BINARY",
         "REPO_DEBUG",

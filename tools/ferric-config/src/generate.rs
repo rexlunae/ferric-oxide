@@ -816,7 +816,6 @@ mod tests {
         let mk = file(&plan, "config.mk");
         assert!(mk.contains("ARCH?=x86_64\n"), "{mk}");
         assert!(mk.contains("CONFIG_NAME?=desktop\n"), "{mk}");
-        assert!(mk.contains("PODMAN_BUILD?=0\n"), "{mk}");
         assert!(mk.contains("PREFIX_TOOLCHAIN?=llvm\n"), "{mk}");
         assert!(mk.contains("FSTOOLS_NO_MOUNT?=1\n"), "{mk}");
         assert!(mk.contains("REPO_BINARY?=\n"), "{mk}");
@@ -851,18 +850,12 @@ mod tests {
     }
 
     #[test]
-    fn package_manager_choice() {
+    fn package_options_and_fox_manifests() {
         let s = real_schema();
         let r = resolve(&s, &BTreeMap::new());
         let plan_default = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
-        let fs = file(&plan_default, "filesystem.toml");
-        // fox exists only here, so it builds from source even with REPO_BINARY.
-        assert!(fs.contains("fox = \"source\"\n"), "{fs}");
-        assert!(fs.contains("pkgutils = \"ignore\"\n"), "{fs}");
         let mk = file(&plan_default, "config.mk");
         assert!(mk.contains("export FERRIC_FOX_MANIFEST:=1\n"), "{mk}");
-        // fox finishes the image root; no package set is synced by default.
-        assert!(mk.contains("FERRIC_FOX_IMAGE:=1\n"), "{mk}");
         assert!(!mk.contains("FERRIC_FOX_LOCKED"), "{mk}");
 
         let user: BTreeMap<String, Value> = [
@@ -883,45 +876,24 @@ mod tests {
         assert!(mk.contains("FERRIC_FOX_LOCKED:=1\n"), "{mk}");
         assert!(mk.contains("FERRIC_FOX_LEVEL:=v4\n"), "{mk}");
 
-        let user: BTreeMap<String, Value> = [
-            ("packages.manager", Value::Str("pkgutils".into())),
-            ("packages.signed_manifests", Value::Bool(false)),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect();
+        let user: BTreeMap<String, Value> =
+            [("packages.signed_manifests".to_owned(), Value::Bool(false))]
+                .into_iter()
+                .collect();
         let r = resolve(&s, &user);
-        let plan_pkg = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
-        let fs = file(&plan_pkg, "filesystem.toml");
-        assert!(!fs.contains("fox"), "{fs}");
-        assert!(!fs.contains("pkgutils"), "{fs}");
-        let mk = file(&plan_pkg, "config.mk");
+        let plan_unsigned = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
+        let mk = file(&plan_unsigned, "config.mk");
         assert!(mk.contains("export FERRIC_FOX_MANIFEST:=0\n"), "{mk}");
-        // pkgutils images are not finished with fox.
-        assert!(!mk.contains("FERRIC_FOX_IMAGE"), "{mk}");
-
-        // Asking for fox by hand as well still writes it once, from source.
-        let user: BTreeMap<String, Value> = [(
-            "image.packages_add".to_owned(),
-            Value::List(vec!["fox".into()]),
-        )]
-        .into_iter()
-        .collect();
-        let r = resolve(&s, &user);
-        let plan_twice = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
-        let fs = file(&plan_twice, "filesystem.toml");
-        assert_eq!(fs.matches("fox =").count(), 1, "{fs}");
-        assert!(fs.contains("fox = \"source\"\n"), "{fs}");
     }
 
     #[test]
     fn image_changes_and_overrides() {
         let s = real_schema();
         let user: BTreeMap<String, Value> = [
-            ("image.config", Value::Str("demo".into())),
+            ("image.config", Value::Str("server".into())),
             ("image.filesystem_size", Value::Int(4096)),
-            ("image.packages_add", Value::List(vec!["vim".into()])),
-            ("image.packages_remove", Value::List(vec!["servo".into()])),
+            ("image.packages_add", Value::List(vec!["kibi".into()])),
+            ("image.packages_remove", Value::List(vec!["bottom".into()])),
             ("qemu.cpu_model", Value::Str("Haswell".into())),
             (
                 "cpu.extra_rustflags",
@@ -935,12 +907,12 @@ mod tests {
         let plan = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
         let fs = file(&plan, "filesystem.toml");
         assert!(
-            fs.contains("include = [\"../../config/x86_64/demo.toml\"]"),
+            fs.contains("include = [\"../../config/server.toml\"]"),
             "{fs}"
         );
         assert!(fs.contains("[general]\nfilesystem_size = 4096\n"), "{fs}");
-        assert!(fs.contains("vim = {}\n"), "{fs}");
-        assert!(fs.contains("servo = \"ignore\"\n"), "{fs}");
+        assert!(fs.contains("kibi = {}\n"), "{fs}");
+        assert!(fs.contains("bottom = \"ignore\"\n"), "{fs}");
         let mk = file(&plan, "config.mk");
         assert!(mk.contains("QEMU_CPU?=Haswell\n"), "{mk}");
         assert!(!mk.contains("QEMU_CPU?=max"), "{mk}");
@@ -1394,8 +1366,8 @@ mod tests {
     fn missing_base_config_is_an_error() {
         let s = real_schema();
         let user: BTreeMap<String, Value> = [
-            ("target.arch", Value::Str("riscv64gc".into())),
-            ("image.config", Value::Str("full".into())),
+            ("target.arch", Value::Str("aarch64".into())),
+            ("target.board", Value::Str("nonexistent-board".into())),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
