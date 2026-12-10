@@ -259,6 +259,9 @@ pub fn sync(reg_key: RegKey, token: &mut CleanLockToken) -> Result<EventFlags> {
 pub fn unregister_file(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
     let mut registry = REGISTRY.write(token.token());
     registry.remove(&RegKey { scheme, number });
+    drop(registry);
+    #[cfg(feature = "linux_abi")]
+    crate::scheme::linux_ipc::clear_scheme_event_epoch(scheme, number, token);
 }
 
 pub fn get_event_stat(token: &mut CleanLockToken) -> (usize, usize) {
@@ -367,7 +370,8 @@ pub fn trigger_locked(
         }
     }
 
-    // Wake any Linux `epoll_wait` / `poll` waiters blocked on `LinuxIpc`.
+    // Wake any Linux `epoll_wait` / `poll` waiters blocked on `LinuxIpc` and
+    // record the per-descriptor directional edge epoch for `EPOLLET`.
     #[cfg(feature = "linux_abi")]
-    crate::scheme::linux_ipc::notify_any_event(token);
+    crate::scheme::linux_ipc::notify_scheme_event(scheme, number, flags, token);
 }

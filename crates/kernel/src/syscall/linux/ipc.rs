@@ -18,7 +18,9 @@ use ferric_linux_abi::{
 };
 use syscall::{
     data::GlobalSchemes,
-    flag::{EVENT_READ, EVENT_WRITE, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR, O_WRONLY},
+    flag::{
+        EVENT_READ, EVENT_WRITE, MODE_SOCK, MODE_TYPE, O_CREAT, O_EXCL, O_NONBLOCK, O_WRONLY,
+    },
 };
 
 use crate::{
@@ -97,11 +99,11 @@ fn ipc_id_from_fd(
 }
 
 /// Computes current Linux `EPOLL*` readiness, optional next timer deadline, and
-/// producer event epoch for ANY open `LockedFileDescription`.
+/// directional `(in_epoch, out_epoch)` counters for ANY open `LockedFileDescription`.
 fn poll_description_readiness(
     desc: &Arc<LockedFileDescription>,
     token: &mut CleanLockToken,
-) -> (u32, Option<u128>, u64) {
+) -> (u32, Option<u128>, u64, u64) {
     let (scheme_ref, number) = {
         let d = desc.read(token.token());
         (d.scheme_ref.clone(), d.number)
@@ -109,10 +111,11 @@ fn poll_description_readiness(
     if matches!(scheme_ref, KernelSchemeRef::Global(GlobalSchemes::LinuxIpc)) {
         return linux_ipc::poll_ipc_object(number, token);
     }
-    let epoch = linux_ipc::global_event_epoch();
     let Ok(scheme) = scheme_ref.upgrade() else {
-        return (ep::EPOLLERR | ep::EPOLLHUP, None, epoch);
+        return (ep::EPOLLERR | ep::EPOLLHUP, None, 0, 0);
     };
+    let (in_epoch, out_epoch) =
+        linux_ipc::scheme_event_epochs(scheme.scheme_id(), number, token);
     match scheme.fevent(number, EVENT_READ | EVENT_WRITE, token) {
         Ok(flags) => {
             let mut mask = 0u32;
@@ -122,12 +125,12 @@ fn poll_description_readiness(
             if flags.contains(EVENT_WRITE) {
                 mask |= ep::EPOLLOUT;
             }
-            (mask, None, epoch)
+            (mask, None, in_epoch, out_epoch)
         }
         Err(_) => {
             // Regular files and schemes without `fevent` are always ready for
             // read/write per POSIX/Linux `poll(2)` semantics.
-            (ep::EPOLLIN | ep::EPOLLOUT, None, epoch)
+            (ep::EPOLLIN | ep::EPOLLOUT, None, in_epoch, out_epoch)
         }
     }
 }
@@ -505,7 +508,8 @@ pub(super) fn linux_epoll_ctl(
                         events: ev.events | ep::EPOLLERR | ep::EPOLLHUP,
                         data: ev.data,
                         last_ready: 0,
-                        last_epoch: 0,
+                        last_in_epoch: 0,
+                        last_out_epoch: 0,
                         disarmed: false,
                     },
                 );
@@ -517,7 +521,8 @@ pub(super) fn linux_epoll_ctl(
                 entry.events = ev.events | ep::EPOLLERR | ep::EPOLLHUP;
                 entry.data = ev.data;
                 entry.last_ready = 0;
-                entry.last_epoch = 0;
+                entry.last_in_epoch = 0;
+                entry.last_out_epoch = 0;
                 entry.disarmed = false;
                 Ok(0)
             }
@@ -590,7 +595,16 @@ pub(super) fn linux_epoll_pwait(
     let result = loop {
         let obs_gen = linux_ipc::wait_generation(token);
         // Snapshot live interests without holding `ep_m` while polling fds.
-        let snapshot: Vec<((usize, usize), Arc<LockedFileDescription>, u32, u64, u32, u64, bool)> = {
+        let snapshot: Vec<(
+            (usize, usize),
+            Arc<LockedFileDescription>,
+            u32,
+            u64,
+            u32,
+            u64,
+            u64,
+            bool,
+        )> = {
             let mut st = ep_m.lock(token.token());
             let mut dead_keys = Vec::new();
             let mut list = Vec::new();
@@ -602,7 +616,8 @@ pub(super) fn linux_epoll_pwait(
                         interest.events,
                         interest.data,
                         interest.last_ready,
-                        interest.last_epoch,
+                        interest.last_in_epoch,
+                        interest.last_out_epoch,
                         interest.disarmed,
                     ));
                 } else {
@@ -616,11 +631,12 @@ pub(super) fn linux_epoll_pwait(
         };
 
         let mut ready_out: Vec<EpollEvent> = Vec::new();
-        let mut updates: Vec<((usize, usize), u32, u64, bool)> = Vec::new();
+        let mut updates: Vec<((usize, usize), u32, u64, u64, bool)> = Vec::new();
         let mut earliest_timer: Option<u128> = None;
 
-        for (k, d, want, data, prev_ready, prev_epoch, disarmed) in snapshot {
-            let (cur_ready, t_deadline, cur_epoch) = poll_description_readiness(&d, token);
+        for (k, d, want, data, prev_ready, prev_in_epoch, prev_out_epoch, disarmed) in snapshot {
+            let (cur_ready, t_deadline, cur_in_epoch, cur_out_epoch) =
+                poll_description_readiness(&d, token);
             release_description(d, token);
             if let Some(td) = t_deadline {
                 earliest_timer = Some(earliest_timer.map_or(td, |cur| cur.min(td)));
@@ -630,8 +646,13 @@ pub(super) fn linux_epoll_pwait(
             }
             let matched = cur_ready & (want & !(ep::EPOLLET | ep::EPOLLONESHOT));
             let is_et = (want & ep::EPOLLET) != 0;
+            let in_bits =
+                matched & (ep::EPOLLIN | ep::EPOLLPRI | ep::EPOLLRDHUP | ep::EPOLLHUP | ep::EPOLLERR);
+            let out_bits = matched & ep::EPOLLOUT;
+            let refill_edge = (in_bits != 0 && cur_in_epoch > prev_in_epoch)
+                || (out_bits != 0 && cur_out_epoch > prev_out_epoch);
             let should_report = if is_et {
-                (matched & !prev_ready) != 0 || (matched != 0 && cur_epoch > prev_epoch)
+                (matched & !prev_ready) != 0 || refill_edge
             } else {
                 matched != 0
             };
@@ -641,18 +662,19 @@ pub(super) fn linux_epoll_pwait(
                     data,
                 });
                 let disarm = (want & ep::EPOLLONESHOT) != 0;
-                updates.push((k, matched, cur_epoch, disarm));
+                updates.push((k, matched, cur_in_epoch, cur_out_epoch, disarm));
             } else if !should_report && is_et && matched != prev_ready {
-                updates.push((k, matched, cur_epoch, false));
+                updates.push((k, matched, cur_in_epoch, cur_out_epoch, false));
             }
         }
 
         if !updates.is_empty() {
             let mut st = ep_m.lock(token.token());
-            for (k, new_last, new_epoch, disarm) in updates {
+            for (k, new_last, new_in_epoch, new_out_epoch, disarm) in updates {
                 if let Some(entry) = st.interests.get_mut(&k) {
                     entry.last_ready = new_last;
-                    entry.last_epoch = new_epoch;
+                    entry.last_in_epoch = new_in_epoch;
+                    entry.last_out_epoch = new_out_epoch;
                     if disarm {
                         entry.disarmed = true;
                     }
@@ -757,7 +779,7 @@ pub(super) fn linux_poll_inner(
                 count = count.saturating_add(1);
                 continue;
             };
-            let (mask, t_dl, _) = poll_description_readiness(&desc, token);
+            let (mask, t_dl, _, _) = poll_description_readiness(&desc, token);
             release_description(desc, token);
             if let Some(td) = t_dl {
                 earliest_timer = Some(earliest_timer.map_or(td, |cur| cur.min(td)));
@@ -964,22 +986,23 @@ pub(super) fn linux_socketpair(
     Ok(0)
 }
 
-/// Creates the backing filesystem entry for a pathname `AF_UNIX` `bind(2)`
+/// Creates the backing socket inode for a pathname `AF_UNIX` `bind(2)`
 /// (enforcing parent directory write/traverse permissions, `umask`, and
-/// `chroot`) and returns its `(st_dev, st_ino)` binding key.
+/// `chroot`) and returns its `(st_dev, st_ino)` binding key together with the
+/// open description pinning that inode until the socket closes.
 fn resolve_unix_bind_key_for_bind(
     addr: &UnixAddrKey,
     token: &mut CleanLockToken,
-) -> LinuxResult<UnixBindKey> {
+) -> LinuxResult<(UnixBindKey, Option<Arc<LockedFileDescription>>)> {
     match addr {
-        UnixAddrKey::Abstract(bytes) => Ok(UnixBindKey::Abstract(bytes.clone())),
+        UnixAddrKey::Abstract(bytes) => Ok((UnixBindKey::Abstract(bytes.clone()), None)),
         UnixAddrKey::Path(path) => {
             let umask = context::current().read(token.token()).linux.umask;
             let mode = (0o777usize & !(umask as usize)) & 0o777;
             let desc = super::fs::open_linux_description(
                 ferric_linux_abi::types::AT_FDCWD,
                 path,
-                O_CREAT | O_EXCL | O_WRONLY | mode,
+                O_CREAT | O_EXCL | (MODE_SOCK as usize) | mode,
                 0,
                 token,
             )
@@ -990,17 +1013,21 @@ fn resolve_unix_bind_key_for_bind(
                     err
                 }
             })?;
-            let st = super::fs::stat_from_description(&desc, token);
-            release_description(desc, token);
-            let st = st?;
-            Ok(UnixBindKey::Inode(st.st_dev, st.st_ino))
+            let st = match super::fs::stat_from_description(&desc, token) {
+                Ok(st) => st,
+                Err(err) => {
+                    release_description(desc, token);
+                    return Err(err);
+                }
+            };
+            Ok((UnixBindKey::Inode(st.st_dev, st.st_ino), Some(desc)))
         }
     }
 }
 
 /// Resolves an existing pathname `AF_UNIX` socket for `connect(2)` /
 /// `sendto(2)` / `sendmsg(2)` through the VFS, enforcing directory search and
-/// socket read/write permissions as well as `chroot` isolation.
+/// socket write permission as well as `chroot` isolation.
 fn resolve_unix_bind_key_for_access(
     addr: &UnixAddrKey,
     token: &mut CleanLockToken,
@@ -1011,13 +1038,16 @@ fn resolve_unix_bind_key_for_access(
             let desc = super::fs::open_linux_description(
                 ferric_linux_abi::types::AT_FDCWD,
                 path,
-                O_RDWR,
+                O_WRONLY,
                 0,
                 token,
             )?;
             let st = super::fs::stat_from_description(&desc, token);
             release_description(desc, token);
             let st = st?;
+            if (st.st_mode & MODE_TYPE) != MODE_SOCK {
+                return Err(LinuxErrno::ECONNREFUSED);
+            }
             Ok(UnixBindKey::Inode(st.st_dev, st.st_ino))
         }
     }
@@ -1037,14 +1067,14 @@ pub(super) fn linux_bind(
         release_description(desc, token);
         return Err(err);
     }
-    let bind_key = match resolve_unix_bind_key_for_bind(&addr, token) {
-        Ok(k) => k,
+    let (bind_key, bound_vfs_desc) = match resolve_unix_bind_key_for_bind(&addr, token) {
+        Ok(pair) => pair,
         Err(err) => {
             release_description(desc, token);
             return Err(err);
         }
     };
-    let res = linux_ipc::unix_bind(id, addr, bind_key, token).map_err(map_err);
+    let res = linux_ipc::unix_bind(id, addr, bind_key, bound_vfs_desc, token).map_err(map_err);
     release_description(desc, token);
     res.map(|()| 0)
 }

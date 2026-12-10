@@ -2562,12 +2562,90 @@ void guest_main(uintptr_t *sp) {
             fail(267, "MAP_PRIVATE write mutated shared memfd backing");
         }
         (void)sys2(NR_MUNMAP, (long)priv_map, 4096);
+        /* Downgrading a writable MAP_SHARED mapping via mprotect(PROT_READ)
+         * before unmapping must still refund the writable reservation for F_SEAL_WRITE. */
+        if (sys3(NR_MPROTECT, (long)shm_map, 4096, 1 /* PROT_READ */) != 0) {
+            fail(267, "mprotect(PROT_READ) on memfd failed");
+        }
         (void)sys2(NR_MUNMAP, (long)shm_map, 4096);
-        /* After unmapping writable shared mapping, F_SEAL_WRITE must succeed */
+        /* After unmapping downgraded writable shared mapping, F_SEAL_WRITE must succeed */
         if (sys3(NR_FCNTL, mfd, 1033 /* F_ADD_SEALS */, 8 /* F_SEAL_WRITE */) != 0) {
-            fail(267, "F_SEAL_WRITE failed after unmapping writable MAP_SHARED mapping");
+            fail(267, "F_SEAL_WRITE failed after unmapping downgraded MAP_SHARED mapping");
         }
         (void)sys1(NR_CLOSE, mfd);
+
+        /* MAP_FIXED replacing a writable MAP_SHARED memfd must release its reservation */
+        {
+            long mf_a = sys2(NR_MEMFD_CREATE, (long)"ferric-a", 1 | 2);
+            long mf_b = sys2(NR_MEMFD_CREATE, (long)"ferric-b", 1 | 2);
+            if (mf_a < 0 || mf_b < 0 ||
+                sys2(NR_FTRUNCATE, mf_a, 4096) != 0 ||
+                sys2(NR_FTRUNCATE, mf_b, 4096) != 0) {
+                fail(267, "memfd_create for MAP_FIXED replacement test failed");
+            }
+            char *map_a = (char *)sys6(NR_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, mf_a, 0);
+            if ((long)map_a < 0 && (long)map_a >= -4095) {
+                fail(267, "mmap(MAP_SHARED) on mf_a failed");
+            }
+            char *map_b = (char *)sys6(
+                NR_MMAP, (long)map_a, 4096, 3, 1 | 0x10 /* MAP_SHARED|MAP_FIXED */, mf_b, 0
+            );
+            if (map_b != map_a) {
+                fail(267, "mmap(MAP_SHARED|MAP_FIXED) replacement failed");
+            }
+            if (sys3(NR_FCNTL, mf_a, 1033 /* F_ADD_SEALS */, 8 /* F_SEAL_WRITE */) != 0) {
+                fail(267, "F_SEAL_WRITE failed on memfd replaced via MAP_FIXED");
+            }
+            (void)sys2(NR_MUNMAP, (long)map_b, 4096);
+            (void)sys1(NR_CLOSE, mf_a);
+            (void)sys1(NR_CLOSE, mf_b);
+        }
+
+        /* EPOLLET isolation: unrelated pipe B activity must not re-trigger pipe A,
+         * and writing an eventfd must not re-trigger an EPOLLOUT-only watch. */
+        {
+            long ep_iso = sys1(NR_EPOLL_CREATE1, 02000000);
+            int pa[2] = {-1, -1}, pb[2] = {-1, -1};
+            long efd_out = sys2(NR_EVENTFD2, 0, 02000000 | 04000);
+            if (ep_iso < 0 || sys2(NR_PIPE2, (long)pa, 02000000) != 0 ||
+                sys2(NR_PIPE2, (long)pb, 02000000) != 0 || efd_out < 0) {
+                fail(267, "setup for EPOLLET isolation test failed");
+            }
+            struct linux_epoll_event ev_a;
+            ev_a.events = 0x001u | 0x80000000u; /* EPOLLIN | EPOLLET */
+            ev_a.data = 0xaaaaULL;
+            struct linux_epoll_event ev_o;
+            ev_o.events = 0x004u | 0x80000000u; /* EPOLLOUT | EPOLLET */
+            ev_o.data = 0xbbbbULL;
+            if (sys4(NR_EPOLL_CTL, ep_iso, 1, pa[0], (long)&ev_a) != 0 ||
+                sys4(NR_EPOLL_CTL, ep_iso, 1, efd_out, (long)&ev_o) != 0) {
+                fail(267, "epoll_ctl for EPOLLET isolation test failed");
+            }
+            if (sys3(NR_WRITE, pa[1], (long)"A", 1) != 1) {
+                fail(267, "write to pipe A failed");
+            }
+            struct linux_epoll_event iso_out[4];
+            long n1 = sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8);
+            if (n1 != 2) {
+                fail(267, "initial EPOLLET wait did not report pipe A and eventfd EPOLLOUT");
+            }
+            /* Activity on unrelated pipe B + write to eventfd (changes IN, not OUT) */
+            uint64_t one = 1;
+            if (sys3(NR_WRITE, pb[1], (long)"B", 1) != 1 ||
+                sys3(NR_WRITE, efd_out, (long)&one, 8) != 8) {
+                fail(267, "unrelated pipe B / eventfd write failed");
+            }
+            long n2 = sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8);
+            if (n2 != 0) {
+                fail(267, "unrelated pipe B or eventfd write produced spurious EPOLLET edge");
+            }
+            (void)sys1(NR_CLOSE, pa[0]);
+            (void)sys1(NR_CLOSE, pa[1]);
+            (void)sys1(NR_CLOSE, pb[0]);
+            (void)sys1(NR_CLOSE, pb[1]);
+            (void)sys1(NR_CLOSE, efd_out);
+            (void)sys1(NR_CLOSE, ep_iso);
+        }
 
         /* MFD_NOEXEC_SEAL must reject PROT_EXEC on both MAP_SHARED and MAP_PRIVATE with -EPERM */
         long nx_mfd = sys2(NR_MEMFD_CREATE, (long)"ferric-nx", 1 | 8 /* MFD_CLOEXEC|MFD_NOEXEC_SEAL */);
@@ -2626,6 +2704,14 @@ void guest_main(uintptr_t *sp) {
         }
         if (sys3(NR_BIND, srv, (long)&sun, 2 + 19 + 1) != 0) {
             fail(269, "bind(/run/ferric-l4.sock) failed");
+        }
+        /* Pathname socket must appear as S_IFSOCK (0140000) via stat(2) */
+        {
+            struct linux_stat sock_st;
+            if (sys4(NR_NEWFSTATAT, -100, (long)"/run/ferric-l4.sock", (long)&sock_st, 0) != 0 ||
+                (sock_st.st_mode & 0170000) != 0140000) {
+                fail(269, "bound pathname AF_UNIX socket did not report S_IFSOCK via stat");
+            }
         }
         if (sys2(NR_LISTEN, srv, 4) != 0) {
             fail(270, "listen(AF_UNIX) failed");

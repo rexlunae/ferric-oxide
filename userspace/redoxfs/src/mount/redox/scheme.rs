@@ -467,6 +467,8 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     Node::MODE_DIR
                 } else if flags & O_SYMLINK == O_SYMLINK {
                     Node::MODE_SYMLINK
+                } else if (flags as u16 & Node::MODE_TYPE) == Node::MODE_SOCK {
+                    Node::MODE_SOCK
                 } else {
                     Node::MODE_FILE
                 };

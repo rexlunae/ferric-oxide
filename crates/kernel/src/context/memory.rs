@@ -2176,6 +2176,7 @@ impl Grant {
         let lease = Some(Arc::new(FmapLease::new(
             file_ref.base_offset,
             grant.info.page_count,
+            flags.has_write(),
         )));
         grant.info.provider = Provider::FmapBorrowed {
             file_ref,

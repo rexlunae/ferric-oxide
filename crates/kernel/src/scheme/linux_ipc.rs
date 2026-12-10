@@ -47,11 +47,11 @@ use crate::{
     context::{
         self,
         file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
-        memory::{handle_notify_files, AddrSpaceWrapper, Grant, GrantFileRef, PageSpan},
+        memory::{handle_notify_files, AddrSpaceWrapper, Grant, GrantFileRef, PageSpan, UnmapVec},
     },
     event,
     memory::{Frame, Page, RaiiFrame, VirtualAddress, PAGE_SIZE},
-    scheme::{KernelScheme, SchemeExt},
+    scheme::{KernelScheme, SchemeExt, SchemeId},
     sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitCondition, L1, L2},
     syscall::{
         fs::release_description,
@@ -81,10 +81,13 @@ static IPC_WAIT: WaitCondition = WaitCondition::new();
 /// (even from `event::trigger_locked` holding an `L1` token) serialize with
 /// waiters entering `IPC_WAIT.wait_inner`, eliminating lost wakeups.
 static WAIT_GATE: Mutex<L2, u64> = Mutex::new(0);
-/// Global monotonic event epoch bumped whenever non-`LinuxIpc` descriptors
-/// (pipes/schemes) or signals publish new readiness, for `EPOLLET` drain+refill
-/// tracking between waits.
-static GLOBAL_EVENT_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Per-descriptor directional `(in_epoch, out_epoch)` counters for non-`LinuxIpc`
+/// descriptions (pipes and userspace schemes), updated by [`notify_scheme_event`]
+/// and cleaned up on close via [`clear_scheme_event_epoch`].
+static SCHEME_EVENT_EPOCHS: Mutex<L2, BTreeMap<(SchemeId, usize), (u64, u64)>> =
+    Mutex::new(BTreeMap::new());
+/// Monotonic counter bumped only when a Linux signal is queued (for `signalfd` `EPOLLET`).
+static SIGNAL_EVENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Reads the current wait generation counter (capture BEFORE scanning readiness
 /// and pass into [`sleep_ipc_wait`]).
@@ -92,15 +95,59 @@ pub fn wait_generation(token: &mut CleanLockToken) -> u64 {
     *WAIT_GATE.lock(token.token())
 }
 
-/// Reads the current global event epoch for non-`LinuxIpc` descriptors.
-pub fn global_event_epoch() -> u64 {
-    GLOBAL_EVENT_EPOCH.load(Ordering::Acquire)
+/// Reads the per-descriptor `(in_epoch, out_epoch)` counters for a non-`LinuxIpc`
+/// file description `(scheme, number)`.
+pub fn scheme_event_epochs(
+    scheme: SchemeId,
+    number: usize,
+    token: &mut CleanLockToken,
+) -> (u64, u64) {
+    SCHEME_EVENT_EPOCHS
+        .lock(token.token())
+        .get(&(scheme, number))
+        .copied()
+        .unwrap_or((0, 0))
 }
 
-/// Wakes any waiters blocked on `LinuxIpc` (invoked from `event::trigger_locked`
-/// so pipes and userspace schemes also wake Linux `epoll_wait`/`poll` waiters).
+/// Removes the per-descriptor epoch entry when a file description closes.
+pub fn clear_scheme_event_epoch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
+    if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
+        SCHEME_EVENT_EPOCHS
+            .lock(token.token())
+            .remove(&(scheme, number));
+    }
+}
+
+/// Records directional readiness activity on `(scheme, number)` and wakes any
+/// waiters blocked on `LinuxIpc` (invoked from `event::trigger_locked`).
+pub fn notify_scheme_event(
+    scheme: SchemeId,
+    number: usize,
+    flags: EventFlags,
+    mut token: LockToken<'_, L1>,
+) {
+    if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
+        let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
+        let entry = map.entry((scheme, number)).or_insert((0, 0));
+        if flags.contains(EVENT_READ) {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        if flags.contains(EVENT_WRITE) {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        drop(map);
+    }
+    notify_any_event(token);
+}
+
+/// Bumps the signal delivery epoch and wakes waiters (for `signalfd` and `EINTR`).
+pub fn notify_signal_event(token: &mut CleanLockToken) {
+    SIGNAL_EVENT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    notify_any_event_clean(token);
+}
+
+/// Wakes any waiters blocked on `LinuxIpc`.
 pub fn notify_any_event(token: LockToken<'_, L1>) {
-    GLOBAL_EVENT_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut gen_guard = WAIT_GATE.lock(token);
     *gen_guard = gen_guard.wrapping_add(1);
     let (_g, mut subtoken) = gen_guard.into_split();
@@ -199,8 +246,10 @@ pub enum IpcObject {
 pub struct EventFdState {
     counter: u64,
     semaphore: bool,
-    /// Monotonic epoch bumped whenever new events are written (for `EPOLLET`).
-    event_epoch: u64,
+    /// Monotonic epoch bumped whenever new events are written (for `EPOLLET` `EPOLLIN`).
+    in_epoch: u64,
+    /// Monotonic epoch bumped whenever events are consumed (for `EPOLLET` `EPOLLOUT`).
+    out_epoch: u64,
 }
 
 /// State of a `timerfd_create(2)` object.
@@ -210,8 +259,8 @@ pub struct TimerFdState {
     expiry_mono_ns: Option<u128>,
     /// Periodic reload interval in nanoseconds (`0` = one-shot).
     interval_ns: u128,
-    /// Monotonic epoch bumped whenever the timer is re-armed (for `EPOLLET`).
-    event_epoch: u64,
+    /// Monotonic epoch bumped whenever the timer is re-armed (for `EPOLLET` `EPOLLIN`).
+    in_epoch: u64,
 }
 
 /// State of a `signalfd4(2)` object.
@@ -247,8 +296,10 @@ pub struct EpollInterest {
     pub data: u64,
     /// Last reported readiness mask (for `EPOLLET` edge detection).
     pub last_ready: u32,
-    /// Last observed producer event epoch (for `EPOLLET` drain+refill detection).
-    pub last_epoch: u64,
+    /// Last observed read-side producer epoch (for `EPOLLET` `EPOLLIN`/`HUP` refill detection).
+    pub last_in_epoch: u64,
+    /// Last observed write-side producer epoch (for `EPOLLET` `EPOLLOUT` refill detection).
+    pub last_out_epoch: u64,
     /// Disarmed by `EPOLLONESHOT` until re-armed via `EPOLL_CTL_MOD`.
     pub disarmed: bool,
 }
@@ -297,6 +348,9 @@ pub struct UnixSockState {
     pub bound_addr: Option<UnixAddrKey>,
     /// Registry binding key (`Inode` or `Abstract`), if bound.
     pub bound_key: Option<UnixBindKey>,
+    /// Open handle to the backing VFS socket inode (pinned until close so the
+    /// filesystem cannot recycle `(st_dev, st_ino)` while this binding is live).
+    pub bound_vfs_desc: Option<Arc<LockedFileDescription>>,
     /// Listening state (`listen(2)` called).
     pub listening: bool,
     /// Listen backlog cap.
@@ -319,8 +373,10 @@ pub struct UnixSockState {
     pub peer_cred: UCred,
     /// Local credentials captured at socket creation.
     pub self_cred: UCred,
-    /// Monotonic epoch bumped whenever incoming data/connections/close arrive.
-    pub event_epoch: u64,
+    /// Monotonic epoch bumped whenever incoming data/connections/EOF arrive.
+    pub in_epoch: u64,
+    /// Monotonic epoch bumped whenever peer drains space or closes.
+    pub out_epoch: u64,
 }
 
 /// Shared handle to one `AF_UNIX` socket endpoint.
@@ -394,7 +450,8 @@ pub fn create_eventfd(initval: u64, semaphore: bool, token: &mut CleanLockToken)
         IpcObject::EventFd(Mutex::new(EventFdState {
             counter: initval,
             semaphore,
-            event_epoch: if initval > 0 { 1 } else { 0 },
+            in_epoch: if initval > 0 { 1 } else { 0 },
+            out_epoch: 0,
         })),
         token,
     )
@@ -407,7 +464,7 @@ pub fn create_timerfd(clock_id: ClockId, token: &mut CleanLockToken) -> usize {
             clock_id,
             expiry_mono_ns: None,
             interval_ns: 0,
-            event_epoch: 0,
+            in_epoch: 0,
         })),
         token,
     )
@@ -472,6 +529,7 @@ pub fn create_unix_socket(sock_type: u32, token: &mut CleanLockToken) -> usize {
             sock_type,
             bound_addr: None,
             bound_key: None,
+            bound_vfs_desc: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -483,7 +541,8 @@ pub fn create_unix_socket(sock_type: u32, token: &mut CleanLockToken) -> usize {
             peer_closed: false,
             peer_cred: UCred::default(),
             self_cred: cred,
-            event_epoch: 0,
+            in_epoch: 0,
+            out_epoch: 0,
         }),
     });
     OBJECTS
@@ -504,6 +563,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             sock_type,
             bound_addr: None,
             bound_key: None,
+            bound_vfs_desc: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -515,7 +575,8 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             peer_closed: false,
             peer_cred: cred,
             self_cred: cred,
-            event_epoch: 0,
+            in_epoch: 0,
+            out_epoch: 0,
         }),
     });
     let s1 = Arc::new(UnixSocketInner {
@@ -524,6 +585,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             sock_type,
             bound_addr: None,
             bound_key: None,
+            bound_vfs_desc: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -535,7 +597,8 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             peer_closed: false,
             peer_cred: cred,
             self_cred: cred,
-            event_epoch: 0,
+            in_epoch: 0,
+            out_epoch: 0,
         }),
     });
     s0.state.lock(token.token()).peer = Some(Arc::clone(&s1));
@@ -604,7 +667,7 @@ pub fn timerfd_settime(
             };
             st.expiry_mono_ns = Some(deadline);
             st.interval_ns = int_ns;
-            st.event_epoch = st.event_epoch.saturating_add(1);
+            st.in_epoch = st.in_epoch.saturating_add(1);
         }
         prev
     };
@@ -668,11 +731,11 @@ pub fn memfd_get_seals(id: usize, token: &mut CleanLockToken) -> Result<u32> {
 }
 
 /// Computes the current Linux `EPOLL*` readiness bitmask, optional next timer
-/// deadline in monotonic ns, and producer event epoch (for `EPOLLET`) for a
-/// `LinuxIpc` handle.
-pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u128>, u64) {
+/// deadline in monotonic ns, and directional `(in_epoch, out_epoch)` counters
+/// (for `EPOLLET`) for a `LinuxIpc` handle.
+pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u128>, u64, u64) {
     let Ok(obj) = get_object(id, token) else {
-        return (ep::EPOLLERR, None, 0);
+        return (ep::EPOLLERR, None, 0, 0);
     };
     match *obj {
         IpcObject::EventFd(ref efd) => {
@@ -684,15 +747,15 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
             if st.counter < u64::MAX - 1 {
                 mask |= ep::EPOLLOUT;
             }
-            (mask, None, st.event_epoch)
+            (mask, None, st.in_epoch, st.out_epoch)
         }
         IpcObject::TimerFd(ref tfd) => {
             let now = time::monotonic(token);
             let st = tfd.lock(token.token());
             match st.expiry_mono_ns {
-                Some(exp) if now >= exp => (ep::EPOLLIN, None, st.event_epoch),
-                Some(exp) => (0, Some(exp), st.event_epoch),
-                None => (0, None, st.event_epoch),
+                Some(exp) if now >= exp => (ep::EPOLLIN, None, st.in_epoch, 0),
+                Some(exp) => (0, Some(exp), st.in_epoch, 0),
+                None => (0, None, st.in_epoch, 0),
             }
         }
         IpcObject::SignalFd(ref sfd_m) => {
@@ -708,12 +771,22 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
             } else {
                 0
             };
-            (ready, None, global_event_epoch())
+            (ready, None, SIGNAL_EVENT_EPOCH.load(Ordering::Acquire), 0)
         }
-        IpcObject::MemFd(_) => (ep::EPOLLIN | ep::EPOLLOUT, None, 0),
-        IpcObject::Epoll(_) => (0, None, 0),
+        IpcObject::MemFd(_) => (ep::EPOLLIN | ep::EPOLLOUT, None, 0, 0),
+        IpcObject::Epoll(_) => (0, None, 0, 0),
         IpcObject::UnixSocket(ref sock_arc) => {
-            let (listening, has_accept, has_recv, peer_closed, shut_rd, shut_wr, peer_opt, epoch) = {
+            let (
+                listening,
+                has_accept,
+                has_recv,
+                peer_closed,
+                shut_rd,
+                shut_wr,
+                peer_opt,
+                in_epoch,
+                out_epoch,
+            ) = {
                 let st = sock_arc.state.lock(token.token());
                 (
                     st.listening,
@@ -723,7 +796,8 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
                     st.shut_rd,
                     st.shut_wr,
                     st.peer.clone(),
-                    st.event_epoch,
+                    st.in_epoch,
+                    st.out_epoch,
                 )
             };
             let mut mask = 0u32;
@@ -731,7 +805,7 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
                 if has_accept {
                     mask |= ep::EPOLLIN;
                 }
-                return (mask, None, epoch);
+                return (mask, None, in_epoch, out_epoch);
             }
             if has_recv || peer_closed || shut_rd {
                 mask |= ep::EPOLLIN;
@@ -754,7 +828,7 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
             if peer_closed && peer_shut_rd {
                 mask |= ep::EPOLLHUP;
             }
-            (mask, None, epoch)
+            (mask, None, in_epoch, out_epoch)
         }
     }
 }
@@ -772,20 +846,37 @@ pub fn check_unix_unbound(id: usize, token: &mut CleanLockToken) -> Result<()> {
     Ok(())
 }
 
-/// Binds an `AF_UNIX` socket to `bind_key` (with display address `addr`).
+/// Binds an `AF_UNIX` socket to `bind_key` (with display address `addr` and
+/// optional pinned backing VFS socket inode description `bound_vfs_desc`).
 pub fn unix_bind(
     id: usize,
     addr: UnixAddrKey,
     bind_key: UnixBindKey,
+    bound_vfs_desc: Option<Arc<LockedFileDescription>>,
     token: &mut CleanLockToken,
 ) -> Result<()> {
-    let obj = get_object(id, token)?;
+    let obj = match get_object(id, token) {
+        Ok(o) => o,
+        Err(err) => {
+            if let Some(d) = bound_vfs_desc {
+                release_description(d, token);
+            }
+            return Err(err);
+        }
+    };
     let IpcObject::UnixSocket(ref sock_arc) = *obj else {
+        if let Some(d) = bound_vfs_desc {
+            release_description(d, token);
+        }
         return Err(Error::new(syscall::error::ENOTSOCK));
     };
     {
         let st = sock_arc.state.lock(token.token());
         if st.bound_addr.is_some() {
+            drop(st);
+            if let Some(d) = bound_vfs_desc {
+                release_description(d, token);
+            }
             return Err(Error::new(EINVAL));
         }
     }
@@ -794,6 +885,10 @@ pub fn unix_bind(
         if let Some(existing) = table.get(&bind_key)
             && existing.upgrade().is_some()
         {
+            drop(table);
+            if let Some(d) = bound_vfs_desc {
+                release_description(d, token);
+            }
             return Err(Error::new(syscall::error::EADDRINUSE));
         }
         table.insert(bind_key.clone(), Arc::downgrade(sock_arc));
@@ -801,6 +896,7 @@ pub fn unix_bind(
     let mut st = sock_arc.state.lock(token.token());
     st.bound_addr = Some(addr);
     st.bound_key = Some(bind_key);
+    st.bound_vfs_desc = bound_vfs_desc;
     Ok(())
 }
 
@@ -881,6 +977,7 @@ pub fn unix_connect(
             sock_type: client_type,
             bound_addr: Some(addr),
             bound_key: None,
+            bound_vfs_desc: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -892,7 +989,8 @@ pub fn unix_connect(
             peer_closed: false,
             peer_cred: client_cred,
             self_cred: server_cred,
-            event_epoch: 0,
+            in_epoch: 0,
+            out_epoch: 0,
         }),
     });
     OBJECTS
@@ -908,7 +1006,7 @@ pub fn unix_connect(
     {
         let mut lst = target.state.lock(token.token());
         lst.accept_queue.push_back(server_peer);
-        lst.event_epoch = lst.event_epoch.saturating_add(1);
+        lst.in_epoch = lst.in_epoch.saturating_add(1);
     }
     notify_object(listener_id, EVENT_READ, token);
     notify_object(id, EVENT_WRITE, token);
@@ -1018,7 +1116,7 @@ pub fn unix_send(
                     fds: msg_fds,
                     sender: sender_addr,
                 });
-                pst.event_epoch = pst.event_epoch.saturating_add(1);
+                pst.in_epoch = pst.in_epoch.saturating_add(1);
             }
             let peer_id = peer.id;
             drop(pst);
@@ -1088,10 +1186,14 @@ pub fn unix_recv(
                 } else {
                     msg.data
                 };
-                let peer_id = st.peer.as_ref().map(|p| p.id);
+                let peer_opt = st.peer.clone();
                 drop(st);
-                if let Some(pid) = peer_id {
-                    notify_object(pid, EVENT_WRITE, token);
+                if let Some(peer) = peer_opt {
+                    {
+                        let mut pst = peer.state.lock(token.token());
+                        pst.out_epoch = pst.out_epoch.saturating_add(1);
+                    }
+                    notify_object(peer.id, EVENT_WRITE, token);
                 }
                 return Ok((out, msg.fds, msg.sender, trunc));
             }
@@ -1128,10 +1230,14 @@ pub fn unix_recv(
                     break;
                 }
             }
-            let peer_id = st.peer.as_ref().map(|p| p.id);
+            let peer_opt = st.peer.clone();
             drop(st);
-            if let Some(pid) = peer_id {
-                notify_object(pid, EVENT_WRITE, token);
+            if let Some(peer) = peer_opt {
+                {
+                    let mut pst = peer.state.lock(token.token());
+                    pst.out_epoch = pst.out_epoch.saturating_add(1);
+                }
+                notify_object(peer.id, EVENT_WRITE, token);
             }
             return Ok((out, fds, sender, false));
         }
@@ -1179,7 +1285,10 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
         {
             let mut pst = peer.state.lock(token.token());
             pst.peer_closed = true;
-            pst.event_epoch = pst.event_epoch.saturating_add(1);
+            pst.in_epoch = pst.in_epoch.saturating_add(1);
+            if how == sock::SHUT_RDWR {
+                pst.out_epoch = pst.out_epoch.saturating_add(1);
+            }
         }
         notify_object(peer.id, EVENT_READ, token);
     }
@@ -1254,6 +1363,7 @@ impl KernelScheme for LinuxIpcScheme {
                             st.counter = 0;
                             v
                         };
+                        st.out_epoch = st.out_epoch.saturating_add(1);
                         drop(st);
                         notify_object(id, EVENT_WRITE, token);
                         buf.copy_common_bytes_from_slice(&out.to_ne_bytes())?;
@@ -1472,7 +1582,7 @@ impl KernelScheme for LinuxIpcScheme {
                     {
                         st.counter = next;
                         if add > 0 {
-                            st.event_epoch = st.event_epoch.saturating_add(1);
+                            st.in_epoch = st.in_epoch.saturating_add(1);
                         }
                         drop(st);
                         notify_object(id, EVENT_READ, token);
@@ -1717,6 +1827,7 @@ impl KernelScheme for LinuxIpcScheme {
             base_offset: map.offset,
         };
 
+        let mut notify_files = UnmapVec::new();
         let mmap_res = {
             let mut lock_token = token.token();
             let mut guard = addr_space.acquire_write(lock_token.downgrade());
@@ -1726,7 +1837,7 @@ impl KernelScheme for LinuxIpcScheme {
                     requested_page,
                     count,
                     map.flags,
-                    None,
+                    Some(&mut notify_files),
                     |base, flags, mapper, flusher| {
                         Grant::allocated_shared_with_file_ref(
                             &frames, base, flags, file_ref, mapper, flusher,
@@ -1742,6 +1853,7 @@ impl KernelScheme for LinuxIpcScheme {
                 })
         };
         drop(held_frames);
+        handle_notify_files(notify_files, token);
         match mmap_res {
             Ok(span) if span.count == frames.len() => Ok(span.base.start_address().data()),
             Ok(span) => {
@@ -1877,7 +1989,7 @@ impl KernelScheme for LinuxIpcScheme {
         flags: EventFlags,
         token: &mut CleanLockToken,
     ) -> Result<EventFlags> {
-        let (mask, _, _) = poll_ipc_object(id, token);
+        let (mask, _, _, _) = poll_ipc_object(id, token);
         let mut out = EventFlags::empty();
         if flags.contains(EVENT_READ) && (mask & (ep::EPOLLIN | ep::EPOLLHUP | ep::EPOLLERR)) != 0 {
             out |= EVENT_READ;
@@ -1894,7 +2006,7 @@ impl KernelScheme for LinuxIpcScheme {
             return Ok(());
         };
         if let IpcObject::UnixSocket(ref sock_arc) = *obj {
-            let (bound_key, peer_opt, queued_fds, accepted_ids) = {
+            let (bound_key, bound_vfs_desc, peer_opt, queued_fds, accepted_ids) = {
                 let mut st = sock_arc.state.lock(token.token());
                 // Mark this endpoint unable to receive or send BEFORE draining
                 // so any concurrent writer holding `peer` gets `EPIPE`.
@@ -1902,6 +2014,7 @@ impl KernelScheme for LinuxIpcScheme {
                 st.shut_wr = true;
                 let _ = st.bound_addr.take();
                 let bkey = st.bound_key.take();
+                let vfs_desc = st.bound_vfs_desc.take();
                 let peer = st.peer.take();
                 let mut fds = Vec::new();
                 while let Some(msg) = st.recv_queue.pop_front() {
@@ -1912,7 +2025,7 @@ impl KernelScheme for LinuxIpcScheme {
                 while let Some(acc) = st.accept_queue.pop_front() {
                     acc_ids.push(acc.id);
                 }
-                (bkey, peer, fds, acc_ids)
+                (bkey, vfs_desc, peer, fds, acc_ids)
             };
             if let Some(bkey) = bound_key {
                 let mut table = UNIX_BINDINGS.write(token.token());
@@ -1922,11 +2035,18 @@ impl KernelScheme for LinuxIpcScheme {
                     table.remove(&bkey);
                 }
             }
+            // Release the pinned backing VFS socket inode ONLY AFTER removing
+            // `bkey` from `UNIX_BINDINGS`, preventing inode-number recycling
+            // races while the binding is still registered.
+            if let Some(vfs_desc) = bound_vfs_desc {
+                release_description(vfs_desc, token);
+            }
             if let Some(peer) = peer_opt {
                 {
                     let mut pst = peer.state.lock(token.token());
                     pst.peer_closed = true;
-                    pst.event_epoch = pst.event_epoch.saturating_add(1);
+                    pst.in_epoch = pst.in_epoch.saturating_add(1);
+                    pst.out_epoch = pst.out_epoch.saturating_add(1);
                 }
                 notify_object(peer.id, EVENT_READ | EVENT_WRITE, token);
             }
