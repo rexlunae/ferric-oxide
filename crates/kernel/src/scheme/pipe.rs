@@ -69,6 +69,95 @@ pub fn get_pipe_stat(token: &mut CleanLockToken) -> usize {
     PIPES.read(token.token()).len()
 }
 
+/// Atomic vectored write onto a kernel pipe for Linux `writev(2)`.
+///
+/// Checks the total byte count `total_req` against `PIPE_BUF` (4096 bytes)
+/// under the pipe queue lock so nonblocking `writev` calls of at most
+/// `PIPE_BUF` bytes are all-or-nothing (`EAGAIN` when the full vector does not
+/// fit) while larger nonblocking `writev` calls make partial progress.
+#[cfg(feature = "linux_abi")]
+pub fn write_vectored(
+    id: usize,
+    slices: &[UserSliceRo],
+    total_req: usize,
+    fcntl_flags: u32,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    let (is_write_not_read, key) = from_raw_id(id);
+    if !is_write_not_read {
+        return Err(Error::new(EBADF));
+    }
+    let pipe = PipeScheme::get_pipe(key, token)?;
+
+    const PIPE_BUF: usize = 4096;
+    const TMPBUF_SIZE: usize = 512;
+
+    loop {
+        let vec = pipe.queue.lock(token.token());
+        let (mut vec, mut token) = vec.into_split();
+
+        if !pipe.reader_is_alive.load(Ordering::Relaxed) {
+            return Err(Error::new(EPIPE));
+        }
+        if total_req == 0 {
+            return Ok(0);
+        }
+
+        let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
+        let nonblock = fcntl_flags & O_NONBLOCK as u32 != 0;
+        if nonblock && total_req <= PIPE_BUF && bytes_left < total_req {
+            return Err(Error::new(EAGAIN));
+        }
+
+        let mut remaining = core::cmp::min(bytes_left, total_req);
+        let mut tmp_buf = [0_u8; TMPBUF_SIZE];
+        let mut bytes_written = 0usize;
+
+        'outer: for slice in slices {
+            if remaining == 0 {
+                break;
+            }
+            let take = core::cmp::min(remaining, slice.len());
+            if take == 0 {
+                continue;
+            }
+            let Some(src_buf) = slice.limit(take) else {
+                break;
+            };
+            for chunk in src_buf.in_variable_chunks(TMPBUF_SIZE) {
+                let chunk_byte_count = match chunk.copy_common_bytes_to_slice(&mut tmp_buf) {
+                    Ok(c) => c,
+                    Err(_) if bytes_written > 0 => break 'outer,
+                    Err(error) => return Err(error),
+                };
+                vec.extend(&tmp_buf[..chunk_byte_count]);
+                bytes_written = bytes_written.saturating_add(chunk_byte_count);
+                remaining = remaining.saturating_sub(chunk_byte_count);
+            }
+        }
+
+        if bytes_written > 0 {
+            event::trigger_locked(
+                GlobalSchemes::Pipe.scheme_id(),
+                key,
+                EVENT_READ,
+                token.token(),
+            );
+            pipe.read_condition.notify_locked(token.token());
+            return Ok(bytes_written);
+        }
+
+        if nonblock {
+            return Err(Error::new(EAGAIN));
+        } else if !pipe
+            .write_condition
+            .wait(vec, "PipeWrite::writev", &mut token)
+        {
+            return Err(Error::new(EINTR));
+        }
+    }
+}
+
 pub struct PipeScheme;
 
 impl PipeScheme {

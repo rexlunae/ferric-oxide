@@ -353,7 +353,47 @@ fn linux_writev(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let total_req = validate_iov_total(iov_base, iovcnt)?;
-    let _positioned = descriptor_is_positioned(fd, token)?;
+    let description = file_description(fd, token).map_err(map_err)?;
+    let pipe_info = {
+        let desc = description.read(token.token());
+        if matches!(desc.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::Pipe)) {
+            Some((desc.number, desc.flags))
+        } else {
+            None
+        }
+    };
+    if let Some((pipe_id, pipe_flags)) = pipe_info {
+        let res = (|| {
+            if total_req == 0 {
+                return Ok(0);
+            }
+            let mut slices = alloc::vec::Vec::new();
+            for i in 0..iovcnt {
+                let (base, len) = read_iovec(iov_base, i)?;
+                if len == 0 {
+                    continue;
+                }
+                match UserSlice::ro(base, len) {
+                    Ok(buf) => slices.push(buf),
+                    Err(err) => {
+                        if slices.is_empty() {
+                            return Err(map_err(err));
+                        }
+                        break;
+                    }
+                }
+            }
+            let slice_total = slices
+                .iter()
+                .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+                .ok_or(LinuxErrno::EINVAL)?;
+            pipe::write_vectored(pipe_id, &slices, slice_total, pipe_flags, token).map_err(map_err)
+        })();
+        release_description(description, token);
+        return res;
+    }
+    release_description(description, token);
+
     if total_req == 0 {
         return Ok(0);
     }

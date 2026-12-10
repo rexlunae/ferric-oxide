@@ -9,7 +9,7 @@ path = "recipes/tests/ferric-linux-abi-test/files"
 [build]
 template = "custom"
 dev-dependencies = ["relibc"]
-script = """
+script = '''
 DYNAMIC_INIT
 cookbook_cargo
 
@@ -26,6 +26,6 @@ clang --target="${linux_target}" -ffreestanding -nostdlib -static -O2 -fno-stack
     "${COOKBOOK_SOURCE}/guest.c" -o "${guest_out}"
 # Stamp EI_OSABI = ELFOSABI_LINUX (3) so static freestanding ELF64 is detected
 # as Linux ABI regardless of linker default EI_OSABI=0.
-printf '\x03' | dd of="${guest_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+printf '\003' | dd of="${guest_out}" bs=1 seek=7 count=1 conv=notrunc status=none
 chmod 0755 "${guest_out}"
-"""
+'''

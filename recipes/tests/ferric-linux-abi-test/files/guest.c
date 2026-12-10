@@ -364,6 +364,17 @@ void guest_main(uintptr_t *sp) {
     if (sys3(NR_WRITE, fds[1], (long)fill_buf, 256) != -11 /* -EAGAIN */) {
         fail(38, "atomic nonblocking <=PIPE_BUF write did not return -EAGAIN");
     }
+    /* Vectored writev totaling <= PIPE_BUF (128+128=256) must also return -EAGAIN */
+    struct linux_iovec atomic_iov[2] = {{fill_buf, 128}, {fill_buf, 128}};
+    if (sys3(NR_WRITEV, fds[1], (long)atomic_iov, 2) != -11 /* -EAGAIN */) {
+        fail(43, "atomic nonblocking <=PIPE_BUF writev did not return -EAGAIN");
+    }
+    /* Vectored writev totaling > PIPE_BUF (256+3968=4224) with 128 bytes free must write 128 */
+    struct linux_iovec partial_iov[2] = {{fill_buf, 256}, {fill_buf, 3968}};
+    if (sys3(NR_WRITEV, fds[1], (long)partial_iov, 2) != 128) {
+        fail(44, "nonblocking >PIPE_BUF writev did not make partial progress");
+    }
+    filled_total += 128;
     if (sys3(NR_FCNTL, fds[0], 4 /* F_SETFL */, 04000 /* O_NONBLOCK */) != 0) {
         fail(39, "fcntl F_SETFL O_NONBLOCK on pipe reader failed");
     }
