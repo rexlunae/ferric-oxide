@@ -7,13 +7,6 @@ class = 1
 subclass = 6
 command = ["/scheme/initfs/lib/drivers/ahcid"]
 
-# ided
-[[drivers]]
-name = "IDE storage"
-class = 1
-subclass = 1
-command = ["/scheme/initfs/lib/drivers/ided"]
-
 # nvmed
 [[drivers]]
 name = "NVME storage"

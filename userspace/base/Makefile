@@ -21,7 +21,7 @@ INITFS_BINS = ipcd init logd ramfs randd zerod \
 	pcid pcid-spawner rtcd vesad
 INITFS_DRIVERS_BINS = nvmed virtio-blkd  virtio-gpud
 BASE_BINS = fbcond getty inputd pcid pcid-spawner redoxerd audiod dhcpd ptyd netstack nbdd
-DRIVERS_BINS = e1000d ihdad ihdgd ixgbed rtl8139d rtl8168d \
+DRIVERS_BINS = e1000d ihdad ihdgd ixgbed rtl8168d \
 	usbctl usbhidd usbhubd usbscsid virtio-netd xhcid
 
 # Ferric-only drivers are selected by features.toml; absent configuration,
@@ -31,12 +31,8 @@ DRIVERS_BINS += $(FERRIC_BASE_DRIVERS)
 
 ifneq (,$(filter i586-unknown-redox i686-unknown-redox x86_64-unknown-redox,$(TARGET)))
     INITFS_BINS += ps2d
-    INITFS_DRIVERS_BINS += ahcid ided
-    DRIVERS_BINS += ac97d sb16d vboxd
-endif
-
-ifeq ($(TARGET),aarch64-unknown-redox)
-	INITFS_BINS += bcm2835-sdhcid
+    INITFS_DRIVERS_BINS += ahcid
+    DRIVERS_BINS += ac97d
 endif
 
 # For testing/benchmarking only
