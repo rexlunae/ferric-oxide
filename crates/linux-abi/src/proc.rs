@@ -50,6 +50,10 @@ pub mod sig {
     pub const SIGSTOP: u32 = 19;
     /// Terminal stop (`SIGTSTP`).
     pub const SIGTSTP: u32 = 20;
+    /// Terminal input for background process (`SIGTTIN`).
+    pub const SIGTTIN: u32 = 21;
+    /// Terminal output for background process (`SIGTTOU`).
+    pub const SIGTTOU: u32 = 22;
     /// Urgent socket condition (`SIGURG`).
     pub const SIGURG: u32 = 23;
     /// Window resize (`SIGWINCH`).
@@ -97,6 +101,16 @@ pub const fn signal_default_ignores(signum: u32) -> bool {
     matches!(
         signum,
         sig::SIGCHLD | sig::SIGCONT | sig::SIGURG | sig::SIGWINCH
+    )
+}
+
+/// Returns `true` when `signum`'s default Linux action is to stop the process
+/// (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).
+#[inline]
+pub const fn signal_default_stops(signum: u32) -> bool {
+    matches!(
+        signum,
+        sig::SIGSTOP | sig::SIGTSTP | sig::SIGTTIN | sig::SIGTTOU
     )
 }
 
@@ -237,7 +251,7 @@ impl StackT {
 /// Architecture-independent snapshot of the Linux `x86_64` `rt_sigframe`
 /// saved on the user stack during signal delivery and restored by
 /// `rt_sigreturn(2)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X86_64RtSigFrame {
     /// Return address pushed at `rsp` (`sa_restorer`).
     pub pretcode: u64,
@@ -286,12 +300,49 @@ pub struct X86_64RtSigFrame {
     pub oldmask: u64,
     /// Saved alternate stack (`uc_stack`).
     pub uc_stack: StackT,
+    /// User-space address of the 512-byte `_fpstate` area (`uc_mcontext.fpstate`).
+    pub fpstate_ptr: u64,
+    /// Saved 512-byte legacy x87/SSE `FXSAVE` state (`struct _fpstate`).
+    pub fpstate: [u8; 512],
+}
+
+impl Default for X86_64RtSigFrame {
+    fn default() -> Self {
+        Self {
+            pretcode: 0,
+            si_signo: 0,
+            si_pid: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rdi: 0,
+            rsi: 0,
+            rbp: 0,
+            rbx: 0,
+            rdx: 0,
+            rax: 0,
+            rcx: 0,
+            rsp: 0,
+            rip: 0,
+            eflags: 0,
+            oldmask: 0,
+            uc_stack: StackT::default(),
+            fpstate_ptr: 0,
+            fpstate: [0u8; 512],
+        }
+    }
 }
 
 impl X86_64RtSigFrame {
-    /// Total byte size of the encoded `x86_64` `rt_sigframe` (8-byte `pretcode`
-    /// + 128-byte `siginfo_t` + 304-byte `ucontext_t` = 440 bytes).
-    pub const SIZE: usize = 8 + 128 + 304;
+    /// Total byte size of the encoded `x86_64` `rt_sigframe` (952 bytes:
+    /// 8-byte `pretcode`, 128-byte `siginfo_t`, 304-byte `ucontext_t`, and
+    /// 512-byte `_fpstate`).
+    pub const SIZE: usize = 8 + 128 + 304 + 512;
     /// Byte offset of `siginfo_t` from the start of the frame.
     pub const SIGINFO_OFF: usize = 8;
     /// Byte offset of `ucontext_t` from the start of the frame.
@@ -300,6 +351,9 @@ impl X86_64RtSigFrame {
     pub const MCONTEXT_OFF: usize = 40;
     /// Byte offset of `uc_sigmask` within `ucontext_t`.
     pub const SIGMASK_OFF: usize = 296;
+    /// Byte offset of the 512-byte `_fpstate` (`FXSAVE`) area from `frame_base`
+    /// (16-byte aligned when `frame_base` is `16*k + 8`).
+    pub const FPSTATE_OFF: usize = 440;
 
     /// Encodes the `x86_64` `rt_sigframe` into native-endian bytes.
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -344,11 +398,13 @@ impl X86_64RtSigFrame {
             );
         }
         put(&mut out, MC + 168, &self.oldmask.to_ne_bytes());
+        put(&mut out, MC + 184, &self.fpstate_ptr.to_ne_bytes());
         put(
             &mut out,
             UC + Self::SIGMASK_OFF,
             &self.oldmask.to_ne_bytes(),
         );
+        put(&mut out, Self::FPSTATE_OFF, &self.fpstate);
         out
     }
 
@@ -373,6 +429,10 @@ impl X86_64RtSigFrame {
             .get(UC + 16..UC + 16 + StackT::SIZE)
             .and_then(|s| s.try_into().ok())
             .unwrap_or([0; StackT::SIZE]);
+        let mut fpstate = [0u8; 512];
+        if let Some(src) = bytes.get(Self::FPSTATE_OFF..Self::FPSTATE_OFF + 512) {
+            fpstate.copy_from_slice(src);
+        }
         Self {
             pretcode: get_u64(0),
             si_signo: get_i32(Self::SIGINFO_OFF),
@@ -397,6 +457,8 @@ impl X86_64RtSigFrame {
             eflags: get_u64(MC + 136),
             oldmask: get_u64(UC + Self::SIGMASK_OFF),
             uc_stack: StackT::from_bytes(&stack_bytes),
+            fpstate_ptr: get_u64(MC + 184),
+            fpstate,
         }
     }
 }
@@ -422,12 +484,25 @@ pub struct Aarch64RtSigFrame {
     pub oldmask: u64,
     /// Saved alternate stack (`uc_stack`).
     pub uc_stack: StackT,
+    /// Saved `FPSR` status register (`fpsimd_context.fpsr`).
+    pub fpsr: u32,
+    /// Saved `FPCR` control register (`fpsimd_context.fpcr`).
+    pub fpcr: u32,
+    /// Saved NEON/FP vector registers `v0..=v31` (`fpsimd_context.vregs`).
+    pub vregs: [u128; 32],
 }
 
 impl Aarch64RtSigFrame {
+    /// Linux `FPSIMD_MAGIC` (`0x46508001`) header tag in `uc_mcontext.__reserved`.
+    pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    /// Byte size of `struct fpsimd_context` (`head(8) + fpsr(4) + fpcr(4) + vregs(512)`).
+    pub const FPSIMD_SIZE: u32 = 528;
+    /// Byte offset of `uc_mcontext.__reserved` from `sp` (16-byte aligned).
+    pub const FPSIMD_OFF: usize = 592;
     /// Total byte size (16-byte aligned): 128-byte `siginfo_t` + 464-byte
-    /// `ucontext_t` = 592 bytes.
-    pub const SIZE: usize = 128 + 464;
+    /// `ucontext_t` prefix + 528-byte `fpsimd_context` + 16-byte terminator =
+    /// 1136 bytes.
+    pub const SIZE: usize = 592 + 528 + 16;
     /// Byte offset of `siginfo_t` from `sp`.
     pub const SIGINFO_OFF: usize = 0;
     /// Byte offset of `ucontext_t` from `sp`.
@@ -441,6 +516,7 @@ impl Aarch64RtSigFrame {
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         const UC: usize = Aarch64RtSigFrame::UCONTEXT_OFF;
         const MC: usize = UC + Aarch64RtSigFrame::MCONTEXT_OFF;
+        const FP: usize = Aarch64RtSigFrame::FPSIMD_OFF;
         let mut out = [0u8; Self::SIZE];
         let put = |buf: &mut [u8], off: usize, src: &[u8]| {
             if let Some(s) = buf.get_mut(off..off.saturating_add(src.len())) {
@@ -466,6 +542,18 @@ impl Aarch64RtSigFrame {
         put(&mut out, MC + 256, &self.sp.to_ne_bytes());
         put(&mut out, MC + 264, &self.pc.to_ne_bytes());
         put(&mut out, MC + 272, &self.pstate.to_ne_bytes());
+        // `struct fpsimd_context` inside `uc_mcontext.__reserved`.
+        put(&mut out, FP, &Self::FPSIMD_MAGIC.to_ne_bytes());
+        put(&mut out, FP + 4, &Self::FPSIMD_SIZE.to_ne_bytes());
+        put(&mut out, FP + 8, &self.fpsr.to_ne_bytes());
+        put(&mut out, FP + 12, &self.fpcr.to_ne_bytes());
+        for (i, &v) in self.vregs.iter().enumerate() {
+            put(
+                &mut out,
+                FP.saturating_add(16).saturating_add(i.saturating_mul(16)),
+                &v.to_ne_bytes(),
+            );
+        }
         out
     }
 
@@ -473,11 +561,18 @@ impl Aarch64RtSigFrame {
     pub fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
         const UC: usize = Aarch64RtSigFrame::UCONTEXT_OFF;
         const MC: usize = UC + Aarch64RtSigFrame::MCONTEXT_OFF;
+        const FP: usize = Aarch64RtSigFrame::FPSIMD_OFF;
         let get_u64 = |off: usize| -> u64 {
             bytes
                 .get(off..off.saturating_add(8))
                 .and_then(|s| s.try_into().ok())
                 .map_or(0, u64::from_ne_bytes)
+        };
+        let get_u32 = |off: usize| -> u32 {
+            bytes
+                .get(off..off.saturating_add(4))
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u32::from_ne_bytes)
         };
         let get_i32 = |off: usize| -> i32 {
             bytes
@@ -493,6 +588,20 @@ impl Aarch64RtSigFrame {
         for (i, slot) in regs.iter_mut().enumerate() {
             *slot = get_u64(MC.saturating_add(8).saturating_add(i.saturating_mul(8)));
         }
+        let mut vregs = [0u128; 32];
+        let (fpsr, fpcr) =
+            if get_u32(FP) == Self::FPSIMD_MAGIC && get_u32(FP + 4) == Self::FPSIMD_SIZE {
+                for (i, slot) in vregs.iter_mut().enumerate() {
+                    let off = FP.saturating_add(16).saturating_add(i.saturating_mul(16));
+                    *slot = bytes
+                        .get(off..off.saturating_add(16))
+                        .and_then(|s| s.try_into().ok())
+                        .map_or(0, u128::from_ne_bytes);
+                }
+                (get_u32(FP + 8), get_u32(FP + 12))
+            } else {
+                (0, 0)
+            };
         Self {
             si_signo: get_i32(Self::SIGINFO_OFF),
             si_pid: get_i32(Self::SIGINFO_OFF + 16),
@@ -502,6 +611,9 @@ impl Aarch64RtSigFrame {
             pstate: get_u64(MC + 272),
             oldmask: get_u64(UC + Self::SIGMASK_OFF),
             uc_stack: StackT::from_bytes(&stack_bytes),
+            fpsr,
+            fpcr,
+            vregs,
         }
     }
 }
@@ -740,6 +852,13 @@ mod tests {
 
     #[test]
     fn rt_sigframes_round_trip_on_both_architectures() {
+        let mut fpstate = [0u8; 512];
+        fpstate[0] = 0x7f;
+        fpstate[1] = 0x03;
+        fpstate[24] = 0x80;
+        fpstate[25] = 0x1f;
+        fpstate[160] = 0xde;
+        fpstate[161] = 0xad;
         let xframe = X86_64RtSigFrame {
             pretcode: 0x401234,
             si_signo: sig::SIGUSR1 as i32,
@@ -764,6 +883,8 @@ mod tests {
             eflags: 0x202,
             oldmask: 0x1234,
             uc_stack: StackT::default(),
+            fpstate_ptr: 0x7fff_01b8,
+            fpstate,
         };
         assert_eq!(X86_64RtSigFrame::from_bytes(&xframe.to_bytes()), xframe);
 
@@ -776,9 +897,15 @@ mod tests {
             pstate: 0x6000_0000,
             oldmask: 0x5678,
             uc_stack: StackT::default(),
+            fpsr: 0x0000_0010,
+            fpcr: 0x0400_0000,
+            vregs: [0; 32],
         };
         for (i, r) in aframe.regs.iter_mut().enumerate() {
             *r = (i as u64).wrapping_mul(17);
+        }
+        for (i, v) in aframe.vregs.iter_mut().enumerate() {
+            *v = ((i as u128) << 64) | 0xdead_beef_cafe_0000u128 | (i as u128);
         }
         assert_eq!(Aarch64RtSigFrame::from_bytes(&aframe.to_bytes()), aframe);
     }
@@ -792,6 +919,9 @@ mod tests {
         assert_eq!(Rlimit64::from_bytes(&rl.to_bytes()), rl);
         assert!(signal_default_ignores(sig::SIGCHLD));
         assert!(!signal_default_ignores(sig::SIGTERM));
+        assert!(signal_default_stops(sig::SIGSTOP));
+        assert!(signal_default_stops(sig::SIGTSTP));
+        assert!(!signal_default_stops(sig::SIGTERM));
         assert_eq!(sig_bit(0), None);
         assert_eq!(sig_bit(65), None);
         assert_eq!(sig_bit(sig::SIGUSR1), Some(1u64 << 9));

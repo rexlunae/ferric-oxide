@@ -2,18 +2,18 @@
 //! delivery / `rt_sigreturn(2)` restoration (`x86_64` and `aarch64`), gated by
 //! `kernel.linux_abi`.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use ferric_linux_abi::{
     errno::LinuxErrno,
     proc::{
-        sig, sig_bit, signal_default_ignores, KernelSigaction, StackT, MINSIGSTKSZ, NSIG,
-        SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK,
-        SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK, UNBLOCKABLE_SIGMASK,
+        sig, sig_bit, signal_default_ignores, signal_default_stops, KernelSigaction, StackT,
+        MINSIGSTKSZ, NSIG, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN,
+        SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_ONSTACK, UNBLOCKABLE_SIGMASK,
     },
     Abi,
 };
-use syscall::flag::CallFlags;
+use syscall::{flag::CallFlags, FloatRegisters};
 
 use crate::{
     context::{self, LinuxSignalTable},
@@ -211,6 +211,94 @@ pub(super) fn linux_sigaltstack(
     Ok(0)
 }
 
+/// Kills every live Linux thread in `target_pid`'s thread group with `SIGKILL`
+/// after validating caller credentials (`sender_euid == 0 || sender_euid == target.euid`).
+fn kill_linux_thread_group(
+    target_pid: usize,
+    sender_euid: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let mut group = Vec::new();
+    {
+        let mut l1 = token.token();
+        let mut contexts_guard = context::contexts(l1.downgrade());
+        let (contexts, mut l2) = contexts_guard.token_split();
+        for ctx_ref in contexts.iter() {
+            let ctx_arc = &ctx_ref.0;
+            let guard = ctx_arc.read(l2.token());
+            if guard.abi == Abi::Linux && !guard.status.is_dead() && guard.pid == target_pid {
+                if sender_euid != 0 && sender_euid != guard.euid {
+                    return Err(LinuxErrno::EPERM);
+                }
+                group.push(Arc::clone(ctx_arc));
+            }
+        }
+    }
+    if group.is_empty() {
+        return Err(LinuxErrno::ESRCH);
+    }
+    let sigkill_status = (sig::SIGKILL as i32) << 8;
+    for member in &group {
+        let cpu = {
+            let mut g = member.write(token.token());
+            g.being_sigkilled = true;
+            g.linux.exit_status = Some(sigkill_status);
+            g.unblock_no_ipi();
+            g.cpu_id
+        };
+        crate::context::wakeup_context(member, cpu, &mut token.downgrade());
+    }
+    let cur = context::current();
+    if cur.read(token.token()).pid == target_pid {
+        super::proc::terminate_process_group(sigkill_status as u16, token);
+        exit_this_context(None, token);
+    }
+    Ok(0)
+}
+
+/// Queues `signum` on a target Linux context (from an already-authorized
+/// `procmgr` process-group or cross-ABI kill request).
+pub fn queue_signal_from_procmgr(
+    target: &Arc<context::ContextLock>,
+    signum: u32,
+    sender_pid: i32,
+    token: &mut CleanLockToken,
+) -> crate::syscall::error::Result<()> {
+    let Some(bit) = sig_bit(signum) else {
+        return Err(crate::syscall::error::Error::new(
+            crate::syscall::error::EINVAL,
+        ));
+    };
+    let mut guard = target.write(token.token());
+    if guard.abi != Abi::Linux || guard.status.is_dead() {
+        return Err(crate::syscall::error::Error::new(
+            crate::syscall::error::ESRCH,
+        ));
+    }
+    if signum == sig::SIGCONT {
+        let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
+            | sig_bit(sig::SIGTSTP).unwrap_or(0)
+            | sig_bit(sig::SIGTTIN).unwrap_or(0)
+            | sig_bit(sig::SIGTTOU).unwrap_or(0);
+        guard.linux.sigpending &= !stop_mask;
+    }
+    guard.linux.sigpending |= bit;
+    let idx = (signum as usize).saturating_sub(1);
+    if let Some(slot) = guard.linux.sigpending_pid.get_mut(idx) {
+        *slot = sender_pid;
+    }
+    let unblocked = (guard.linux.sigmask & bit) == 0;
+    let cpu = guard.cpu_id;
+    if unblocked {
+        guard.unblock_no_ipi();
+    }
+    drop(guard);
+    if unblocked {
+        crate::context::wakeup_context(target, cpu, &mut token.downgrade());
+    }
+    Ok(())
+}
+
 /// Queues `signum` on a target Linux context and unblocks it if interruptibly
 /// waiting.
 fn queue_signal_on_context(
@@ -220,13 +308,16 @@ fn queue_signal_on_context(
     sender_euid: u32,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    let mut guard = target.write(token.token());
-    if guard.abi != Abi::Linux {
-        return Err(LinuxErrno::ESRCH);
-    }
-    if sender_euid != 0 && sender_euid != guard.euid {
-        return Err(LinuxErrno::EPERM);
-    }
+    let target_pid = {
+        let guard = target.read(token.token());
+        if guard.abi != Abi::Linux {
+            return Err(LinuxErrno::ESRCH);
+        }
+        if sender_euid != 0 && sender_euid != guard.euid {
+            return Err(LinuxErrno::EPERM);
+        }
+        guard.pid
+    };
     if signum == 0 {
         return Ok(0);
     }
@@ -234,14 +325,9 @@ fn queue_signal_on_context(
         return Err(LinuxErrno::EINVAL);
     };
     if signum == sig::SIGKILL {
-        guard.being_sigkilled = true;
-        guard.linux.exit_status = Some((sig::SIGKILL as i32) << 8);
-        guard.unblock_no_ipi();
-        let cpu = guard.cpu_id;
-        drop(guard);
-        crate::context::wakeup_context(target, cpu, &mut token.downgrade());
-        return Ok(0);
+        return kill_linux_thread_group(target_pid, sender_euid, token);
     }
+    let mut guard = target.write(token.token());
     guard.linux.sigpending |= bit;
     let idx = (signum as usize).saturating_sub(1);
     if let Some(slot) = guard.linux.sigpending_pid.get_mut(idx) {
@@ -307,7 +393,10 @@ pub(super) fn linux_kill(pid_raw: i32, sig_raw: i32, token: &mut CleanLockToken)
         (g.pid, g.euid)
     };
 
-    if pid_raw > 0 {
+    // Route SIGSTOP and SIGCONT through `procmgr` so process-wide stopped/
+    // continued state and `wait4(WUNTRACED | WCONTINUED)` notifications stay
+    // authoritative across all threads and parents.
+    if pid_raw > 0 && !matches!(signum, sig::SIGSTOP | sig::SIGCONT) {
         let target_pid = pid_raw as usize;
         if target_pid == caller_pid {
             let current = Arc::clone(&*context::current());
@@ -447,6 +536,25 @@ pub fn deliver_pending_signal(token: &mut CleanLockToken) {
             if signal_default_ignores(signum) {
                 continue;
             }
+            if signal_default_stops(signum) {
+                let my_pid = context::current().read(token.token()).pid;
+                let mut empty = [];
+                if call_procmgr(
+                    &mut empty,
+                    CallFlags::empty(),
+                    &[PROC_CALL_KILL, my_pid as u64, u64::from(sig::SIGSTOP)],
+                    token,
+                )
+                .is_err()
+                {
+                    let cur = context::current();
+                    cur.write(token.token()).status = crate::context::Status::HardBlocked {
+                        reason: crate::context::context::HardBlockedReason::Stopped,
+                    };
+                }
+                context::switch(context::ScheduleReason::Block, token);
+                continue;
+            }
             // Fatal default signal: record signal wait status (`signum << 8`)
             // and terminate the process group cleanly.
             let sig_status = ((signum & 0x7f) as u16) << 8;
@@ -522,6 +630,14 @@ fn deliver_user_frame(
             .checked_sub(8)
             .ok_or(LinuxErrno::EFAULT)?;
 
+        let fx = guard.get_fx_regs();
+        let mut fpstate = [0u8; 512];
+        let fx_bytes: &[u8] = &fx;
+        let copy_len = fx_bytes.len().min(fpstate.len());
+        if let (Some(dst), Some(src)) = (fpstate.get_mut(..copy_len), fx_bytes.get(..copy_len)) {
+            dst.copy_from_slice(src);
+        }
+
         let frame = X86_64RtSigFrame {
             pretcode: action.sa_restorer,
             si_signo: signum as i32,
@@ -546,6 +662,8 @@ fn deliver_user_frame(
             eflags: regs.iret.rflags as u64,
             oldmask,
             uc_stack: altstack,
+            fpstate_ptr: frame_base.saturating_add(X86_64RtSigFrame::FPSTATE_OFF as u64),
+            fpstate,
         };
         (frame, frame_base)
     };
@@ -637,6 +755,7 @@ fn deliver_user_frame(
             regs.preserved.x29 as u64,
             regs.preserved.x30 as u64,
         ];
+        let fx = guard.get_fx_regs();
         let frame = Aarch64RtSigFrame {
             si_signo: signum as i32,
             si_pid: sender_pid,
@@ -646,6 +765,9 @@ fn deliver_user_frame(
             pstate: regs.iret.spsr_el1 as u64,
             oldmask,
             uc_stack: altstack,
+            fpsr: fx.fpsr,
+            fpcr: fx.fpcr,
+            vregs: fx.fp_simd_regs,
         };
         (frame, frame_base)
     };
@@ -698,9 +820,23 @@ pub(super) fn linux_rt_sigreturn(token: &mut CleanLockToken) -> LinuxResult {
     src.copy_to_slice(&mut raw).map_err(map_err)?;
     let frame = X86_64RtSigFrame::from_bytes(&raw);
 
+    if (frame.rip as usize) >= crate::USER_END_OFFSET
+        || (frame.rsp as usize) >= crate::USER_END_OFFSET
+    {
+        return Err(LinuxErrno::EFAULT);
+    }
+
+    let mut restored_fx = FloatRegisters::default();
+    let fx_dst: &mut [u8] = &mut restored_fx;
+    let copy_len = fx_dst.len().min(frame.fpstate.len());
+    if let (Some(dst), Some(src)) = (fx_dst.get_mut(..copy_len), frame.fpstate.get(..copy_len)) {
+        dst.copy_from_slice(src);
+    }
+
     let ctx_lock = context::current();
     let mut guard = ctx_lock.write(token.token());
     guard.linux.sigmask = frame.oldmask & !UNBLOCKABLE_SIGMASK;
+    guard.set_fx_regs(restored_fx);
     let regs = guard.regs_mut().ok_or(LinuxErrno::EFAULT)?;
     regs.scratch.r8 = frame.r8 as usize;
     regs.scratch.r9 = frame.r9 as usize;
@@ -719,11 +855,15 @@ pub(super) fn linux_rt_sigreturn(token: &mut CleanLockToken) -> LinuxResult {
     regs.scratch.rcx = frame.rcx as usize;
     regs.iret.rsp = frame.rsp as usize;
     regs.iret.rip = frame.rip as usize;
-    // Preserve kernel-controlled RFLAGS bits (IF=1, IOPL=0) while restoring
-    // user status flags (CF/PF/AF/ZF/SF/DF/OF).
+    // Preserve kernel-controlled RFLAGS bits (IF=1, IOPL=0), restore user
+    // status flags (CF/PF/AF/ZF/SF/DF/OF), and set synthetic bit 15 (`0x8000`)
+    // so `syscall_instruction` returns via full-register `iretq` preserving
+    // live `rcx` and `r11`.
     let user_rflags_mask: usize = 0x0000_0dd5;
-    regs.iret.rflags =
-        (regs.iret.rflags & !user_rflags_mask) | ((frame.eflags as usize) & user_rflags_mask);
+    let force_full_iret: usize = 0x0000_8000;
+    regs.iret.rflags = (regs.iret.rflags & !user_rflags_mask)
+        | ((frame.eflags as usize) & user_rflags_mask)
+        | force_full_iret;
     Ok(frame.rax as usize)
 }
 
@@ -744,9 +884,22 @@ pub(super) fn linux_rt_sigreturn(token: &mut CleanLockToken) -> LinuxResult {
     src.copy_to_slice(&mut raw).map_err(map_err)?;
     let frame = Aarch64RtSigFrame::from_bytes(&raw);
 
+    if (frame.pc as usize) >= crate::USER_END_OFFSET
+        || (frame.sp as usize) >= crate::USER_END_OFFSET
+    {
+        return Err(LinuxErrno::EFAULT);
+    }
+
+    let restored_fx = FloatRegisters {
+        fp_simd_regs: frame.vregs,
+        fpsr: frame.fpsr,
+        fpcr: frame.fpcr,
+    };
+
     let ctx_lock = context::current();
     let mut guard = ctx_lock.write(token.token());
     guard.linux.sigmask = frame.oldmask & !UNBLOCKABLE_SIGMASK;
+    guard.set_fx_regs(restored_fx);
     let regs = guard.regs_mut().ok_or(LinuxErrno::EFAULT)?;
     let [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30] =
         frame.regs;

@@ -43,7 +43,7 @@ macro_rules! shstk_syscall_exit {
     // the alternative, so it is position-independent when copied over the NOP slot.
     () => {
         $crate::arch::macros::alternative!(feature: "shstk", then: ["
-            test BYTE PTR [rsp + 137], 1
+            test BYTE PTR [rsp + 137], 0x81
             jnz 1f
             rdsspq rax
             clrssbsy [rax]
@@ -233,6 +233,11 @@ pub unsafe extern "C" fn syscall_instruction() {
     // taken, and AMD appears to assume all previously unknown conditional branches will not be
     // taken.
 
+    // Check if full-register IRETQ was requested (e.g. Linux `rt_sigreturn`
+    // restoring live `rcx` and `r11`, marked by synthetic RFLAGS bit 15 = 0x8000).
+    "test BYTE PTR [rsp + 17], 0x80;",
+    "jnz 3f;",
+
     // Check if the Trap Flag (singlestep flag) is set. If so, sysretq will return to before the
     // instruction, whereas debuggers expect the iretq behavior of returning to after the
     // instruction.
@@ -280,6 +285,10 @@ pub unsafe extern "C" fn syscall_instruction() {
 2:
     xor rcx, rcx
     xor r11, r11
+    iretq
+    .p2align 4
+3:
+    and BYTE PTR [rsp + 17], 0x7f
     iretq
     .globl __syscall_instruction_end
 __syscall_instruction_end:

@@ -295,10 +295,10 @@ pub struct VforkWait {
 #[cfg(feature = "linux_abi")]
 #[derive(Clone, Debug)]
 pub struct LinuxContextState {
-    /// Start address of the process's `brk(2)` data segment (`0` until initialized).
-    pub brk_base: usize,
-    /// Current `brk(2)` program break (`0` until initialized).
-    pub brk_current: usize,
+    /// Initial `brk(2)` seed from `proc:<id>/abi` (copied into `AddrSpace` on
+    /// first `brk` or address-space switch; live break state lives in
+    /// `AddrSpace::linux_brk_{base,current}` so `CLONE_VM` threads share it).
+    pub initial_brk: usize,
     /// User-space address registered by `set_tid_address(2)` to clear on exit.
     pub clear_child_tid: usize,
     /// File mode creation mask (`umask(2)`).
@@ -355,8 +355,7 @@ impl LinuxContextState {
     /// Initial Linux context state with default `umask` (`0o022`) and unset break.
     pub const fn new() -> Self {
         Self {
-            brk_base: 0,
-            brk_current: 0,
+            initial_brk: 0,
             clear_child_tid: 0,
             umask: 0o022,
             exit_status: None,
@@ -389,8 +388,7 @@ impl LinuxContextState {
     /// Initializes a fresh Linux context state from a [`PendingLinuxExec`].
     pub fn from_exec(exec: PendingLinuxExec) -> Self {
         Self {
-            brk_base: exec.initial_brk,
-            brk_current: exec.initial_brk,
+            initial_brk: exec.initial_brk,
             clear_child_tid: 0,
             umask: exec.umask & 0o777,
             exit_status: None,

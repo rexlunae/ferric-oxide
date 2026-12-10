@@ -127,7 +127,20 @@ impl Context {
 }
 impl super::Context {
     pub fn get_fx_regs(&self) -> FloatRegisters {
-        let mut regs = unsafe { self.kfx.as_ptr().cast::<FloatRegisters>().read() };
+        #[repr(C, align(16))]
+        struct AlignedFx([u8; 512]);
+        let mut regs = unsafe {
+            if self.is_current_context() {
+                let mut live = AlignedFx([0u8; 512]);
+                core::arch::asm!(
+                    "fxsave64 [{buf}]",
+                    buf = in(reg) live.0.as_mut_ptr(),
+                );
+                live.0.as_ptr().cast::<FloatRegisters>().read()
+            } else {
+                self.kfx.as_ptr().cast::<FloatRegisters>().read()
+            }
+        };
         regs._reserved = 0;
         let mut new_st = regs.st_space;
         for st in &mut new_st {
@@ -142,6 +155,13 @@ impl super::Context {
         {
             let old = unsafe { &*(self.kfx.as_ptr().cast::<FloatRegisters>()) };
             new._reserved = old._reserved;
+            let mxcsr_mask = if old.mxcsr_mask != 0 {
+                old.mxcsr_mask
+            } else {
+                0x0000_ffbf
+            };
+            new.mxcsr &= mxcsr_mask;
+            new.mxcsr_mask = old.mxcsr_mask;
             let old_st = new.st_space;
             let mut new_st = new.st_space;
             for (new_st, old_st) in new_st.iter_mut().zip(&old_st) {
@@ -155,6 +175,12 @@ impl super::Context {
 
         unsafe {
             self.kfx.as_mut_ptr().cast::<FloatRegisters>().write(new);
+            if self.is_current_context() {
+                core::arch::asm!(
+                    "fxrstor64 [{buf}]",
+                    buf = in(reg) self.kfx.as_ptr(),
+                );
+            }
         }
     }
 

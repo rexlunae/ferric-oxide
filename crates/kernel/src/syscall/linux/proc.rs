@@ -1123,8 +1123,7 @@ pub(super) fn linux_clone(
     };
 
     let child_linux = LinuxContextState {
-        brk_base: parent_linux.brk_base,
-        brk_current: parent_linux.brk_current,
+        initial_brk: parent_linux.initial_brk,
         clear_child_tid: if flags.contains(CloneFlags::CHILD_CLEARTID) {
             ctid_ptr
         } else {

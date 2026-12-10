@@ -125,11 +125,17 @@ fn read_exact_at(
     Ok(())
 }
 
-/// Opens a regular executable ELF file and validates `st_mode` and execute bits.
+/// Opens a regular executable ELF file and validates `st_mode` and caller
+/// execute permissions (`X_OK` for `(euid, egid)`).
 fn open_executable_file(
     path: &str,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<LockedFileDescription>> {
+    let (euid, egid) = {
+        let ctx = context::current();
+        let g = ctx.read(token.token());
+        (g.euid, g.egid)
+    };
     let desc = open_linux_description(AT_FDCWD, path, REDOX_O_RDONLY, 0, token)?;
     let stat_res = description_op(
         Arc::clone(&desc),
@@ -147,7 +153,16 @@ fn open_executable_file(
         release_description(desc, token);
         return Err(LinuxErrno::EACCES);
     }
-    if (st.st_mode & 0o111) == 0 {
+    let exec_ok = if euid == 0 {
+        (st.st_mode & 0o111) != 0
+    } else if euid == st.st_uid {
+        (st.st_mode & 0o100) != 0
+    } else if egid == st.st_gid {
+        (st.st_mode & 0o010) != 0
+    } else {
+        (st.st_mode & 0o001) != 0
+    };
+    if !exec_ok {
         release_description(desc, token);
         return Err(LinuxErrno::EACCES);
     }
@@ -407,23 +422,25 @@ fn map_elf_segments(
     })
 }
 
-/// Generates 16 random bytes for `AT_RANDOM` using hardware entropy when
-/// available, mixed with the monotonic clock as fallback.
-fn fill_at_random(token: &mut CleanLockToken) -> [u8; 16] {
+/// Generates 16 cryptographic random bytes for `AT_RANDOM` using hardware RNG
+/// when available, falling back to `/dev/urandom` (`/scheme/rand`) rather than
+/// predictable clock values.
+fn fill_at_random(token: &mut CleanLockToken) -> LinuxResult<[u8; 16]> {
     let mut out = [0u8; 16];
-    let mut state = crate::time::monotonic(token) ^ 0x9e37_79b9_7f4a_7c15u128;
-    for chunk in out.chunks_exact_mut(8) {
-        let word = if let Some(hw) = ferric_hwrand::u64() {
-            hw
-        } else {
-            state = state
-                .wrapping_mul(6364136223846793005u128)
-                .wrapping_add(1442695040888963407u128);
-            ((state >> 64) as u64) ^ (state as u64)
-        };
-        chunk.copy_from_slice(&word.to_ne_bytes());
+    if let (Some(w0), Some(w1)) = (ferric_hwrand::u64(), ferric_hwrand::u64()) {
+        if let Some(s) = out.get_mut(0..8) {
+            s.copy_from_slice(&w0.to_ne_bytes());
+        }
+        if let Some(s) = out.get_mut(8..16) {
+            s.copy_from_slice(&w1.to_ne_bytes());
+        }
+        return Ok(out);
     }
-    out
+    let rand_desc = open_linux_description(AT_FDCWD, "/dev/urandom", REDOX_O_RDONLY, 0, token)?;
+    let read_res = read_exact_at(&rand_desc, 0, &mut out, token);
+    release_description(rand_desc, token);
+    read_res.map_err(|_| LinuxErrno::EIO)?;
+    Ok(out)
 }
 
 /// Linux `execve(2)` — replaces the current Linux process image with the ELF64
@@ -451,17 +468,16 @@ pub(super) fn linux_execve(
         }
     };
 
-    // If `PT_INTERP` is present, open and parse the dynamic linker before
-    // swapping address spaces.
+    // If `PT_INTERP` is present, open and validate the dynamic linker as a
+    // regular executable before swapping address spaces.
     let interp_pair = if let Some(ref interp_path) = main_elf.interp {
-        let interp_desc =
-            match open_linux_description(AT_FDCWD, interp_path, REDOX_O_RDONLY, 0, token) {
-                Ok(d) => d,
-                Err(err) => {
-                    release_description(main_desc, token);
-                    return Err(err);
-                }
-            };
+        let interp_desc = match open_executable_file(interp_path, token) {
+            Ok(d) => d,
+            Err(err) => {
+                release_description(main_desc, token);
+                return Err(err);
+            }
+        };
         match parse_elf_image(&interp_desc, arch, token) {
             Ok(interp_elf) => Some((interp_desc, interp_elf)),
             Err(err) => {
@@ -553,7 +569,7 @@ pub(super) fn linux_execve(
             argv: &argv_refs,
             envp: &envp_refs,
             auxv: &auxv,
-            random_bytes: fill_at_random(token),
+            random_bytes: fill_at_random(token)?,
         };
         let built = build_initial_stack(&spec).map_err(|_| LinuxErrno::E2BIG)?;
         if built.bytes.len() > USER_STACK_SIZE {
@@ -591,13 +607,64 @@ pub(super) fn linux_execve(
         }
     };
 
-    // Point of no return: release old address space, close `FD_CLOEXEC` lower
-    // descriptors, reset signal handlers & TLS, notify `procmgr`, wake any
-    // waiting `vfork` parent, and enter the new image.
+    // Point of no return: terminate any sibling `CLONE_THREAD` threads in this
+    // thread group, wait for them to exit, release old address space, close
+    // `FD_CLOEXEC` lower descriptors, reset signal handlers & TLS, notify
+    // `procmgr`, wake any waiting `vfork` parent, and enter the new image.
+    let cur_pid = context::current().read(token.token()).pid;
+    let cur_lock = Arc::clone(&*context::current());
+    let mut siblings = Vec::new();
+    {
+        let mut l1 = token.token();
+        let mut contexts_guard = context::contexts(l1.downgrade());
+        let (contexts, mut l2) = contexts_guard.token_split();
+        for ctx_ref in contexts.iter() {
+            let ctx_arc = &ctx_ref.0;
+            if Arc::ptr_eq(ctx_arc, &cur_lock) {
+                continue;
+            }
+            let guard = ctx_arc.read(l2.token());
+            if guard.abi == ferric_linux_abi::Abi::Linux
+                && guard.pid == cur_pid
+                && !guard.status.is_dead()
+            {
+                siblings.push(Arc::clone(ctx_arc));
+            }
+        }
+    }
+    for sib in &siblings {
+        let cpu = {
+            let mut g = sib.write(token.token());
+            g.being_sigkilled = true;
+            g.unblock_no_ipi();
+            g.cpu_id
+        };
+        context::wakeup_context(sib, cpu, &mut token.downgrade());
+    }
+    if !siblings.is_empty() {
+        for _ in 0..1024 {
+            let any_alive = siblings
+                .iter()
+                .any(|sib| !sib.read(token.token()).status.is_dead());
+            if !any_alive {
+                break;
+            }
+            context::switch(context::ScheduleReason::Yield, token);
+        }
+    }
+    drop(siblings);
+
     if let Some(old) = old_space
         && let Ok(space) = Arc::try_unwrap(old)
     {
         space.into_drop(token);
+    }
+
+    {
+        let mut l0 = token.token();
+        let mut space_guard = new_space.acquire_write(l0.downgrade());
+        space_guard.linux_brk_base = initial_brk;
+        space_guard.linux_brk_current = initial_brk;
     }
 
     let cloexec_fds = {
@@ -634,8 +701,8 @@ pub(super) fn linux_execve(
         let mut g = cur.write(token.token());
         let (ctx, mut subtoken) = g.token_split();
         ctx.name = arr_name;
-        ctx.linux.brk_base = initial_brk;
-        ctx.linux.brk_current = initial_brk;
+        ctx.linux.tid = cur_pid;
+        ctx.linux.initial_brk = initial_brk;
         ctx.linux.clear_child_tid = 0;
         ctx.linux.robust_list_head = 0;
         ctx.linux.robust_list_len = 0;

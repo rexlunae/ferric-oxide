@@ -539,10 +539,12 @@ struct thread_test_ctx {
     long parent_pid;
     long parent_tid;
     uintptr_t expected_tls;
+    long pre_brk;
     volatile int ran;
     volatile long observed_pid;
     volatile long observed_tid;
     volatile uintptr_t observed_tls;
+    volatile long post_brk;
 };
 
 static void l2c_worker_thread(void *raw) {
@@ -550,6 +552,8 @@ static void l2c_worker_thread(void *raw) {
     ctx->observed_pid = sys1(NR_GETPID, 0);
     ctx->observed_tid = sys1(NR_GETTID, 0);
     ctx->observed_tls = read_current_tls();
+    /* Grow the shared CLONE_VM program break by one page from the worker thread. */
+    ctx->post_brk = sys1(NR_BRK, ctx->pre_brk + 4096);
     ctx->ran = 1;
 }
 
@@ -1473,7 +1477,8 @@ void guest_main(uintptr_t *sp) {
         fail(162, "mmap thread stack failed");
     }
     uint64_t thr_tls_buf[4] = {0xCAFEBABE12345678ULL, 0, 0, 0};
-    struct thread_test_ctx tctx = {self_pid, self_tid, (uintptr_t)thr_tls_buf, 0, 0, 0, 0};
+    long pre_thr_brk = sys1(NR_BRK, 0);
+    struct thread_test_ctx tctx = {self_pid, self_tid, (uintptr_t)thr_tls_buf, pre_thr_brk, 0, 0, 0, 0, 0};
     volatile int ptid = 0;
     volatile int ctid = 0;
     uint64_t thr_flags = 0x00000100ULL /* CLONE_VM */
@@ -1508,7 +1513,53 @@ void guest_main(uintptr_t *sp) {
         tctx.observed_tls != (uintptr_t)thr_tls_buf) {
         fail(164, "clone worker thread pid/tid/tls/execution mismatch");
     }
+    if (tctx.post_brk != pre_thr_brk + 4096 || sys1(NR_BRK, 0) != pre_thr_brk + 4096) {
+        fail(171, "CLONE_VM worker thread brk growth was not shared with parent");
+    }
     (void)sys2(NR_MUNMAP, thr_stack, 65536);
+
+    /* --- Phase L2c: SIGSTOP/SIGCONT job control & process-group kill(-pgid) --- */
+    long spid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    if (spid < 0) {
+        fail(172, "fork for SIGSTOP/SIGCONT test failed");
+    }
+    if (spid == 0) {
+        /* Place child into its own process group so kill(-spid, ...) targets it cleanly. */
+        if (sys2(NR_SETPGID, 0, 0) != 0) {
+            sys1(NR_EXIT_GROUP, 98);
+        }
+        for (;;) {
+            (void)sys1(NR_SCHED_YIELD, 0);
+        }
+    }
+    /* Wait briefly for child setpgid, then stop, wait4(WUNTRACED), resume, and kill(-pgid). */
+    for (int i = 0; i < 64 && sys1(NR_GETPGID, spid) != spid; i++) {
+        (void)sys1(NR_SCHED_YIELD, 0);
+    }
+    if (sys2(NR_KILL, spid, 19 /* SIGSTOP */) != 0) {
+        fail(173, "kill(child, SIGSTOP) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 2 /* WUNTRACED */, 0);
+    if (wpid != spid || (wstatus & 0xff) != 0x7f || ((wstatus >> 8) & 0xff) != 19) {
+        fail(174, "wait4(WUNTRACED) after SIGSTOP did not report stopped status");
+    }
+    if (sys2(NR_KILL, spid, 18 /* SIGCONT */) != 0) {
+        fail(175, "kill(child, SIGCONT) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 8 /* WCONTINUED */, 0);
+    if (wpid != spid || wstatus != 0xffff) {
+        fail(176, "wait4(WCONTINUED) after SIGCONT did not report continued status");
+    }
+    if (sys2(NR_KILL, -spid, 15 /* SIGTERM */) != 0) {
+        fail(177, "kill(-pgid, SIGTERM) to Linux process group failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 0, 0);
+    if (wpid != spid || (wstatus & 0x7f) != 15) {
+        fail(178, "wait4 after kill(-pgid, SIGTERM) did not report SIGTERM");
+    }
 
     /* --- Phase L2c: vfork + Linux-to-Linux execve + FD_CLOEXEC + SIG_IGN --- */
     int ep[2] = {-1, -1};

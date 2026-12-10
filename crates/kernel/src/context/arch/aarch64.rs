@@ -130,20 +130,26 @@ impl Context {
 
 impl super::Context {
     pub fn get_fx_regs(&self) -> FloatRegisters {
-        if !self.arch.fx_loadable {
-            panic!("TODO: make get_fx_regs always work");
+        unsafe {
+            if self.is_current_context() {
+                let mut regs = FloatRegisters::default();
+                fp_save(&mut regs);
+                regs
+            } else if self.arch.fx_loadable {
+                ptr::read(self.kfx.as_ptr() as *const FloatRegisters)
+            } else {
+                FloatRegisters::default()
+            }
         }
-
-        unsafe { ptr::read(self.kfx.as_ptr() as *const FloatRegisters) }
     }
 
     pub fn set_fx_regs(&mut self, new: FloatRegisters) {
-        if !self.arch.fx_loadable {
-            panic!("TODO: make set_fx_regs always work");
-        }
-
         unsafe {
             ptr::write(self.kfx.as_mut_ptr() as *mut FloatRegisters, new);
+            self.arch.fx_loadable = true;
+            if self.is_current_context() {
+                fp_load(&mut *(self.kfx.as_mut_ptr() as *mut FloatRegisters));
+            }
         }
     }
     pub fn current_syscall(&self) -> Option<[usize; 7]> {

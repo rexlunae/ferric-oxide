@@ -479,6 +479,8 @@ impl KernelScheme for ProcScheme {
                     },
             } => {
                 let old_ctx = try_stop_context(context, token, |context, token| {
+                    #[cfg_attr(not(feature = "linux_abi"), expect(unused_mut))]
+                    let mut token = token;
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
                     regs.set_instr_pointer(new_ip);
                     regs.set_stack_pointer(new_sp);
@@ -492,7 +494,13 @@ impl KernelScheme for ProcScheme {
                     #[cfg(feature = "linux_abi")]
                     if let Some(exec) = context.linux.pending_exec.take() {
                         context.abi = exec.abi;
+                        let init_brk = exec.initial_brk;
                         context.linux = crate::context::LinuxContextState::from_exec(*exec);
+                        if init_brk != 0 {
+                            let mut new_guard = new.acquire_write(token.token());
+                            new_guard.linux_brk_base = init_brk;
+                            new_guard.linux_brk_current = init_brk;
+                        }
                     }
 
                     Ok(context.set_addr_space(Some(new), token))
@@ -1383,6 +1391,26 @@ impl ContextHandle {
                 let mut args = buf.usizes();
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
+
+                // Privileged procmgr verb (`0x4c49_4e58`, "LINX") delivering a
+                // signal (`args[1] = signum | (sender_pid << 8)`) into a Linux
+                // context's signal queue for process-group and cross-ABI kills.
+                #[cfg(feature = "linux_abi")]
+                if user_data == 0x4c49_4e58 {
+                    if !privileged {
+                        return Err(Error::new(EPERM));
+                    }
+                    let packed = args.next().ok_or(Error::new(EINVAL))??;
+                    let signum = (packed & 0xff) as u32;
+                    let sender_pid = (packed >> 8) as i32;
+                    crate::syscall::linux::queue_signal_from_procmgr(
+                        &context,
+                        signum,
+                        sender_pid,
+                        token,
+                    )?;
+                    return Ok(size_of::<usize>() * 2);
+                }
 
                 let context_verb =
                     ContextVerb::try_from_raw(user_data).ok_or(Error::new(EINVAL))?;

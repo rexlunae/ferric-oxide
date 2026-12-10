@@ -2454,8 +2454,86 @@ impl<'a> ProcScheme<'a> {
             }
 
             let Some(mut sig_pctl) = target_proc.sig_pctl.as_ref() else {
-                log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
-                return SendResult::Invalid;
+                // Linux ABI processes do not register Redox `sig_pctl`; detect
+                // them via `proc:<id>/abi` and route group, stop/cont, SIGKILL,
+                // and cross-ABI signals through their privileged `status_hndl`.
+                let is_linux = target_proc.threads.first().is_some_and(|t| {
+                    t.borrow().fd.dup(b"abi").ok().is_some_and(|abi_hndl| {
+                        let mut buf = [0u8; 3];
+                        matches!(abi_hndl.read(&mut buf), Ok(3) if buf[0] == 1)
+                    })
+                });
+                if !is_linux {
+                    log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
+                    return SendResult::Invalid;
+                }
+
+                const LINUX_SIGNAL_VERB: usize = 0x4c49_4e58;
+                let packed_sig: [usize; 2] =
+                    [LINUX_SIGNAL_VERB, usize::from(sig) | (caller_pid.0 << 8)];
+                let packed_bytes: &[u8] = unsafe { plain::as_bytes(&packed_sig) };
+
+                if sig == SIGCONT {
+                    let was_stopped = matches!(target_proc.status, ProcessStatus::Stopped(_));
+                    if was_stopped {
+                        target_proc.status = ProcessStatus::PossiblyRunnable;
+                        for thread_rc in target_proc.threads.iter() {
+                            let thread = thread_rc.borrow();
+                            let _ = thread
+                                .status_hndl
+                                .write(&(ContextVerb::Unstop as usize).to_ne_bytes());
+                        }
+                    }
+                    if let Some(first) = target_proc.threads.first() {
+                        let _ = first.borrow().status_hndl.write(packed_bytes);
+                    }
+                    return if was_stopped {
+                        SendResult::SucceededSigcont {
+                            ppid: target_proc.ppid,
+                            pgid: target_proc.pgid,
+                        }
+                    } else {
+                        SendResult::Succeeded
+                    };
+                }
+                if sig == SIGSTOP {
+                    target_proc.status = ProcessStatus::Stopped(sig);
+                    for thread_rc in target_proc.threads.iter() {
+                        let thread = thread_rc.borrow();
+                        let _ = thread
+                            .status_hndl
+                            .write(&(ContextVerb::Stop as usize).to_ne_bytes());
+                    }
+                    return SendResult::SucceededSigchld {
+                        orig_signal: nz_signal,
+                        ppid: target_proc.ppid,
+                        pgid: target_proc.pgid,
+                    };
+                }
+                if sig == SIGKILL {
+                    for thread_rc in target_proc.threads.iter() {
+                        let thread = thread_rc.borrow();
+                        let _ = thread
+                            .status_hndl
+                            .write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+                    }
+                    *killed_self |= is_self;
+                    return SendResult::Succeeded;
+                }
+                let delivered = match target {
+                    KillTarget::Thread(ref thread_rc) => {
+                        thread_rc.borrow().status_hndl.write(packed_bytes).is_ok()
+                    }
+                    KillTarget::Process => target_proc
+                        .threads
+                        .first()
+                        .is_some_and(|t| t.borrow().status_hndl.write(packed_bytes).is_ok()),
+                };
+                return if delivered {
+                    SendResult::Succeeded
+                } else {
+                    SendResult::Invalid
+                };
             };
             log::trace!("PCTL {:#x?}", **sig_pctl);
             log::trace!(

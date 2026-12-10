@@ -241,6 +241,13 @@ pub struct AddrSpace {
     /// Ferric Oxide: the ELF images its loaders recorded, for `/scheme/sys/proc`.
     #[cfg(feature = "sys_proc")]
     pub images: Vec<ferric_procinfo::Image>,
+    /// Ferric Oxide: shared Linux `brk(2)` data segment start address (`0` until
+    /// initialized), stored on `AddrSpace` so `CLONE_VM` threads share one break.
+    #[cfg(feature = "linux_abi")]
+    pub linux_brk_base: usize,
+    /// Ferric Oxide: shared Linux `brk(2)` current program break.
+    #[cfg(feature = "linux_abi")]
+    pub linux_brk_current: usize,
 }
 impl AddrSpaceWrapper {
     /// Attempt to clone an existing address space so that all mappings are copied (CoW).
@@ -376,6 +383,11 @@ impl AddrSpaceWrapper {
         }
         #[cfg(feature = "sys_proc")]
         new.inner.get_mut().images.clone_from(&guard.images);
+        #[cfg(feature = "linux_abi")]
+        {
+            new.inner.get_mut().linux_brk_base = guard.linux_brk_base;
+            new.inner.get_mut().linux_brk_current = guard.linux_brk_current;
+        }
         Ok(new_arc)
     }
     /// Changes permissions on the grants overlapping `requested_span`.
@@ -985,6 +997,10 @@ impl AddrSpace {
             mmap_min: MMAP_MIN_DEFAULT,
             #[cfg(feature = "sys_proc")]
             images: Vec::new(),
+            #[cfg(feature = "linux_abi")]
+            linux_brk_base: 0,
+            #[cfg(feature = "linux_abi")]
+            linux_brk_current: 0,
         })
     }
     fn munmap_inner(
