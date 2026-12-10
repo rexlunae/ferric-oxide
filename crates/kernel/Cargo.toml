@@ -25,6 +25,7 @@ ferric-heap = { path = "../heap" }
 ferric-hwrand = { path = "../hwrand", optional = true }
 ferric-iommu = { path = "../iommu", features = ["alloc"] }
 ferric-irq = { path = "../irq", optional = true }
+ferric-linux-abi = { path = "../linux-abi", optional = true }
 ferric-nospec = { path = "../nospec" }
 ferric-pcache = { path = "../pcache", features = ["alloc"], optional = true }
 ferric-procinfo = { path = "../procinfo", features = ["alloc"], optional = true }
@@ -185,6 +186,8 @@ sys_fdstat = []
 tlb_stats = ["dep:ferric-trace"]
 # Ferric Oxide: /scheme/sys/proc, per-process introspection (kernel.sys_proc).
 sys_proc = ["dep:ferric-procinfo"]
+# Ferric Oxide: Tier 1 Linux ABI syscall personality for x86_64 and aarch64 (kernel.linux_abi).
+linux_abi = ["dep:ferric-linux-abi", "dep:ferric-hwrand"]
 
 [profile.dev]
 # Avoids having to define the eh_personality lang item and reduces kernel size

@@ -1,0 +1,23 @@
+[package]
+name = "ferric-linux-abi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Clean-room Linux x86_64 and aarch64 ABI definitions, ELF64 detection, auxv stack builder, and ABI filesystem contracts for Ferric Oxide"
+
+[features]
+default = []
+alloc = []
+
+[dependencies]
+# Explicit versions matching the root Cargo.toml's [workspace.dependencies] so
+# separate workspaces (crates/kernel, userspace/*) can depend on this crate by path.
+bitflags = { version = "2", default-features = false }
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
+thiserror = { version = "2", default-features = false }
+
+[lints.clippy]
+arithmetic_side_effects = "warn"
+cast_ptr_alignment = "deny"
+indexing_slicing = "warn"
+unwrap_used = "warn"

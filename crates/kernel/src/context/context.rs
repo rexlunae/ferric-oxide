@@ -202,6 +202,15 @@ pub struct Context {
     pub egid: u32,
     pub pid: usize,
 
+    /// Execution ABI personality (`Abi::Redox` by default, or `Abi::Linux` for
+    /// Linux ELF contexts configured via `proc:<id>/abi`).
+    #[cfg(feature = "linux_abi")]
+    pub abi: ferric_linux_abi::Abi,
+
+    /// Per-context Linux ABI state (program break, `clear_child_tid`, `umask`).
+    #[cfg(feature = "linux_abi")]
+    pub linux: LinuxContextState,
+
     // See [`PreemptGuard`]
     //
     // When > 0, preemption is disabled.
@@ -209,6 +218,33 @@ pub struct Context {
     // the kernel except kmain. It was added to fix a userspace hang, and should be removed once a
     // proper fix is found.
     pub(super) preempt_locks: usize,
+}
+
+/// Per-context state maintained for [`ferric_linux_abi::Abi::Linux`] threads.
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxContextState {
+    /// Start address of the process's `brk(2)` data segment (`0` until initialized).
+    pub brk_base: usize,
+    /// Current `brk(2)` program break (`0` until initialized).
+    pub brk_current: usize,
+    /// User-space address registered by `set_tid_address(2)` to clear on exit.
+    pub clear_child_tid: usize,
+    /// File mode creation mask (`umask(2)`).
+    pub umask: u32,
+}
+
+#[cfg(feature = "linux_abi")]
+impl LinuxContextState {
+    /// Initial Linux context state with default `umask` (`0o022`) and unset break.
+    pub const fn new() -> Self {
+        Self {
+            brk_base: 0,
+            brk_current: 0,
+            clear_child_tid: 0,
+            umask: 0o022,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -270,6 +306,11 @@ impl Context {
             euid: 0,
             egid: 0,
             pid: 0,
+
+            #[cfg(feature = "linux_abi")]
+            abi: ferric_linux_abi::Abi::Redox,
+            #[cfg(feature = "linux_abi")]
+            linux: LinuxContextState::new(),
 
             #[cfg(feature = "syscall_debug")]
             syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),

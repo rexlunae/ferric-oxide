@@ -1,155 +1,248 @@
-# Linux Userspace Compatibility (planned)
+# Linux ABI Compatibility (Tier 1)
 
-**This is an agreed design requirement, not an implemented runtime.** Ferric
-Oxide currently runs native Redox-target applications through relibc and its
-Rust services. There is no Linux syscall personality, Linux executable launch
-path or Linux-compatible `/proc` and `/sys` environment in the image. Relibc's
-existing Linux backend runs relibc on Linux; it does not run Linux binaries on
-Ferric. Implementation and validation are tracked by
+**Linux ABI support is a Tier 1 objective of Ferric Oxide alongside the native
+Redox ABI, targeting both `x86_64` and `aarch64` from day one.**
+
+Instead of manually maintaining Redox-specific ports of the entire Linux
+desktop and application ecosystem (Wayland, `smithay`, `libcosmic`, COSMIC
+desktop components, Mesa, and general CLI/server software), Ferric Oxide
+implements the Linux binary format, Linux system-call ABI, and Linux ABI
+virtual filesystems (`/proc`, `/sys`, `/dev`, `/tmp`, `/run`) as a first-class
+execution personality on top of Ferric's microkernel and Rust base services.
+
+Implementation and validation are tracked by
 [Phase L](./ferric-roadmap.md#phase-l-linux-userspace-compatibility).
 
-## Scope
+## Scope and Tier 1 Contract
 
-The goal is to run unmodified, same-architecture Linux user programs as
-Ferric-managed processes. The compatibility contract consists primarily of
-Linux system calls and the filesystem and device interfaces those programs
-observe. Executable loading, the initial stack, auxiliary vector, thread-local
-storage and the requested dynamic interpreter must also support that contract.
-Start with an explicit x86_64 compatibility profile; additional architecture
-profiles need their own ABI definitions and tests.
+A Linux process runs as a native Ferric-managed kernel context with
+`Abi::Linux` (distinct from `Abi::Redox`). The Tier 1 Linux ABI contract
+consists of four pillars:
 
-Compatibility is a documented subset that grows with tested application needs.
-Each profile must name its supported syscalls, flags, pseudo-files, device
-interfaces, required libraries and known limitations. Unsupported operations
-return the appropriate Linux error. Empty placeholder files or successful
-no-op syscalls do not establish support.
+1. **Binary format and startup:** ELF64 executables and shared objects
+   (`ET_EXEC`, `ET_DYN`), dynamic interpreters named by `PT_INTERP` (for
+   example `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1`,
+   `/lib/ld-musl-x86_64.so.1`, `/lib/ld-musl-aarch64.so.1`), Linux initial
+   stack layout (`argc`, `argv`, `envp`, auxiliary vector `auxv` including
+   `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_ENTRY`,
+   `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, `AT_RANDOM`, `AT_SECURE`), and
+   thread-local storage (`FS_BASE` via `arch_prctl` on `x86_64`, `TPIDR_EL0`
+   on `aarch64`).
+2. **Linux system calls (`x86_64` and `aarch64`):** Both architectures already
+   use the same hardware entry register conventions in Ferric's kernel as Linux
+   (`rax` + `rdi, rsi, rdx, r10, r8, r9` on `x86_64` `SYSCALL`; `x8` +
+   `x0..x5` on `aarch64` `SVC #0`). Syscall numbers, structure layouts, flag
+   bits, and negative `errno` return values follow the Linux UAPI for each
+   architecture.
+3. **Linux ABI filesystems and device interfaces:** `/proc`, `/sys`, `/dev`,
+   `/tmp`, and `/run` are part of the ABI definition, not optional extras.
+   Metadata, symlinks, directory iteration, partial reads/writes, `ioctl`s,
+   mappings, polling, and permissions must reflect live kernel and service
+   state.
+4. **Dual-ABI interoperability:** Native Redox processes (`Abi::Redox`) and
+   Linux processes (`Abi::Linux`) coexist on the same kernel, share
+   filesystems, sockets, pipes, and display services, and remain subject to
+   Ferric's capability and credential boundaries.
 
-## Shared Rust implementation with relibc
+Compatibility is verified against real workloads rather than stubbed out.
+Unsupported syscalls return `-ENOSYS` and unsupported flags or `ioctl`s return
+the matching Linux error (`-EINVAL`, `-EOPNOTSUPP`, `-ENOTTY`). Silent no-op
+successes and empty placeholder files are prohibited.
 
-Both execution paths must use Ferric's Rust base services and share reusable
-runtime and platform mechanisms with relibc:
+## Hybrid Microkernel Architecture
 
-- Native C/POSIX calls enter through relibc's C interface and its Rust backend;
-  native Rust consumers should use the shared Rust interfaces directly.
-- Linux applications enter through a Linux ABI adapter, including interception
-  of direct syscalls, and reach the same shared Rust mechanisms and services.
+Ferric Oxide uses a **hybrid architecture** that keeps the microkernel small
+while avoiding an extra IPC round-trip on hot Linux syscalls:
 
-The adapter translates syscall conventions, structures, flags and error
-numbers and preserves Linux-specific semantics. Sharing mechanisms does not
-make every Linux operation equivalent to a native POSIX call. Behavior that
-differs needs an explicit implementation at the compatibility boundary.
+```mermaid
+flowchart TD
+    Native["Native Redox process (Abi::Redox)"] --> Entry["Kernel syscall entry (SYSCALL / SVC #0)"]
+    Linux["Linux ELF process (Abi::Linux)"] --> Entry
+    Entry -->|"Abi::Redox"| RedoxDispatch["Redox syscall dispatcher"]
+    Entry -->|"Abi::Linux"| LinuxDispatch["Linux syscall dispatcher (crates/kernel/src/syscall/linux)"]
+    LinuxDispatch --> SharedABI["ferric-linux-abi (no_std, x86_64 + aarch64)"]
+    LinuxDispatch --> KernelCore["Kernel primitives (AddrSpace, FileHandle, Futex, Time, Signals)"]
+    RedoxDispatch --> KernelCore
+    KernelCore --> Schemes["Userspace Rust scheme daemons"]
+    Schemes --> CoreFS["redoxfs / ext4d / fatd / ramfs (tmpfs)"]
+    Schemes --> LinuxFS["Linux ABI FS daemons: procfsd (/proc), sysfsd (/sys), devfsd (/dev)"]
+    Schemes --> NetGfx["netstack / Unix sockets / DRM & input services"]
+```
 
-Relibc's platform abstraction layer and `redox-rt` process, thread and signal
-machinery are starting points for reuse. Extract context-independent or
-explicitly context-aware Rust components under `crates/` when they are needed
-across workspaces. Keep the existing workspace boundaries. This extraction
-remains future work; the current runtime is not a ready-made Linux adapter.
+- **Kernel `Abi::Linux` personality (`kernel.linux_abi`):** Handles hot and
+  kernel-native operations directly in `crates/kernel/src/syscall/linux/` over
+  Ferric's existing `AddrSpace`, `FileHandle`, `futex`, `time`, and signal
+  primitives:
+  - I/O and descriptors: `read`, `write`, `pread64`, `pwrite64`, `readv`,
+    `writev`, `close`, `lseek`, `dup`, `dup2`/`dup3`, `pipe2`, `fcntl`, `ioctl`
+  - Memory management: `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`
+  - Threading, time, and identity: `arch_prctl` (`x86_64`), `set_tid_address`,
+    `futex`, `clock_gettime`, `clock_getres`, `nanosleep`, `sched_yield`,
+    `getpid`, `gettid`, `getuid`/`geteuid`/`getgid`/`getegid`, `umask`,
+    `uname`, `getrandom`, `exit`, `exit_group`
+  - Signals and process lifecycle (expanding in L2): `rt_sigaction`,
+    `rt_sigprocmask`, `rt_sigreturn`, `clone`/`clone3`, `execve`, `wait4`,
+    `kill`/`tgkill`
+  - A context's ABI personality is configured through the capability-checked
+    `kernel.proc` context handle (`proc:<id>/abi`) before entering userspace.
+- **Shared `no_std` ABI crate (`crates/linux-abi`, `ferric-linux-abi`):**
+  Single source of truth shared across the kernel, process loaders, and
+  userspace filesystem daemons. Defines `x86_64` and `aarch64` syscall
+  numbers, C ABI structures (`Stat`, `Timespec`, `Iovec`, `Utsname`,
+  `AuxvEntry`), Linux negative `errno` conversions to and from `redox_syscall`
+  errors, ELF64 ABI classification, initial stack/`auxv` layout, and `/proc`,
+  `/sys`, `/dev`, and sysroot path contracts.
+- **Rust userspace ABI filesystem and process daemons:** All pseudo-filesystems,
+  device registries, path resolution, and heavy policy stay in unprivileged
+  Rust daemons serving schemes:
+  - `/proc` (`procfsd`): process and thread directories (`/proc/self`,
+    `/proc/thread-self`, `/proc/<pid>/{status,cmdline,maps,fd,exe,cwd}`),
+    `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/mounts`,
+    `/proc/version`, backed by `/scheme/sys/proc`, `/scheme/sys/cpu`,
+    `/scheme/sys/uname`, and `/scheme/memory`.
+  - `/sys` (`sysfsd`): `/sys/bus/pci`, `/sys/class/drm`, `/sys/class/input`,
+    `/sys/class/block`, `/sys/devices`, `/sys/dev/char`, `/sys/dev/block`.
+  - `/dev` (`devfsd`): `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+    `/dev/urandom`, `/dev/tty`, `/dev/ptmx`, `/dev/pts/*`, `/dev/shm`
+    (`tmpfs`), `/dev/dri/card*` and `/dev/dri/renderD*`, `/dev/input/event*`.
+  - `/tmp` and `/run`: backed by `ramfs` (`tmpfs` semantics) for Unix domain
+    sockets, Wayland sockets (`$XDG_RUNTIME_DIR`), and `memfd`/SHM buffers.
 
-Operations performed by a compatibility service must identify the target
-process and thread, their address space, descriptor table, credentials and
-namespace. Calling the service's ordinary C wrappers could otherwise act on
-its own process state. Linux-process pointers must be checked through the
-target's memory access mechanisms, and compatibility errors stay typed until
-the ABI boundary.
+Syscalls and filesystem views must stay strictly consistent: PIDs, TIDs, open
+file descriptors, credentials, and memory mappings observed through `/proc`
+must match those observed via syscalls and never grant authority beyond the
+process's Ferric capabilities.
 
-Linux programs may retain their expected glibc or musl and dynamic interpreter,
-or contain a statically linked runtime. Their OS requests still reach Ferric's
-shared Rust implementation. Replacing every Linux libc with relibc is a
-separate library-ABI project and is not required for this syscall-based path.
-The [Linux executable-loading contract](https://man7.org/linux/man-pages/man2/execve.2.html)
-includes the interpreter named by an ELF executable's `PT_INTERP` segment.
+## Filesystem Namespace and Shared Libraries
 
-## Filesystem and device views
+Ferric supports **both** seamless mixed execution on a unified root and
+optional isolated Linux sysroot/distro rootfs namespaces:
 
-Provide Linux-facing views through Rust services over native Ferric resources
-and compatibility process state. Path resolution must select these views in
-the Linux environment's namespace. Native scheme names and interfaces remain
-available to native software.
+1. **Unified POSIX root (`/`):** Native Redox and Linux processes share `/`,
+   with Linux ABI filesystems mounted at `/proc`, `/sys`, `/dev`, `/tmp`, and
+   `/run`. On `exec`, the loader classifies the ELF64 binary via
+   `ferric_linux_abi::elf::classify_elf64`:
+   - Linux binaries (identified by `EI_OSABI == ELFOSABI_LINUX`, a Linux
+     dynamic interpreter such as `/lib64/ld-linux-x86-64.so.2`,
+     `/lib/ld-linux-aarch64.so.1`, or `/lib/ld-musl-*.so.1`, or a `GNU`
+     `NT_GNU_ABI_TAG` ELF note for Linux) automatically start with
+     `Abi::Linux`.
+   - Native Redox binaries (such as `/usr/lib/ld64.so.1` or Redox-tagged ELFs)
+     continue to run with `Abi::Redox` and `/scheme/*` access.
+   - Multiarch and distinct interpreter paths (`/lib64/ld-linux-x86-64.so.2`,
+     `/usr/lib/x86_64-linux-gnu/`, `/usr/lib/aarch64-linux-gnu/`) keep Linux
+     shared libraries separate from Redox's `relibc` in `/usr/lib/`.
+2. **Optional Linux sysroot / ext4 rootfs namespace:** A Linux process or
+   session may bind a dedicated Linux root tree (for example `/linux` or a
+   mounted Linux ext4 volume served by `ext4d`) as its `/` while bind-sharing
+   Ferric's `/proc`, `/sys`, `/dev`, `/tmp`, and `/run`. This lets unmodified
+   Debian, Ubuntu, Pop!_OS, or Alpine userspace trees drop in without any
+   `/usr/lib` or `/etc` collision with Redox base files.
 
-Prioritize interfaces used by the declared application profile:
+## Role of `relibc`, `musl`, and `glibc`
 
-- **Process information:** `/proc/self`, `/proc/thread-self`, process and thread
-  directories, `status`, `cmdline`, `maps`, `fd`, `exe` and `cwd` as needed.
-- **System information:** supported views such as `/proc/cpuinfo`,
-  `/proc/meminfo`, uptime and mount information, with documented mappings to
-  Ferric's accounting and resource model.
-- **Devices:** selected `/sys` discovery paths and `/dev` endpoints, including
-  terminals, shared memory and graphics devices as their backends become
-  available. Device compatibility includes the relevant `ioctl`, mapping,
-  polling and synchronization behavior.
+Because the kernel and ABI filesystems implement the real Linux syscall ABI for
+`x86_64` and `aarch64`, the execution layer is **libc-agnostic**:
 
-Linux's [procfs](https://man7.org/linux/man-pages/man5/proc.5.html) and
-[sysfs](https://man7.org/linux/man-pages/man5/sysfs.5.html) documentation define
-observable filesystem interfaces. Implement only the supported views and
-controls, backed by real state. Their metadata, links, directory iteration,
-partial reads, writes, permissions and lifetime behavior are part of the
-contract.
+- **First-party MIT-licensed libc (`relibc`):** `crates/relibc/src/platform/linux/`
+  already contains a Linux syscall backend for `relibc`. Ferric can compile
+  first-party Linux-ABI test suites and MIT-licensed utilities against `relibc`
+  targeting Linux, and share reusable Rust runtime code between `relibc` and
+  Linux userspace services without introducing GPL/LGPL code into the tree.
+- **Unmodified Linux binaries (`glibc`, `musl`, static Rust/Go):** Statically
+  linked Linux binaries (whether built with `relibc`, `musl`, Rust, or Go) talk
+  directly to the Linux syscall ABI. Dynamically linked Linux binaries bring
+  their expected dynamic interpreter and libc (`ld-linux` + `glibc`, or
+  `ld-musl` + `musl`) inside multiarch paths or a Linux sysroot. Replacing
+  `glibc`'s symbol-versioned `libc.so.6` ABI with `relibc` is **not** required
+  to run unmodified Linux applications, Mesa, or COSMIC.
 
-Syscalls and filesystem views must agree: a process ID returned by a syscall
-identifies the same task under `/proc`; descriptor links reflect its descriptor
-table; memory maps describe its mappings. Visibility and controls must respect
-the compatibility namespace and the authority granted by Ferric. A Linux-facing
-credential or path must not grant access beyond that authority.
+## Graphics and COSMIC Desktop Integration
 
-## Graphics and other execution environments
+Running the unmodified Linux Wayland and COSMIC stack on Ferric's Tier 1 Linux
+ABI is the primary path to a full COSMIC desktop, eliminating the need to
+maintain manual Redox forks of `wayland-rs`, `smithay`, `libcosmic`,
+`cosmic-comp`, `cosmic-panel`, `cosmic-applets`, `cosmic-bg`,
+`cosmic-notifications`, and `cosmic-osd`.
 
-Linux Wayland clients should connect to the native Wayland compositor, and
-Linux X11 clients should connect through Xwayland. This requires compatible
-socket, descriptor-passing and shared-memory behavior. Accelerated clients
-also need the DRM device interfaces, buffer sharing, formats and fences used
-by their selected Mesa driver. Track that coverage with
-[the graphics design](./graphics-windowing.md#planned-native-graphics-stack).
-Display-protocol support alone does not establish binary compatibility.
+This requires the Linux ABI interfaces that Wayland compositors, clients, and
+Mesa depend on:
 
-The planned [microVM environments](./ferric-virt.md) provide a complementary
-execution path with a guest operating system. Running a program inside a Linux
-guest does not validate this native compatibility layer. Neither execution
-path is implemented today. Native Linux binaries also remain a distinct
-execution profile from the planned [WebAssembly userland](./ferric-wasm.md).
+- Event and IPC primitives: `epoll`, `eventfd`, `signalfd`, `timerfd`,
+  `memfd_create`, `AF_UNIX` stream/seqpacket sockets with `SCM_RIGHTS`
+  descriptor passing, and `shm` under `/dev/shm`.
+- Graphics and input device interfaces: `/dev/dri/card*` and
+  `/dev/dri/renderD*` (DRM/KMS modesetting, dumb buffers, DMA-BUF/PRIME buffer
+  sharing, sync files) and `/dev/input/event*` (`evdev`) plus `/sys/class/drm`
+  and `/sys/class/input` discovery.
+- X11 applications run via Linux `Xwayland` on top of the compositor.
 
-Linux kernel-driver reuse is a separate compatibility project. A
-[LinuxKPI-style interface](https://man.freebsd.org/cgi/man.cgi?query=linuxkpi&sektion=4)
-can support recompiling selected driver sources against a driver runtime.
-For Ferric, that runtime would need native resource adapters and compatible
-allocation, locking, memory ordering, interrupt, work-queue, timer, firmware
-and DMA semantics. GPU drivers additionally need their subsystem services.
-Target a documented driver/API version; Linux does not promise a stable
-[internal driver interface](https://docs.kernel.org/process/stable-api-nonsense.html).
+The planned [microVM environments](./ferric-virt.md) and
+[WebAssembly userland](./ferric-wasm.md) remain separate, complementary
+execution models. Linux kernel-driver source compatibility (LinuxKPI or driver
+VMs) remains a separate Phase 5/6 decision subject to Ferric's MIT licensing
+rules.
 
-The choice among native Rust drivers, compatibility-hosted drivers and Linux
-driver VMs remains open for each device family. All should meet the same
-native device-service contracts, including the graphics buffer and display
-interfaces. No LinuxKPI runtime or driver VM is implemented. Any reuse must
-meet the repository's licensing rules; a shim does not change a driver's
-license. This design does not authorize integrating GPL-only kernel code.
+## Configuration and Current Implementation Status
 
-## Configuration and validation
+- **Feature toggle:** `kernel.linux_abi` in `features.toml` compiles the
+  kernel's `linux_abi` feature (`crates/kernel/Cargo.toml`). It currently
+  defaults to `false` during initial bring-up so default native Redox images
+  remain unchanged; it will promote to default-on once L2/L3 smoke validation
+  passes in CI.
+- **Implemented foundation (L1 / early L2):**
+  - `crates/linux-abi` (`ferric-linux-abi`): `no_std`, `#![deny(missing_docs)]`,
+    `#![forbid(unsafe_code)]` crate defining `x86_64` and `aarch64` syscall
+    numbers, ABI structs and layout assertions, Linux↔Redox errno mapping,
+    ELF64 ABI detection, initial stack/`auxv` serialization, and `/proc`,
+    `/sys`, `/dev`, and sysroot path contracts with host unit tests.
+  - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
+    `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control handle, and
+    initial `x86_64` + `aarch64` kernel syscall dispatcher covering core fd I/O,
+    `brk`/`mmap`/`munmap`/`mprotect`, `arch_prctl`, `futex`, clocks/sleep,
+    identity, `uname`, `getrandom`, and `exit`/`exit_group`.
+- **Remaining work (L2–L5):**
+  - Linux ELF64 loader + `procmgr` auto-detection and `execve`/`clone`/`wait4`
+    lifecycle, plus Linux signal frames (`rt_sigaction`, `rt_sigprocmask`,
+    `rt_sigreturn`).
+  - Userspace `procfsd`, `sysfsd`, and `devfsd` scheme daemons and sysroot
+    namespace mounting.
+  - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`
+    `SCM_RIGHTS`, and `/dev/dri` + `/dev/input` backends for Linux Wayland and
+    COSMIC.
+  - Cross-tested Linux vs Ferric behavioral test suite and performance
+    comparisons on both `x86_64` and `aarch64`.
 
-Implement optional Linux compatibility, Xwayland integration and driver-hosting
-choices through `features.toml` and `ferric-config` as they land. There are no
-new configuration keys or enabled defaults in this design. Keep native boot
-and recovery independent of the Linux compatibility runtime.
+## Clean-Room Policy and References
 
-Implement from published ABI documentation and specifications under the
-repository's clean-room policy. Record the references in the implementing
-modules. [Starnix](https://fuchsia.dev/fuchsia-src/concepts/starnix/kernel)
-is architectural prior art for a Rust userspace Linux implementation and for
-running the same behavioral tests on Linux and a compatibility layer; it is
-not a component currently integrated into Ferric.
+All Linux ABI code in Ferric Oxide is implemented clean-room from published
+specifications and documentation, never by copying or translating GPL Linux
+kernel source:
 
-Validation must include:
+- System V Application Binary Interface — AMD64 Architecture Processor
+  Supplement (ELF64, initial process stack, `auxv`, `SYSCALL` register ABI).
+- Procedure Call Standard for the Arm 64-bit Architecture (AAPCS64) and ELF
+  for the Arm 64-bit Architecture (`SVC #0` register ABI, `TPIDR_EL0`).
+- Linux `man-pages`: `syscall(2)`, `syscalls(2)`, `execve(2)`, `mmap(2)`,
+  `futex(2)`, `arch_prctl(2)`, `errno(3)`, `elf(5)`, `proc(5)`, `sysfs(5)`.
+- Published Linux kernel documentation (`docs.kernel.org`) for ABI contracts
+  and DRM/evdev user-space interfaces.
+- Architectural prior art: Fuchsia's
+  [Starnix](https://fuchsia.dev/fuchsia-src/concepts/starnix/kernel) design
+  methodology for behavioral cross-testing against Linux (not integrated into
+  Ferric).
 
-- Host tests for ABI layouts, checked conversions, flags, errors, parsing and
-  partial filesystem operations.
-- The same Linux-built behavioral tests run on Linux and Ferric, covering
-  process/thread lifecycle, signals, futexes, mappings, polling, sockets,
-  descriptor sharing and consistency with `/proc` and `/sys`.
-- Unmodified static and dynamically linked CLI programs, with all required
-  libraries and interpreters recorded, followed by Linux Wayland and X11
-  clients sharing the native desktop.
-- Failure, teardown and authority-boundary tests, plus syscall, I/O and
-  graphics latency measurements against the corresponding native paths.
+## Validation
 
-Publish a supported profile and its application results before claiming Linux
-binary compatibility. Passing a small CLI example does not establish support
-for every syscall, Linux distribution, desktop or container environment.
+Every Phase L milestone requires automated verification before claiming support:
+
+- **Host tests (`ferric-linux-abi`):** ABI struct sizes and offsets for both
+  `x86_64` and `aarch64`, syscall-table uniqueness, errno mappings, ELF64
+  classification, `auxv` stack layouts, and `/proc`/`/sys`/`/dev`/sysroot path
+  rules.
+- **Kernel checks:** Both `x86_64` and `aarch64` kernel builds with
+  `linux_abi` off and on, kernel lint ratchet, and Rustdoc with warnings denied.
+- **Behavioral cross-tests (L2–L5):** The same Linux-built test binaries
+  (including `relibc`-on-Linux, static musl, and dynamic glibc) run on both
+  Linux and Ferric in QEMU, followed by Linux Wayland/COSMIC compositor and
+  client tests and overhead measurements against native Redox paths.

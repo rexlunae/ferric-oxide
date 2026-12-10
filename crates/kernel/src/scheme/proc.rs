@@ -156,6 +156,8 @@ enum ContextHandle {
     // directory.
     OpenViaDup,
     SchedAffinity,
+    #[cfg(feature = "linux_abi")]
+    Abi,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
 
@@ -268,6 +270,8 @@ impl ProcScheme {
                 false,
             ),
             "sched-affinity" => (ContextHandle::SchedAffinity, true),
+            #[cfg(feature = "linux_abi")]
+            "abi" => (ContextHandle::Abi, false),
             "status" => (ContextHandle::Status { privileged: false }, false),
             _ if path.starts_with("auth-") => {
                 let nonprefix = &path["auth-".len()..];
@@ -1302,6 +1306,19 @@ impl ContextHandle {
 
                 Ok(size_of_val(&mask))
             }
+            #[cfg(feature = "linux_abi")]
+            Self::Abi => {
+                let mut byte = [0u8; 1];
+                buf.copy_to_slice(&mut byte)?;
+                let abi = ferric_linux_abi::Abi::from_wire(byte[0])
+                    .map_err(|_| Error::new(EINVAL))?;
+                let mut ctx = context.write(token.token());
+                if ctx.abi != abi {
+                    ctx.abi = abi;
+                    ctx.linux = crate::context::LinuxContextState::new();
+                }
+                Ok(1)
+            }
             ContextHandle::Status { privileged } => {
                 let mut args = buf.usizes();
 
@@ -1578,6 +1595,11 @@ impl ContextHandle {
                 buf.copy_exactly(crate::cpu_set::mask_as_bytes(&mask))?;
                 Ok(size_of_val(&mask))
             } // TODO: Replace write() with SYS_SENDFD?
+            #[cfg(feature = "linux_abi")]
+            ContextHandle::Abi => {
+                let wire = [context.read(token.token()).abi.to_wire()];
+                buf.copy_common_bytes_from_slice(&wire)
+            }
             ContextHandle::Status { .. } => {
                 let status = {
                     let context = context.read(token.token());
