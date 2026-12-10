@@ -792,13 +792,13 @@ fn linux_ioctl_drm(
             let d = desc.read(token.token());
             (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
         };
-        let st = scheme.fstat_kernel(number, token).map_err(map_err)?;
-        if (st.st_mode & MODE_TYPE) != MODE_CHR || (st.st_dev >> 8) != drm::MAJOR {
+        let kstat = scheme.fstat_kernel(number, token).map_err(map_err)?;
+        if (kstat.stat.st_mode & MODE_TYPE) != MODE_CHR || (kstat.rdev >> 8) != drm::MAJOR {
             return Err(LinuxErrno::ENOTTY);
         }
         let nr = ioc::nr(request);
         let Some(spec) = drm::spec_for_nr(nr) else {
-            return Err(LinuxErrno::ENOTTY);
+            return Err(LinuxErrno::EOPNOTSUPP);
         };
         if ioc::size(request) != spec.user_size {
             return Err(LinuxErrno::EINVAL);
@@ -898,8 +898,8 @@ fn linux_ioctl_evdev(
             let d = desc.read(token.token());
             (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
         };
-        let st = scheme.fstat_kernel(number, token).map_err(map_err)?;
-        if (st.st_mode & MODE_TYPE) != MODE_CHR || (st.st_dev >> 8) != evdev::INPUT_MAJOR {
+        let kstat = scheme.fstat_kernel(number, token).map_err(map_err)?;
+        if (kstat.stat.st_mode & MODE_TYPE) != MODE_CHR || (kstat.rdev >> 8) != evdev::INPUT_MAJOR {
             return Err(LinuxErrno::ENOTTY);
         }
 

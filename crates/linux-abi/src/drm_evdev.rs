@@ -576,7 +576,9 @@ pub mod drm {
                     },
                 ],
             },
-            NR_MODE_SET_PROPERTY => plain_spec!(NR_MODE_SET_PROPERTY, 16, true),
+            // Note: `NR_MODE_SET_PROPERTY` (0xAB) is intentionally omitted until
+            // `driver-graphics` implements mutable connector property writes, so
+            // `spec_for_nr` stays strictly 1:1 with `driver-graphics::ioctl::call_ioctl`.
             // drm_mode_get_blob: blob_id(0), length(4), data_ptr(8)
             NR_MODE_GET_PROP_BLOB => DrmIoctlSpec {
                 nr: NR_MODE_GET_PROP_BLOB,
@@ -744,8 +746,15 @@ pub mod evdev {
     pub const REL_X: u16 = 0x00;
     /// Relative Y movement (`REL_Y`).
     pub const REL_Y: u16 = 0x01;
+    /// Horizontal scroll wheel (`REL_HWHEEL`).
+    pub const REL_HWHEEL: u16 = 0x06;
     /// Vertical scroll wheel (`REL_WHEEL`).
     pub const REL_WHEEL: u16 = 0x08;
+
+    /// Absolute X coordinate (`ABS_X`).
+    pub const ABS_X: u16 = 0x00;
+    /// Absolute Y coordinate (`ABS_Y`).
+    pub const ABS_Y: u16 = 0x01;
 
     /// Left mouse button (`BTN_LEFT`).
     pub const BTN_LEFT: u16 = 0x110;
@@ -987,10 +996,59 @@ mod tests {
 
     #[test]
     fn drm_spec_table_covers_kms_and_dumb_buffer_ioctls() {
+        let supported_nrs = [
+            drm::NR_VERSION,
+            drm::NR_GET_UNIQUE,
+            drm::NR_SET_VERSION,
+            drm::NR_GET_CAP,
+            drm::NR_SET_CLIENT_CAP,
+            drm::NR_MODE_CARD_RES,
+            drm::NR_MODE_GET_CRTC,
+            drm::NR_MODE_SET_CRTC,
+            drm::NR_MODE_CURSOR,
+            drm::NR_MODE_GETGAMMA,
+            drm::NR_MODE_SETGAMMA,
+            drm::NR_MODE_GET_ENCODER,
+            drm::NR_MODE_GET_CONNECTOR,
+            drm::NR_MODE_GET_PROPERTY,
+            drm::NR_MODE_GET_PROP_BLOB,
+            drm::NR_MODE_GET_FB,
+            drm::NR_MODE_ADD_FB,
+            drm::NR_MODE_RM_FB,
+            drm::NR_MODE_PAGE_FLIP,
+            drm::NR_MODE_DIRTYFB,
+            drm::NR_MODE_CREATE_DUMB,
+            drm::NR_MODE_MAP_DUMB,
+            drm::NR_MODE_DESTROY_DUMB,
+            drm::NR_MODE_GET_PLANE_RES,
+            drm::NR_MODE_GET_PLANE,
+            drm::NR_MODE_SET_PLANE,
+            drm::NR_MODE_ADD_FB2,
+            drm::NR_MODE_OBJ_GET_PROPERTIES,
+            drm::NR_MODE_CURSOR2,
+            drm::NR_MODE_GET_FB2,
+            drm::NR_MODE_CLOSE_FB,
+            drm::NR_SET_CLIENT_NAME,
+        ];
+        let mut discovered = 0usize;
+        for nr in 0u8..=u8::MAX {
+            if drm::spec_for_nr(nr).is_some() {
+                assert!(
+                    supported_nrs.contains(&nr),
+                    "unexpected DRM spec nr 0x{nr:02x}"
+                );
+                discovered += 1;
+            }
+        }
+        assert_eq!(discovered, supported_nrs.len());
+        assert!(drm::spec_for_nr(drm::NR_MODE_SET_PROPERTY).is_none());
+
         for &(nr, user_sz, wire_sz, arrs) in &[
             (drm::NR_GET_CAP, 16, 16, 0),
             (drm::NR_MODE_CARD_RES, 64, 32, 4),
             (drm::NR_MODE_GET_CRTC, 104, 96, 1),
+            (drm::NR_MODE_GETGAMMA, 32, 8, 3),
+            (drm::NR_MODE_PAGE_FLIP, 24, 24, 0),
             (drm::NR_MODE_GET_CONNECTOR, 80, 48, 4),
             (drm::NR_MODE_CREATE_DUMB, 32, 32, 0),
             (drm::NR_MODE_MAP_DUMB, 16, 16, 0),

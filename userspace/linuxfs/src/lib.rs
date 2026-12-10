@@ -43,3 +43,35 @@ pub mod sysfs;
 pub mod vfs;
 
 pub use vfs::{Caller, DirRecord, FsError, HandleId, NodeKind, VirtualFs};
+
+/// Preferred graphics driver schemes ordered ahead of generic `display.*`
+/// fallbacks so `card0` consistently selects the highest-capability GPU in both
+/// `/dev/dri/cardN` and `/sys/class/drm/cardN`.
+const PREFERRED_DISPLAY_SCHEMES: [&str; 3] = ["display.virtio-gpu", "display.ihdg", "display.vesa"];
+
+/// Enumerates active Redox display schemes in deterministic Linux DRM card
+/// order (`card0`, `card1`, ...).
+///
+/// Shared by both [`devfs::DevFs`] and [`sysfs::SysFs`] so `/dev/dri/cardN` and
+/// `/sys/class/drm/cardN` always agree on card count, minor numbers (`226:N`),
+/// and backing driver identity.
+#[must_use]
+pub fn enumerate_drm_cards(schemes: &[String]) -> Vec<String> {
+    let mut cards = Vec::new();
+    for preferred in PREFERRED_DISPLAY_SCHEMES {
+        if schemes.iter().any(|s| s == preferred) {
+            cards.push(preferred.to_owned());
+        }
+    }
+    let mut extras: Vec<String> = schemes
+        .iter()
+        .filter(|s| {
+            (s.as_str() == "display" || s.starts_with("display.")) && !cards.iter().any(|c| c == *s)
+        })
+        .cloned()
+        .collect();
+    extras.sort();
+    extras.dedup();
+    cards.extend(extras);
+    cards
+}

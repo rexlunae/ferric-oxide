@@ -1971,7 +1971,7 @@ impl KernelScheme for LinuxIpcScheme {
         Ok(())
     }
 
-    fn fstat_kernel(&self, id: usize, token: &mut CleanLockToken) -> Result<Stat> {
+    fn fstat_kernel(&self, id: usize, token: &mut CleanLockToken) -> Result<crate::scheme::KernelStat> {
         let obj = get_object(id, token)?;
         let (mode, size) = match *obj {
             IpcObject::MemFd(ref mfd) => (MODE_FILE | 0o666, mfd.lock(token.token()).size),
@@ -1981,7 +1981,7 @@ impl KernelScheme for LinuxIpcScheme {
             | IpcObject::SignalFd(_)
             | IpcObject::Epoll(_) => (MODE_FIFO | 0o600, 0),
         };
-        Ok(Stat {
+        Ok(crate::scheme::KernelStat::plain(Stat {
             st_dev: GlobalSchemes::LinuxIpc.scheme_id().get() as u64,
             st_ino: id as u64,
             st_mode: mode,
@@ -1989,7 +1989,7 @@ impl KernelScheme for LinuxIpcScheme {
             st_size: size,
             st_blksize: PAGE_SIZE as u32,
             ..Default::default()
-        })
+        }))
     }
 
     fn fpath_kernel(&self, id: usize, buf: &mut [u8], token: &mut CleanLockToken) -> Result<usize> {

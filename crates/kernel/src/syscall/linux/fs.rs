@@ -289,6 +289,11 @@ fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Op
                 String::new(),
                 fallback_file_rel(abs_path),
             ),
+            Some(DevNode::Random) if rel == "urandom" => (
+                String::from("dev"),
+                String::from(rel),
+                fallback_file_rel(abs_path),
+            ),
             Some(DevNode::Random) => (
                 String::from("rand"),
                 String::new(),
@@ -1225,10 +1230,10 @@ pub(super) fn linux_openat(
     }
 }
 
-pub(super) fn stat_from_description(
+pub(super) fn kstat_from_description(
     desc: &Arc<LockedFileDescription>,
     token: &mut CleanLockToken,
-) -> LinuxResult<Stat> {
+) -> LinuxResult<crate::scheme::KernelStat> {
     let (scheme, number) = {
         let d = desc.read(token.token());
         (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
@@ -1236,17 +1241,21 @@ pub(super) fn stat_from_description(
     scheme.fstat_kernel(number, token).map_err(map_err)
 }
 
-fn write_linux_stat(arch: Arch, st: &Stat, statbuf_ptr: usize) -> LinuxResult {
+pub(super) fn stat_from_description(
+    desc: &Arc<LockedFileDescription>,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Stat> {
+    kstat_from_description(desc, token).map(|k| k.stat)
+}
+
+fn write_linux_stat(arch: Arch, kstat: &crate::scheme::KernelStat, statbuf_ptr: usize) -> LinuxResult {
+    let st = &kstat.stat;
     let blksize = if st.st_blksize == 0 {
         4096
     } else {
         st.st_blksize
     };
-    let rdev = if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
-        st.st_dev
-    } else {
-        0
-    };
+    let rdev = kstat.rdev;
     match arch {
         Arch::X86_64 => {
             let linux_st = x86_64::Stat {
@@ -1312,7 +1321,7 @@ pub(super) fn linux_fstat(
 ) -> LinuxResult {
     let desc = file_description(fd, token).map_err(map_err)?;
     let res =
-        stat_from_description(&desc, token).and_then(|st| write_linux_stat(arch, &st, statbuf_ptr));
+        kstat_from_description(&desc, token).and_then(|st| write_linux_stat(arch, &st, statbuf_ptr));
     release_description(desc, token);
     res
 }
@@ -1322,7 +1331,7 @@ fn stat_at_raw(
     path_ptr: usize,
     flags: u32,
     token: &mut CleanLockToken,
-) -> LinuxResult<Stat> {
+) -> LinuxResult<crate::scheme::KernelStat> {
     let path = read_user_cstr(path_ptr)?;
     if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
@@ -1330,7 +1339,7 @@ fn stat_at_raw(
         }
         let fh = usize::try_from(dirfd_raw).map_err(|_| LinuxErrno::EBADF)?;
         let desc = file_description(FileHandle::from(fh), token).map_err(map_err)?;
-        let res = stat_from_description(&desc, token);
+        let res = kstat_from_description(&desc, token);
         release_description(desc, token);
         return res;
     }
@@ -1340,7 +1349,7 @@ fn stat_at_raw(
         open_flags |= REDOX_O_NOFOLLOW;
     }
     let desc = open_linux_description(dirfd_raw, &path, open_flags, 0, token)?;
-    let res = stat_from_description(&desc, token);
+    let res = kstat_from_description(&desc, token);
     release_description(desc, token);
     res
 }
@@ -1358,8 +1367,8 @@ pub(super) fn linux_newfstatat(
     if flags & !allowed != 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let st = stat_at_raw(dirfd_raw, path_ptr, flags, token)?;
-    write_linux_stat(arch, &st, statbuf_ptr)
+    let kstat = stat_at_raw(dirfd_raw, path_ptr, flags, token)?;
+    write_linux_stat(arch, &kstat, statbuf_ptr)
 }
 
 /// Linux `statx(2)`.
@@ -1376,12 +1385,13 @@ pub(super) fn linux_statx(
     if flags & !allowed != 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let st = stat_at_raw(
+    let kstat = stat_at_raw(
         dirfd_raw,
         path_ptr,
         flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH),
         token,
     )?;
+    let st = &kstat.stat;
     let blksize = if st.st_blksize == 0 {
         4096
     } else {
@@ -1416,16 +1426,8 @@ pub(super) fn linux_statx(
             tv_nsec: st.st_mtime_nsec,
             _reserved: 0,
         },
-        stx_rdev_major: if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
-            (st.st_dev >> 8) as u32
-        } else {
-            0
-        },
-        stx_rdev_minor: if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
-            (st.st_dev & 0xff) as u32
-        } else {
-            0
-        },
+        stx_rdev_major: (kstat.rdev >> 8) as u32,
+        stx_rdev_minor: (kstat.rdev & 0xff) as u32,
         stx_dev_major: (st.st_dev >> 8) as u32,
         stx_dev_minor: (st.st_dev & 0xff) as u32,
         stx_mnt_id: 0,
@@ -1451,7 +1453,7 @@ pub(super) fn linux_faccessat(
     if flags & !allowed != 0 || mode & !(F_OK | R_OK | W_OK | X_OK) != 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let st = stat_at_raw(dirfd_raw, path_ptr, flags & AT_SYMLINK_NOFOLLOW, token)?;
+    let st = stat_at_raw(dirfd_raw, path_ptr, flags & AT_SYMLINK_NOFOLLOW, token)?.stat;
     if mode == F_OK {
         return Ok(0);
     }

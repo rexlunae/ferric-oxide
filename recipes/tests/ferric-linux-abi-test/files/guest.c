@@ -2858,12 +2858,27 @@ void guest_main(uintptr_t *sp) {
 
     /* --- Phase L5: /dev/input/event* (evdev), /dev/dri/card0 (DRM/KMS), st_rdev --- */
     {
-        /* Character device st_rdev reporting (/dev/null == 1:3) */
+        /* Character device st_rdev reporting across stat, fstat, and statx */
         struct linux_stat null_st;
         if (sys4(NR_NEWFSTATAT, -100, (long)"/dev/null", (long)&null_st, 0) != 0 ||
             (null_st.st_mode & 0170000) != 0020000 ||
             null_st.st_rdev != ((1ULL << 8) | 3ULL)) {
             fail(281, "stat(/dev/null) did not report S_IFCHR with st_rdev 1:3");
+        }
+        struct linux_stat zero_st;
+        if (sys4(NR_NEWFSTATAT, -100, (long)"/dev/zero", (long)&zero_st, 0) != 0 ||
+            zero_st.st_rdev != ((1ULL << 8) | 5ULL)) {
+            fail(281, "stat(/dev/zero) did not report st_rdev 1:5");
+        }
+        struct linux_stat rand_st;
+        if (sys4(NR_NEWFSTATAT, -100, (long)"/dev/random", (long)&rand_st, 0) != 0 ||
+            rand_st.st_rdev != ((1ULL << 8) | 8ULL)) {
+            fail(281, "stat(/dev/random) did not report st_rdev 1:8");
+        }
+        struct linux_stat urand_st;
+        if (sys4(NR_NEWFSTATAT, -100, (long)"/dev/urandom", (long)&urand_st, 0) != 0 ||
+            urand_st.st_rdev != ((1ULL << 8) | 9ULL)) {
+            fail(281, "stat(/dev/urandom) did not report st_rdev 1:9");
         }
 
         /* /sys/class/input/event0/dev == "13:64\n" */
@@ -2872,8 +2887,8 @@ void guest_main(uintptr_t *sp) {
             fail(282, "/sys/class/input/event0/dev did not contain 13:64");
         }
 
-        /* /dev/input/event0 evdev stat, EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGBIT,
-         * O_NONBLOCK empty read (-EAGAIN), write injection, ppoll POLLIN, and read */
+        /* /dev/input/event0 evdev stat, statx, EVIOCGVERSION, EVIOCGID, EVIOCGNAME,
+         * EVIOCGBIT, EVIOCSCLOCKID, O_NONBLOCK -EAGAIN, blocking ppoll/read wakeup */
         long ev_rd = sys4(NR_OPENAT, -100, (long)"/dev/input/event0", 04000 | 02000000 /* O_RDONLY|O_NONBLOCK|O_CLOEXEC */, 0);
         long ev_wr = sys4(NR_OPENAT, -100, (long)"/dev/input/event0", 2 | 02000000 /* O_RDWR|O_CLOEXEC */, 0);
         if (ev_rd < 0 || ev_wr < 0) {
@@ -2884,6 +2899,11 @@ void guest_main(uintptr_t *sp) {
             (ev_st.st_mode & 0170000) != 0020000 ||
             ev_st.st_rdev != ((13ULL << 8) | 64ULL)) {
             fail(284, "fstat(/dev/input/event0) did not report S_IFCHR 13:64");
+        }
+        struct linux_statx ev_stx;
+        if (sys5(NR_STATX, -100, (long)"/dev/input/event0", 0, 0x07ff, (long)&ev_stx) != 0 ||
+            ev_stx.stx_rdev_major != 13 || ev_stx.stx_rdev_minor != 64) {
+            fail(284, "statx(/dev/input/event0) did not report rdev 13:64");
         }
         uint32_t ev_ver = 0;
         /* EVIOCGVERSION = _IOR('E', 0x01, 4) = 0x80044501 */
@@ -2910,6 +2930,15 @@ void guest_main(uintptr_t *sp) {
         /* EVIOCGBIT(0, 4) = _IOC(_IOC_READ, 'E', 0x20, 4) = 0x80044520 */
         if (sys3(NR_IOCTL, ev_rd, 0x80044520UL, (long)ev_bits) != 4 || (ev_bits[0] & 0x02) == 0) {
             fail(288, "ioctl(EVIOCGBIT(0)) did not advertise EV_KEY");
+        }
+        /* EVIOCSCLOCKID = _IOW('E', 0xA0, 4) = 0x400445A0 */
+        uint32_t bad_clk = 99;
+        if (sys3(NR_IOCTL, ev_rd, 0x400445A0UL, (long)&bad_clk) != -22 /* -EINVAL */) {
+            fail(288, "EVIOCSCLOCKID accepted invalid clock ID");
+        }
+        uint32_t rt_clk = 0; /* CLOCK_REALTIME */
+        if (sys3(NR_IOCTL, ev_rd, 0x400445A0UL, (long)&rt_clk) != 0) {
+            fail(288, "EVIOCSCLOCKID(CLOCK_REALTIME) failed");
         }
         struct {
             int64_t tv_sec;
@@ -2941,10 +2970,97 @@ void guest_main(uintptr_t *sp) {
             out_ev.type != 1 || out_ev.code != 30 || out_ev.value != 1) {
             fail(292, "read InputEvent from /dev/input/event0 mismatch");
         }
+
+        /* Blocking ppoll + blocking read (without O_NONBLOCK): child enters
+         * wait BEFORE parent injects events, verifying post_fevent wakeup and
+         * deferred blocking reads in devfsd. */
+        int sync_p[2] = {-1, -1};
+        if (sys2(NR_PIPE2, (long)sync_p, 02000000) != 0) {
+            fail(292, "pipe2 for blocking evdev test failed");
+        }
+        long ev_blk = sys4(NR_OPENAT, -100, (long)"/dev/input/event0", 02000000 /* O_RDONLY|O_CLOEXEC (blocking) */, 0);
+        if (ev_blk < 0) {
+            fail(292, "open blocking /dev/input/event0 failed");
+        }
+        long ev_child = sys5(NR_CLONE, 17 /* SIGCHLD */, 0, 0, 0, 0);
+        if (ev_child < 0) {
+            fail(292, "clone for blocking evdev test failed");
+        }
+        if (ev_child == 0) {
+            (void)sys1(NR_CLOSE, sync_p[0]);
+            /* Signal parent we are about to block in ppoll */
+            (void)sys3(NR_WRITE, sync_p[1], (long)"1", 1);
+            struct {
+                int32_t fd;
+                int16_t events;
+                int16_t revents;
+            } bpfd[1] = {{(int32_t)ev_blk, 0x001 /* POLLIN */, 0}};
+            struct {
+                int64_t tv_sec;
+                int64_t tv_nsec;
+            } bto = {2, 0};
+            if (sys5(NR_PPOLL, (long)bpfd, 1, (long)&bto, 0, 8) != 1 ||
+                (bpfd[0].revents & 0x001) == 0) {
+                sys1(NR_EXIT_GROUP, 11);
+            }
+            struct {
+                int64_t tv_sec;
+                int64_t tv_usec;
+                uint16_t type;
+                uint16_t code;
+                int32_t value;
+            } bev = {0, 0, 0, 0, 0};
+            if (sys3(NR_READ, ev_blk, (long)&bev, sizeof(bev)) != (long)sizeof(bev) ||
+                bev.code != 31) {
+                sys1(NR_EXIT_GROUP, 12);
+            }
+            /* Signal parent we are about to block directly in read() */
+            (void)sys3(NR_WRITE, sync_p[1], (long)"2", 1);
+            if (sys3(NR_READ, ev_blk, (long)&bev, sizeof(bev)) != (long)sizeof(bev) ||
+                bev.code != 32) {
+                sys1(NR_EXIT_GROUP, 13);
+            }
+            sys1(NR_EXIT_GROUP, 0);
+        }
+        (void)sys1(NR_CLOSE, sync_p[1]);
+        char sync_b = 0;
+        if (sys3(NR_READ, sync_p[0], (long)&sync_b, 1) != 1 || sync_b != '1') {
+            fail(292, "blocking evdev sync 1 failed");
+        }
+        struct {
+            int64_t tv_sec;
+            int64_t tv_usec;
+            uint16_t type;
+            uint16_t code;
+            int32_t value;
+        } ev_sleep_req = {0, 0, 1, 31, 1};
+        struct {
+            int64_t tv_sec;
+            int64_t tv_nsec;
+        } short_nap = {0, 20000000L /* 20ms */};
+        (void)sys5(NR_PPOLL, 0, 0, (long)&short_nap, 0, 8);
+        if (sys3(NR_WRITE, ev_wr, (long)&ev_sleep_req, sizeof(ev_sleep_req)) != (long)sizeof(ev_sleep_req)) {
+            fail(292, "parent evdev write 1 failed");
+        }
+        if (sys3(NR_READ, sync_p[0], (long)&sync_b, 1) != 1 || sync_b != '2') {
+            fail(292, "blocking evdev sync 2 failed");
+        }
+        (void)sys5(NR_PPOLL, 0, 0, (long)&short_nap, 0, 8);
+        ev_sleep_req.code = 32;
+        if (sys3(NR_WRITE, ev_wr, (long)&ev_sleep_req, sizeof(ev_sleep_req)) != (long)sizeof(ev_sleep_req)) {
+            fail(292, "parent evdev write 2 failed");
+        }
+        int ev_wstatus = 0;
+        if (sys4(NR_WAIT4, ev_child, (long)&ev_wstatus, 0, 0) != ev_child ||
+            ((ev_wstatus >> 8) & 0xff) != 0) {
+            fail(292, "blocking evdev child ppoll/read test failed");
+        }
+        (void)sys1(NR_CLOSE, sync_p[0]);
+        (void)sys1(NR_CLOSE, ev_blk);
         (void)sys1(NR_CLOSE, ev_rd);
         (void)sys1(NR_CLOSE, ev_wr);
 
-        /* /dev/dri/card0 DRM/KMS ioctl + dumb buffer mmap (runs whenever a display driver is active) */
+        /* /dev/dri/card0 DRM/KMS ioctl + dumb buffer mmap + page flip (runs whenever a display driver is active) */
         long drm_fd = sys4(NR_OPENAT, -100, (long)"/dev/dri/card0", 2 | 02000000 /* O_RDWR|O_CLOEXEC */, 0);
         if (drm_fd >= 0) {
             struct linux_stat drm_st;
@@ -2952,6 +3068,11 @@ void guest_main(uintptr_t *sp) {
                 (drm_st.st_mode & 0170000) != 0020000 ||
                 (drm_st.st_rdev >> 8) != 226ULL) {
                 fail(293, "fstat(/dev/dri/card0) did not report S_IFCHR major 226");
+            }
+            /* Unsupported DRM ioctl (MODE_SET_PROPERTY 0xAB) must return -EOPNOTSUPP (-95) */
+            uint8_t dummy_prop[16] = {0};
+            if (sys3(NR_IOCTL, drm_fd, 0xC01064ABUL, (long)dummy_prop) != -95 /* -EOPNOTSUPP */) {
+                fail(293, "unimplemented DRM_IOCTL_MODE_SET_PROPERTY did not return -EOPNOTSUPP");
             }
             char drm_name[32] = {0};
             char drm_date[32] = {0};
@@ -3014,6 +3135,70 @@ void guest_main(uintptr_t *sp) {
             fb_px[0] = 0x00FF5500u;
             if (fb_px[0] != 0x00FF5500u) {
                 fail(299, "DRM dumb buffer write/readback failed");
+            }
+            /* Query KMS resources and exercise MODE_ADDFB + MODE_PAGE_FLIP + flip event read */
+            uint32_t fb_ids[8] = {0}, crtc_ids[8] = {0}, conn_ids[8] = {0}, enc_ids[8] = {0};
+            struct {
+                uint64_t fb_id_ptr;
+                uint64_t crtc_id_ptr;
+                uint64_t connector_id_ptr;
+                uint64_t encoder_id_ptr;
+                uint32_t count_fbs;
+                uint32_t count_crtcs;
+                uint32_t count_connectors;
+                uint32_t count_encoders;
+                uint32_t min_width;
+                uint32_t max_width;
+                uint32_t min_height;
+                uint32_t max_height;
+            } cres = {
+                (uint64_t)(uintptr_t)fb_ids,
+                (uint64_t)(uintptr_t)crtc_ids,
+                (uint64_t)(uintptr_t)conn_ids,
+                (uint64_t)(uintptr_t)enc_ids,
+                8, 8, 8, 8, 0, 0, 0, 0
+            };
+            /* DRM_IOCTL_MODE_GETRESOURCES = _IOWR('d', 0xA0, 64) = 0xC04064A0 */
+            if (sys3(NR_IOCTL, drm_fd, 0xC04064A0UL, (long)&cres) == 0 && cres.count_crtcs > 0) {
+                struct {
+                    uint32_t fb_id;
+                    uint32_t width;
+                    uint32_t height;
+                    uint32_t pitch;
+                    uint32_t bpp;
+                    uint32_t depth;
+                    uint32_t handle;
+                } addfb = {0, 64, 64, cdumb.pitch, 32, 24, cdumb.handle};
+                /* DRM_IOCTL_MODE_ADDFB = _IOWR('d', 0xAE, 28) = 0xC01C64AE */
+                if (sys3(NR_IOCTL, drm_fd, 0xC01C64AEUL, (long)&addfb) == 0 && addfb.fb_id != 0) {
+                    struct {
+                        uint32_t crtc_id;
+                        uint32_t fb_id;
+                        uint32_t flags;
+                        uint32_t reserved;
+                        uint64_t user_data;
+                    } flip = {crtc_ids[0], addfb.fb_id, 1 /* DRM_MODE_PAGE_FLIP_EVENT */, 0, 0x1122334455667788ULL};
+                    /* DRM_IOCTL_MODE_PAGE_FLIP = _IOWR('d', 0xB0, 24) = 0xC01864B0 */
+                    if (sys3(NR_IOCTL, drm_fd, 0xC01864B0UL, (long)&flip) != 0) {
+                        fail(299, "DRM_IOCTL_MODE_PAGE_FLIP failed");
+                    }
+                    struct {
+                        uint32_t type;
+                        uint32_t length;
+                        uint64_t user_data;
+                        uint32_t tv_sec;
+                        uint32_t tv_usec;
+                        uint32_t sequence;
+                        uint32_t crtc_id;
+                    } vbl = {0, 0, 0, 0, 0, 0, 0};
+                    if (sys3(NR_READ, drm_fd, (long)&vbl, sizeof(vbl)) != (long)sizeof(vbl) ||
+                        vbl.type != 2 /* DRM_EVENT_FLIP_COMPLETE */ ||
+                        vbl.user_data != 0x1122334455667788ULL) {
+                        fail(299, "DRM_EVENT_FLIP_COMPLETE readback failed");
+                    }
+                    uint32_t rm_id = addfb.fb_id;
+                    (void)sys3(NR_IOCTL, drm_fd, 0xC00464AFUL, (long)&rm_id);
+                }
             }
             (void)sys2(NR_MUNMAP, (long)fb_px, (long)cdumb.size);
             uint32_t ddumb_handle = cdumb.handle;

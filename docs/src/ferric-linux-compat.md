@@ -288,16 +288,20 @@ rules.
     is disabled) plus Linux normal exit-code and fatal-signal reaping in
     `procmgr`.
     - Graphics & input device endpoints (`crates/linux-abi/src/drm_evdev.rs`,
-      `driver-graphics`, `userspace/linuxfs`): Linux character device `st_rdev`
-      (`major:minor`) reporting in `stat`/`fstat`/`statx`; `/dev/dri/card0`
-      exposing active `display.*` VT handles (`S_IFCHR`, major 226) with
-      in-kernel DRM/KMS `ioctl` translation (`VERSION`, `GET_CAP`,
-      `SET_CLIENT_CAP`, `MODE_GETRESOURCES`, CRTC/connector/encoder/plane/
-      property/FB/dumb-buffer ioctls, and zero-copy dumb-buffer `mmap`);
-      `/dev/input/event0` (keyboard, `13:64`) and `/dev/input/event1` (pointer,
-      `13:65`) `evdev` character devices with `EVIOC*` ioctls, 24-byte
-      `input_event` queues, and `poll`/`epoll` readiness; and matching
-      `/sys/class/{drm,input}/*/dev` and `uevent` metadata.
+      `driver-graphics`, `userspace/linuxfs`, `zerod`, `randd`): separate
+      kernel-trusted `st_dev` and character-device `rdev` (`KernelStat`)
+      reporting `st_rdev` (`major:minor`) in `stat`/`fstat`/`statx` across
+      `/dev/{null,zero,full,random,urandom,input/*,dri/*}`; consistent
+      multi-card `/dev/dri/cardN` and `/sys/class/drm/cardN/{dev,uevent}`
+      enumeration backed by the Linux seat VT from `inputd` with in-kernel
+      DRM/KMS `ioctl` translation (31 implemented commands including
+      `MODE_PAGE_FLIP` with `DRM_EVENT_FLIP_COMPLETE`, `MODE_GETGAMMA`, CRTC/
+      connector/encoder/plane/property/FB/dumb-buffer ioctls, and zero-copy
+      dumb-buffer `mmap`); `/dev/input/event0` (keyboard, `13:64`) and
+      `/dev/input/event1` (pointer, `13:65`) `evdev` character devices wired to
+      live `/scheme/input/consumer` events with `EVIOC*` ioctls, per-client
+      `EVIOCSCLOCKID` timestamps, deferred blocking `read(2)`, and
+      `Response::post_fevent` `poll`/`epoll` wakeups.
   - `recipes/tests/ferric-linux-abi-test` &
     `scripts/ferric-ci/test-linux-abi-parity.sh`: end-to-end KVM smoke test
     executing freestanding static and `PT_INTERP` dynamic Linux ELF64 binaries

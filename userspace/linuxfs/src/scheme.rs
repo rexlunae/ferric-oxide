@@ -5,13 +5,15 @@
 //! and to `ferric_ready` (`FERRIC_READY=stdout`), and dispatches synchronous
 //! scheme requests until the socket closes.
 
+use std::collections::VecDeque;
+
 use ferric_abi::new_fd::APPENDS;
-use redox_scheme::scheme::{SchemeState, SchemeSync, register_sync_scheme};
+use redox_scheme::scheme::{Op, SchemeResponse, SchemeState, SchemeSync, register_sync_scheme};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
-use syscall::data::{Stat, StatVfs};
+use syscall::data::{Event, Stat, StatVfs};
 use syscall::dirent::{DirEntry, DirentBuf};
-use syscall::error::{EINVAL, EOPNOTSUPP};
-use syscall::flag::{EventFlags, MapFlags, MunmapFlags};
+use syscall::error::{EAGAIN, EBADF, ECANCELED, EINTR, EINVAL, EOPNOTSUPP, EWOULDBLOCK};
+use syscall::flag::{EVENT_READ, EventFlags, MapFlags, MunmapFlags};
 use syscall::schemev2::NewFdFlags;
 use thiserror::Error;
 
@@ -247,15 +249,84 @@ fn notify_ready() -> Result<(), ServeError> {
     Ok(())
 }
 
+fn op_target_fd(op: &Op) -> Option<usize> {
+    match op {
+        Op::Read(r) => Some(r.fd),
+        Op::Write(w) => Some(w.fd),
+        Op::Call(c) | Op::StdFsCall(c) => Some(c.fd()),
+        Op::Fevent { fd, .. } => Some(*fd),
+        _ => None,
+    }
+}
+
+fn dispatch_op<F: VirtualFs>(
+    caller: CallerCtx,
+    mut op: Op,
+    adapter: &mut Adapter<F>,
+    state: &mut SchemeState,
+    pending_ops: &mut Vec<(CallerCtx, Op)>,
+    responses: &mut VecDeque<Response>,
+) {
+    let resp = match op.handle_sync_dont_consume(&caller, adapter, state) {
+        SchemeResponse::Opened(Err(syscall::Error { errno: EWOULDBLOCK }))
+        | SchemeResponse::Regular(Err(syscall::Error { errno: EWOULDBLOCK }))
+            if !op.is_explicitly_nonblock() =>
+        {
+            pending_ops.push((caller, op));
+            return;
+        }
+        SchemeResponse::Regular(r) => Response::new(r, op),
+        SchemeResponse::RegularAndNotifyOnDetach(status) => {
+            Response::new_notify_on_detach(status, op)
+        }
+        SchemeResponse::Opened(o) => Response::open_dup_like(o, op),
+    };
+    responses.push_back(resp);
+}
+
+fn retry_pending_ops<F: VirtualFs>(
+    adapter: &mut Adapter<F>,
+    state: &mut SchemeState,
+    pending_ops: &mut Vec<(CallerCtx, Op)>,
+    responses: &mut VecDeque<Response>,
+) {
+    if pending_ops.is_empty() {
+        return;
+    }
+    let queued = std::mem::take(pending_ops);
+    for (caller, op) in queued {
+        dispatch_op(caller, op, adapter, state, pending_ops, responses);
+    }
+}
+
+fn register_event_fd(event_fd: usize, watch_fd: usize, token: usize) -> Result<(), ServeError> {
+    let ev = Event {
+        id: watch_fd,
+        flags: EVENT_READ,
+        data: token,
+    };
+    libredox::call::write(event_fd, &ev)
+        .map(|_| ())
+        .map_err(|e| ServeError::Request(syscall::Error::new(e.errno())))
+}
+
 /// Registers `fs` under `scheme_name`, notifies `init` / `ferric-ready`, and
 /// serves requests until the scheme socket closes.
+///
+/// Uses a non-blocking scheme socket multiplexed through `/scheme/event` so
+/// external event sources (such as `/scheme/input/consumer`), deferred blocking
+/// reads, request cancellations, and `Response::post_fevent` readiness wakeups
+/// all progress without deadlocking the daemon.
 ///
 /// # Errors
 ///
 /// Returns [`ServeError`] if socket creation, scheme registration, readiness
 /// notification, or request processing fails.
 pub fn serve_forever<F: VirtualFs>(fs: F, scheme_name: &str) -> Result<(), ServeError> {
-    let socket = Socket::create().map_err(ServeError::Socket)?;
+    const TOKEN_SOCKET: usize = 1;
+    const TOKEN_EXTERNAL: usize = 2;
+
+    let socket = Socket::nonblock().map_err(ServeError::Socket)?;
     let mut adapter = Adapter {
         fs,
         mounted: format!("/scheme/{scheme_name}"),
@@ -268,31 +339,119 @@ pub fn serve_forever<F: VirtualFs>(fs: F, scheme_name: &str) -> Result<(), Serve
     })?;
     notify_ready()?;
 
+    let event_queue = libredox::Fd::open(
+        "/scheme/event",
+        libredox::flag::O_RDWR | libredox::flag::O_CLOEXEC,
+        0,
+    )
+    .map_err(|e| ServeError::Socket(syscall::Error::new(e.errno())))?;
+    register_event_fd(event_queue.raw(), socket.inner().raw(), TOKEN_SOCKET)?;
+
+    let mut watched_ext_fd: Option<usize> = None;
+    if let Some(ext_fd) = adapter.fs.external_event_fd()
+        && register_event_fd(event_queue.raw(), ext_fd, TOKEN_EXTERNAL).is_ok()
+    {
+        watched_ext_fd = Some(ext_fd);
+    }
+
     let mut state = SchemeState::new();
+    let mut pending_ops: Vec<(CallerCtx, Op)> = Vec::new();
+    let mut responses: VecDeque<Response> = VecDeque::new();
+
     loop {
-        let Some(request) = socket
-            .next_request(SignalBehavior::Restart)
-            .map_err(ServeError::Request)?
-        else {
-            return Ok(());
-        };
-        let response = match request.kind() {
-            RequestKind::Call(call) => call.handle_sync(&mut adapter, &mut state),
-            RequestKind::SendFd(sendfd) => {
-                Response::new(Err(syscall::Error::new(EOPNOTSUPP)), sendfd)
+        // 1. Drain any pending external events (for example from `inputd`).
+        adapter.fs.poll_external_events();
+
+        // 2. Drain all currently queued non-blocking scheme requests.
+        loop {
+            let next = match socket.next_request(SignalBehavior::Restart) {
+                Ok(Some(req)) => req,
+                Ok(None) => return Ok(()),
+                Err(syscall::Error {
+                    errno: EAGAIN | EINTR,
+                }) => break,
+                Err(err) => return Err(ServeError::Request(err)),
+            };
+            match next.kind() {
+                RequestKind::Call(call) => {
+                    let caller = call.caller();
+                    match call.op() {
+                        Ok(op) => dispatch_op(
+                            caller,
+                            op,
+                            &mut adapter,
+                            &mut state,
+                            &mut pending_ops,
+                            &mut responses,
+                        ),
+                        Err(call) => responses.push_back(Response::err(EOPNOTSUPP, call)),
+                    }
+                }
+                RequestKind::Cancellation(cancel) => {
+                    if let Some(pos) = pending_ops.iter().position(|(c, _)| c.id == cancel.id) {
+                        let (_caller, op) = pending_ops.swap_remove(pos);
+                        responses.push_back(Response::err(ECANCELED, op));
+                    }
+                }
+                RequestKind::SendFd(sendfd) => {
+                    responses
+                        .push_back(Response::new(Err(syscall::Error::new(EOPNOTSUPP)), sendfd));
+                }
+                RequestKind::OnClose { id } => {
+                    adapter.fs.close(id);
+                    state.on_close(id);
+                    let mut idx = 0usize;
+                    while idx < pending_ops.len() {
+                        if op_target_fd(&pending_ops[idx].1) == Some(id) {
+                            let (_caller, op) = pending_ops.swap_remove(idx);
+                            responses.push_back(Response::err(EBADF, op));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                _ => {}
             }
-            RequestKind::OnClose { id } => {
-                adapter.fs.close(id);
-                state.on_close(id);
-                continue;
-            }
-            _ => continue,
-        };
-        if !socket
-            .write_response(response, SignalBehavior::Restart)
-            .map_err(ServeError::Request)?
+        }
+
+        // 3. Dynamically watch an external event fd if opened lazily (for
+        //    example when `inputd` registers after `devfsd` starts).
+        if let Some(ext_fd) = adapter.fs.external_event_fd()
+            && watched_ext_fd != Some(ext_fd)
+            && register_event_fd(event_queue.raw(), ext_fd, TOKEN_EXTERNAL).is_ok()
         {
-            return Ok(());
+            watched_ext_fd = Some(ext_fd);
+            adapter.fs.poll_external_events();
+        }
+
+        // 4. Retry deferred blocking operations (e.g. blocking evdev reads)
+        //    and publish `EVENT_READ` readiness notifications to wake pollers.
+        retry_pending_ops(&mut adapter, &mut state, &mut pending_ops, &mut responses);
+        for id in adapter.fs.drain_readable_notifications() {
+            responses.push_back(Response::post_fevent(id, EVENT_READ.bits()));
+        }
+
+        // 5. Flush all queued responses.
+        while !responses.is_empty() {
+            match socket.write_responses(&mut responses, SignalBehavior::Restart) {
+                Ok(()) => {}
+                Err(syscall::Error {
+                    errno: EAGAIN | EINTR,
+                }) => break,
+                Err(err) => return Err(ServeError::Request(err)),
+            }
+        }
+
+        // 6. Sleep on `/scheme/event` until the scheme socket or external input
+        //    source has new data.
+        let mut ev = Event::default();
+        loop {
+            match libredox::call::read(event_queue.raw(), &mut ev) {
+                Ok(0) => return Ok(()),
+                Ok(_) => break,
+                Err(err) if err.errno() == EINTR => continue,
+                Err(err) => return Err(ServeError::Request(syscall::Error::new(err.errno()))),
+            }
         }
     }
 }

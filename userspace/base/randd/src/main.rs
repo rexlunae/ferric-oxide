@@ -260,6 +260,7 @@ impl SchemeSync for RandScheme {
     }
 
     fn fstat(&mut self, _file: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+        stat.st_dev = (1 << 8) | 8;
         stat.st_mode = 0o644 | MODE_CHR;
         stat.st_uid = 0;
         stat.st_gid = 0;

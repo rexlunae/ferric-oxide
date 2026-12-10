@@ -6,6 +6,8 @@
 //! store with POSIX permission and sticky-bit unlink enforcement.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ferric_linux_abi::drm_evdev::{evdev, ioc};
 use syscall::data::{Stat, StatVfs};
@@ -36,7 +38,20 @@ impl Default for AlignedPage {
     }
 }
 
-/// Host/Redox backend supplying randomness and PTY enumeration to [`DevFs`].
+/// Linux `CLOCK_REALTIME` ID accepted by `EVIOCSCLOCKID`.
+pub const EVDEV_CLOCK_REALTIME: u32 = 0;
+/// Linux `CLOCK_MONOTONIC` ID accepted by `EVIOCSCLOCKID`.
+pub const EVDEV_CLOCK_MONOTONIC: u32 = 1;
+/// Linux `CLOCK_BOOTTIME` ID accepted by `EVIOCSCLOCKID`.
+pub const EVDEV_CLOCK_BOOTTIME: u32 = 7;
+
+fn monotonic_process_epoch() -> Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Host/Redox backend supplying randomness, PTY enumeration, DRM card targets,
+/// clock timestamps, and live native input events to [`DevFs`].
 pub trait DevBackend {
     /// Fills `buf` with cryptographically strong random bytes (`/dev/random`,
     /// `/dev/urandom`).
@@ -49,11 +64,47 @@ pub trait DevBackend {
     /// Lists active slave PTY entry names under `/dev/pts`.
     fn list_pts(&mut self) -> Vec<String>;
 
-    /// Returns the live DRM VT handle path (for example
-    /// `"/scheme/display.virtio-gpu/1"` or `"/scheme/display.vesa/1"`) for
-    /// `/dev/dri/card0`, or `None` when no display driver is active.
-    fn drm_card_target(&mut self) -> Option<String> {
+    /// Returns the ordered list of live DRM VT handle paths (for example
+    /// `["/scheme/display.virtio-gpu/2", "/scheme/display.vesa/2"]`) exposed as
+    /// `/dev/dri/card0`, `/dev/dri/card1`, ..., matching
+    /// [`crate::enumerate_drm_cards`].
+    fn drm_card_targets(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Hook invoked when a non-`O_STAT` open targets `/dev/dri/card<card_index>`
+    /// so the backend can activate the Linux seat VT when appropriate.
+    fn on_drm_open(&mut self, _card_index: usize) {}
+
+    /// Optional external event file descriptor (e.g. `/scheme/input/consumer`)
+    /// to watch for `EVENT_READ` in the scheme event loop.
+    fn external_event_fd(&mut self) -> Option<usize> {
         None
+    }
+
+    /// Drains any pending native input events (for example from
+    /// `/scheme/input/consumer`) translated into Linux [`evdev::InputEvent`]
+    /// batches grouped by target [`EvdevDevice`].
+    fn drain_input_events(&mut self) -> Vec<(EvdevDevice, Vec<evdev::InputEvent>)> {
+        Vec::new()
+    }
+
+    /// Returns `(tv_sec, tv_usec)` for a supported Linux evdev clock ID
+    /// ([`EVDEV_CLOCK_REALTIME`], [`EVDEV_CLOCK_MONOTONIC`], or
+    /// [`EVDEV_CLOCK_BOOTTIME`]).
+    fn clock_time(&self, clock_id: u32) -> (i64, i64) {
+        match clock_id {
+            EVDEV_CLOCK_REALTIME => {
+                let d = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                (d.as_secs() as i64, i64::from(d.subsec_micros()))
+            }
+            _ => {
+                let d = monotonic_process_epoch().elapsed();
+                (d.as_secs() as i64, i64::from(d.subsec_micros()))
+            }
+        }
     }
 }
 
@@ -63,8 +114,16 @@ pub struct MockDevBackend {
     counter: u8,
     /// Synthetic PTY slave names listed in `/dev/pts`.
     pub pts_entries: Vec<String>,
-    /// Optional synthetic DRM target path exposed at `/dev/dri/card0`.
-    pub drm_target: Option<String>,
+    /// Synthetic DRM target paths exposed at `/dev/dri/card0..N`.
+    pub drm_targets: Vec<String>,
+    /// Queued synthetic native input batches returned by `drain_input_events`.
+    pub pending_inputs: Vec<(EvdevDevice, Vec<evdev::InputEvent>)>,
+    /// Synthetic `(tv_sec, tv_usec)` returned for `CLOCK_REALTIME`.
+    pub realtime_clock: (i64, i64),
+    /// Synthetic `(tv_sec, tv_usec)` returned for `CLOCK_MONOTONIC` / `CLOCK_BOOTTIME`.
+    pub monotonic_clock: (i64, i64),
+    /// Records card indices opened via `on_drm_open`.
+    pub opened_drm_cards: Vec<usize>,
 }
 
 impl Default for MockDevBackend {
@@ -72,7 +131,11 @@ impl Default for MockDevBackend {
         Self {
             counter: 0x42,
             pts_entries: vec![String::from("0"), String::from("1")],
-            drm_target: Some(String::from("/scheme/display.virtio-gpu/1")),
+            drm_targets: vec![String::from("/scheme/display.virtio-gpu/2")],
+            pending_inputs: Vec::new(),
+            realtime_clock: (1_700_000_000, 123_456),
+            monotonic_clock: (42, 654_321),
+            opened_drm_cards: Vec::new(),
         }
     }
 }
@@ -90,8 +153,23 @@ impl DevBackend for MockDevBackend {
         self.pts_entries.clone()
     }
 
-    fn drm_card_target(&mut self) -> Option<String> {
-        self.drm_target.clone()
+    fn drm_card_targets(&mut self) -> Vec<String> {
+        self.drm_targets.clone()
+    }
+
+    fn on_drm_open(&mut self, card_index: usize) {
+        self.opened_drm_cards.push(card_index);
+    }
+
+    fn drain_input_events(&mut self) -> Vec<(EvdevDevice, Vec<evdev::InputEvent>)> {
+        std::mem::take(&mut self.pending_inputs)
+    }
+
+    fn clock_time(&self, clock_id: u32) -> (i64, i64) {
+        match clock_id {
+            EVDEV_CLOCK_REALTIME => self.realtime_clock,
+            _ => self.monotonic_clock,
+        }
     }
 }
 
@@ -173,10 +251,204 @@ impl ShmInode {
     }
 }
 
+/// Virtual Linux evdev input device served under `/dev/input/event*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvdevDevice {
+pub enum EvdevDevice {
+    /// Virtual keyboard device (`/dev/input/event0`, major 13, minor 64).
     Keyboard,
+    /// Virtual pointer device (`/dev/input/event1`, major 13, minor 65).
     Pointer,
+}
+
+/// Stateful translator converting 24-byte Redox `orbclient::Event` packets
+/// read from `/scheme/input/consumer` into Linux [`evdev::InputEvent`] batches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OrbInputTranslator {
+    button_mask: u8,
+}
+
+impl OrbInputTranslator {
+    /// Size of one raw `orbclient::Event` record (`code: i64, a: i64, b: i64`).
+    pub const ORB_EVENT_SIZE: usize = 24;
+
+    /// Translates one raw 24-byte `orbclient::Event` into zero or more Linux
+    /// evdev events for either [`EvdevDevice::Keyboard`] or
+    /// [`EvdevDevice::Pointer`].
+    #[must_use]
+    pub fn translate_bytes(
+        &mut self,
+        raw: &[u8; Self::ORB_EVENT_SIZE],
+    ) -> Option<(EvdevDevice, Vec<evdev::InputEvent>)> {
+        let code = i64::from_ne_bytes(raw[0..8].try_into().ok()?);
+        let a = i64::from_ne_bytes(raw[8..16].try_into().ok()?);
+        let b = i64::from_ne_bytes(raw[16..24].try_into().ok()?);
+        self.translate(code, a, b)
+    }
+
+    /// Translates decoded `(code, a, b)` fields of an `orbclient::Event`.
+    #[must_use]
+    pub fn translate(
+        &mut self,
+        code: i64,
+        a: i64,
+        b: i64,
+    ) -> Option<(EvdevDevice, Vec<evdev::InputEvent>)> {
+        const ORB_EVENT_KEY: i64 = 1;
+        const ORB_EVENT_MOUSE: i64 = 2;
+        const ORB_EVENT_BUTTON: i64 = 3;
+        const ORB_EVENT_SCROLL: i64 = 4;
+        const ORB_EVENT_MOUSE_RELATIVE: i64 = 11;
+
+        let syn = evdev::InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: evdev::EV_SYN,
+            code: evdev::SYN_REPORT,
+            value: 0,
+        };
+
+        match code {
+            ORB_EVENT_KEY => {
+                let scancode = (b & 0xff) as u8;
+                let pressed = (b & 0x100) != 0;
+                let linux_key = map_orb_scancode_to_linux_key(scancode)?;
+                Some((
+                    EvdevDevice::Keyboard,
+                    vec![
+                        evdev::InputEvent {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                            type_: evdev::EV_KEY,
+                            code: linux_key,
+                            value: i32::from(pressed),
+                        },
+                        syn,
+                    ],
+                ))
+            }
+            ORB_EVENT_MOUSE => {
+                let x = a as i32;
+                let y = b as i32;
+                Some((
+                    EvdevDevice::Pointer,
+                    vec![
+                        evdev::InputEvent {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                            type_: evdev::EV_ABS,
+                            code: evdev::ABS_X,
+                            value: x,
+                        },
+                        evdev::InputEvent {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                            type_: evdev::EV_ABS,
+                            code: evdev::ABS_Y,
+                            value: y,
+                        },
+                        syn,
+                    ],
+                ))
+            }
+            ORB_EVENT_MOUSE_RELATIVE => {
+                let dx = a as i32;
+                let dy = b as i32;
+                if dx == 0 && dy == 0 {
+                    return None;
+                }
+                let mut evs = Vec::with_capacity(3);
+                if dx != 0 {
+                    evs.push(evdev::InputEvent {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        type_: evdev::EV_REL,
+                        code: evdev::REL_X,
+                        value: dx,
+                    });
+                }
+                if dy != 0 {
+                    evs.push(evdev::InputEvent {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        type_: evdev::EV_REL,
+                        code: evdev::REL_Y,
+                        value: dy,
+                    });
+                }
+                evs.push(syn);
+                Some((EvdevDevice::Pointer, evs))
+            }
+            ORB_EVENT_BUTTON => {
+                let next_mask = (a & 0x07) as u8;
+                let diff = self.button_mask ^ next_mask;
+                self.button_mask = next_mask;
+                if diff == 0 {
+                    return None;
+                }
+                let mut evs = Vec::with_capacity(4);
+                for (bit, btn) in [
+                    (0x01u8, evdev::BTN_LEFT),
+                    (0x02u8, evdev::BTN_MIDDLE),
+                    (0x04u8, evdev::BTN_RIGHT),
+                ] {
+                    if (diff & bit) != 0 {
+                        evs.push(evdev::InputEvent {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                            type_: evdev::EV_KEY,
+                            code: btn,
+                            value: i32::from((next_mask & bit) != 0),
+                        });
+                    }
+                }
+                evs.push(syn);
+                Some((EvdevDevice::Pointer, evs))
+            }
+            ORB_EVENT_SCROLL => {
+                let sx = a as i32;
+                let sy = b as i32;
+                if sx == 0 && sy == 0 {
+                    return None;
+                }
+                let mut evs = Vec::with_capacity(3);
+                if sy != 0 {
+                    evs.push(evdev::InputEvent {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        type_: evdev::EV_REL,
+                        code: evdev::REL_WHEEL,
+                        value: sy,
+                    });
+                }
+                if sx != 0 {
+                    evs.push(evdev::InputEvent {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                        type_: evdev::EV_REL,
+                        code: evdev::REL_HWHEEL,
+                        value: sx,
+                    });
+                }
+                evs.push(syn);
+                Some((EvdevDevice::Pointer, evs))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Maps an XT/PS2 Set 1 scancode produced by Redox `inputd` to a Linux
+/// `input-event-codes.h` `KEY_*` keycode.
+fn map_orb_scancode_to_linux_key(scancode: u8) -> Option<u16> {
+    match scancode {
+        0 => None,
+        0x01..=0x58 => Some(u16::from(scancode)),
+        0x5B => Some(125), // KEY_LEFTMETA
+        0x5C => Some(126), // KEY_RIGHTMETA
+        0x5D => Some(127), // KEY_COMPOSE
+        0x64 => Some(97),  // KEY_RIGHTCTRL / AltGr
+        other => Some(u16::from(other)),
+    }
 }
 
 impl EvdevDevice {
@@ -250,6 +522,7 @@ pub struct DevFs<B: DevBackend> {
     next_shm_inode: u64,
     shm_allocated_bytes: usize,
     shm_total_cap: usize,
+    readable_notifications: Vec<HandleId>,
 }
 
 impl<B: DevBackend> DevFs<B> {
@@ -270,6 +543,7 @@ impl<B: DevBackend> DevFs<B> {
             next_shm_inode: 1,
             shm_allocated_bytes: 0,
             shm_total_cap,
+            readable_notifications: Vec::new(),
         }
     }
 
@@ -578,19 +852,47 @@ impl<B: DevBackend> DevFs<B> {
     }
 
     fn push_evdev_events(&mut self, device: EvdevDevice, events: &[evdev::InputEvent]) {
-        for handle in self.handles.values_mut() {
+        if events.is_empty() {
+            return;
+        }
+        let has_grabber = self.handles.values_mut().any(|h| {
+            matches!(
+                h.kind,
+                DevHandleKind::Evdev {
+                    device: h_dev,
+                    grabbed: true,
+                    ..
+                } if h_dev == device
+            )
+        });
+        let backend = &self.backend;
+        for (&id, handle) in self.handles.iter_mut() {
             if let DevHandleKind::Evdev {
                 device: h_dev,
+                readable,
+                grabbed,
+                clock_id,
                 ref mut queue,
                 ..
             } = handle.kind
                 && h_dev == device
+                && readable
+                && (!has_grabber || grabbed)
             {
+                let (tv_sec, tv_usec) = backend.clock_time(clock_id);
                 for &ev in events {
                     if queue.len() >= EVDEV_MAX_QUEUE_LEN {
                         let _ = queue.pop_front();
                     }
-                    queue.push_back(ev);
+                    let stamped = evdev::InputEvent {
+                        tv_sec,
+                        tv_usec,
+                        ..ev
+                    };
+                    queue.push_back(stamped);
+                }
+                if !self.readable_notifications.contains(&id) {
+                    self.readable_notifications.push(id);
                 }
             }
         }
@@ -703,10 +1005,13 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             ["shm", name] => self.open_shm_file(name, flags, path, caller),
             ["dri"] => {
                 check_readonly_open_flags(NodeKind::Directory, flags, path)?;
-                let mut entries = Vec::new();
-                if self.backend.drm_card_target().is_some() {
-                    entries.push(dir_rec("/dri/card0", "card0", NodeKind::Symlink));
-                }
+                let targets = self.backend.drm_card_targets();
+                let entries = (0..targets.len())
+                    .map(|idx| {
+                        let name = format!("card{idx}");
+                        dir_rec(&format!("/dri/{name}"), &name, NodeKind::Symlink)
+                    })
+                    .collect();
                 Ok(self.insert_handle(
                     String::from("/dri"),
                     DevHandleKind::Directory(entries),
@@ -715,9 +1020,17 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                     0o755,
                 ))
             }
-            ["dri", "card0"] => {
-                let target = self.backend.drm_card_target().ok_or(FsError::NotFound)?;
-                self.open_symlink("/dri/card0", target, flags, path)
+            ["dri", card_name] => {
+                let idx = card_name
+                    .strip_prefix("card")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or(FsError::NotFound)?;
+                let targets = self.backend.drm_card_targets();
+                let target = targets.get(idx).cloned().ok_or(FsError::NotFound)?;
+                if (flags & O_STAT) == 0 && (flags & O_NOFOLLOW) == 0 {
+                    self.backend.on_drm_open(idx);
+                }
+                self.open_symlink(&format!("/dri/{card_name}"), target, flags, path)
             }
             ["input"] => {
                 check_readonly_open_flags(NodeKind::Directory, flags, path)?;
@@ -977,6 +1290,7 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                         evdev::set_bit(payload, usize::from(evdev::EV_KEY));
                         if device == EvdevDevice::Pointer {
                             evdev::set_bit(payload, usize::from(evdev::EV_REL));
+                            evdev::set_bit(payload, usize::from(evdev::EV_ABS));
                         }
                     }
                     evdev::EV_KEY => match device {
@@ -994,7 +1308,12 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                     evdev::EV_REL if device == EvdevDevice::Pointer => {
                         evdev::set_bit(payload, usize::from(evdev::REL_X));
                         evdev::set_bit(payload, usize::from(evdev::REL_Y));
+                        evdev::set_bit(payload, usize::from(evdev::REL_HWHEEL));
                         evdev::set_bit(payload, usize::from(evdev::REL_WHEEL));
+                    }
+                    evdev::EV_ABS if device == EvdevDevice::Pointer => {
+                        evdev::set_bit(payload, usize::from(evdev::ABS_X));
+                        evdev::set_bit(payload, usize::from(evdev::ABS_Y));
                     }
                     _ => {}
                 }
@@ -1022,11 +1341,18 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 if payload.len() < 4 {
                     return Err(FsError::InvalidArgument);
                 }
-                *clock_id = u32::from_ne_bytes(
+                let requested = u32::from_ne_bytes(
                     payload[..4]
                         .try_into()
                         .map_err(|_| FsError::InvalidArgument)?,
                 );
+                if !matches!(
+                    requested,
+                    EVDEV_CLOCK_REALTIME | EVDEV_CLOCK_MONOTONIC | EVDEV_CLOCK_BOOTTIME
+                ) {
+                    return Err(FsError::InvalidArgument);
+                }
+                *clock_id = requested;
                 Ok(0)
             }
             _ => Err(FsError::NotTty),
@@ -1240,6 +1566,21 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             DevHandleKind::Directory(entries) => Ok(entries.clone()),
             _ => Err(FsError::NotDirectory),
         }
+    }
+
+    fn external_event_fd(&mut self) -> Option<usize> {
+        self.backend.external_event_fd()
+    }
+
+    fn poll_external_events(&mut self) {
+        let batches = self.backend.drain_input_events();
+        for (device, events) in batches {
+            self.push_evdev_events(device, &events);
+        }
+    }
+
+    fn drain_readable_notifications(&mut self) -> Vec<HandleId> {
+        std::mem::take(&mut self.readable_notifications)
     }
 }
 
@@ -1552,7 +1893,7 @@ mod tests {
         let card = fs.open("dri/card0", O_SYMLINK, root).expect("card0 link");
         let mut link_buf = [0u8; 64];
         let n = fs.read(card, 0, &mut link_buf).expect("readlink");
-        assert_eq!(&link_buf[..n], b"/scheme/display.virtio-gpu/1");
+        assert_eq!(&link_buf[..n], b"/scheme/display.virtio-gpu/2");
         fs.close(card);
         fs.close(dri_dir);
 
@@ -1563,12 +1904,44 @@ mod tests {
             FsError::PermissionDenied
         );
         let ev_rd = fs.open("input/event0", O_RDONLY, user).expect("ev_rd");
+        let ev_rd_rt = fs.open("input/event0", O_RDONLY, user).expect("ev_rd_rt");
         let ev_wr = fs.open("input/event0", O_RDWR, root).expect("ev_wr");
         let st = fs.stat(ev_rd).expect("stat");
         assert_eq!(st.st_dev >> 8, evdev::INPUT_MAJOR);
         assert_eq!(st.st_dev & 0xff, evdev::EVDEV_MINOR_BASE);
 
-        // Empty non-blocking read returns WouldBlock and fevent reports no EVENT_READ.
+        // Select CLOCK_REALTIME on `ev_rd_rt`, keep CLOCK_MONOTONIC on `ev_rd`,
+        // and verify unsupported clock IDs return InvalidArgument.
+        let req_clk = u64::from(ioc::encode(
+            ioc::WRITE,
+            evdev::IOCTL_BASE,
+            evdev::NR_SCLOCKID,
+            4,
+        ));
+        let mut clk_rt = EVDEV_CLOCK_REALTIME.to_ne_bytes();
+        assert_eq!(
+            fs.call(
+                ev_rd_rt,
+                &mut clk_rt,
+                &[evdev::EVDEV_CALL_TAG, req_clk],
+                user
+            )
+            .expect("EVIOCSCLOCKID realtime"),
+            0
+        );
+        let mut clk_bad = 99u32.to_ne_bytes();
+        assert_eq!(
+            fs.call(
+                ev_rd_rt,
+                &mut clk_bad,
+                &[evdev::EVDEV_CALL_TAG, req_clk],
+                user
+            )
+            .expect_err("unsupported clock"),
+            FsError::InvalidArgument
+        );
+
+        // Empty read returns WouldBlock and fevent reports no EVENT_READ.
         let mut raw = [0u8; 24];
         assert_eq!(
             fs.read_with_flags(ev_rd, 0, &mut raw, 0)
@@ -1627,7 +2000,8 @@ mod tests {
         );
         assert_ne!(evbits[0] & (1 << evdev::EV_KEY), 0);
 
-        // Root write injects an InputEvent broadcast to open readers.
+        // Root write injects an InputEvent broadcast to open readers, stamped
+        // with each reader's selected clock and queued for readiness wakeup.
         let sent = evdev::InputEvent {
             tv_sec: 1,
             tv_usec: 2,
@@ -1640,11 +2014,110 @@ mod tests {
                 .expect("inject"),
             24
         );
+        let notified = fs.drain_readable_notifications();
+        assert!(notified.contains(&ev_rd));
+        assert!(notified.contains(&ev_rd_rt));
         assert_eq!(fs.fevent(ev_rd, EVENT_READ).expect("fevent"), EVENT_READ);
+
         assert_eq!(fs.read_with_flags(ev_rd, 0, &mut raw, 0).expect("read"), 24);
-        assert_eq!(evdev::InputEvent::from_bytes(&raw), sent);
+        let got_mono = evdev::InputEvent::from_bytes(&raw);
+        assert_eq!(got_mono.type_, evdev::EV_KEY);
+        assert_eq!(got_mono.code, 30);
+        assert_eq!(got_mono.value, 1);
+        assert_eq!((got_mono.tv_sec, got_mono.tv_usec), (42, 654_321));
+
+        assert_eq!(
+            fs.read_with_flags(ev_rd_rt, 0, &mut raw, 0)
+                .expect("read rt"),
+            24
+        );
+        let got_rt = evdev::InputEvent::from_bytes(&raw);
+        assert_eq!(got_rt.type_, evdev::EV_KEY);
+        assert_eq!(got_rt.code, 30);
+        assert_eq!(got_rt.value, 1);
+        assert_eq!((got_rt.tv_sec, got_rt.tv_usec), (1_700_000_000, 123_456));
 
         fs.close(ev_rd);
+        fs.close(ev_rd_rt);
         fs.close(ev_wr);
+    }
+
+    #[test]
+    fn orb_input_translator_and_multi_card_drm_match_sysfs() {
+        let mut tr = OrbInputTranslator::default();
+        // Key A (scancode 0x1E = 30) pressed
+        let (dev, evs) = tr
+            .translate(1, 'a' as i64, 0x1E | 0x100)
+            .expect("key press");
+        assert_eq!(dev, EvdevDevice::Keyboard);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].type_, evdev::EV_KEY);
+        assert_eq!(evs[0].code, 30);
+        assert_eq!(evs[0].value, 1);
+        assert_eq!(evs[1].type_, evdev::EV_SYN);
+
+        // Relative pointer move + button press + scroll
+        let (dev, rel) = tr.translate(11, 5, -3).expect("mouse rel");
+        assert_eq!(dev, EvdevDevice::Pointer);
+        assert_eq!(rel.len(), 3);
+        assert_eq!((rel[0].code, rel[0].value), (evdev::REL_X, 5));
+        assert_eq!((rel[1].code, rel[1].value), (evdev::REL_Y, -3));
+
+        let (dev, btn) = tr.translate(3, 0x05, 0).expect("left+right btn");
+        assert_eq!(dev, EvdevDevice::Pointer);
+        assert_eq!(btn.len(), 3);
+        assert_eq!((btn[0].code, btn[0].value), (evdev::BTN_LEFT, 1));
+        assert_eq!((btn[1].code, btn[1].value), (evdev::BTN_RIGHT, 1));
+
+        // Feed translated native input through `DevFs::poll_external_events`.
+        let schemes = vec![
+            String::from("display.vesa"),
+            String::from("display.virtio-gpu"),
+            String::from("input"),
+        ];
+        let cards = crate::enumerate_drm_cards(&schemes);
+        assert_eq!(
+            cards,
+            vec![
+                String::from("display.virtio-gpu"),
+                String::from("display.vesa"),
+            ]
+        );
+        let sys_cards = crate::sysfs::class_entries("drm", &schemes);
+        let backend = MockDevBackend {
+            drm_targets: cards.iter().map(|c| format!("/scheme/{c}/2")).collect(),
+            pending_inputs: vec![(EvdevDevice::Keyboard, evs)],
+            ..MockDevBackend::default()
+        };
+        let mut fs = DevFs::new(backend);
+        let root = Caller::root();
+        let dri = fs.open("dri", 0, root).expect("dri");
+        let dev_cards: Vec<String> = fs
+            .entries(dri)
+            .expect("entries")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        let sys_names: Vec<String> = sys_cards.into_iter().map(|(n, _)| n).collect();
+        assert_eq!(dev_cards, sys_names);
+        assert_eq!(
+            dev_cards,
+            vec![String::from("card0"), String::from("card1")]
+        );
+        let c1 = fs.open("dri/card1", O_SYMLINK, root).expect("card1");
+        let mut link = [0u8; 64];
+        let n = fs.read(c1, 0, &mut link).expect("readlink card1");
+        assert_eq!(&link[..n], b"/scheme/display.vesa/2");
+        fs.close(c1);
+        fs.close(dri);
+
+        let kbd = fs.open("input/event0", O_RDONLY, root).expect("kbd");
+        fs.poll_external_events();
+        assert!(fs.drain_readable_notifications().contains(&kbd));
+        let mut raw = [0u8; 48];
+        assert_eq!(fs.read_with_flags(kbd, 0, &mut raw, 0).expect("read"), 48);
+        let ev0 = evdev::InputEvent::from_bytes(raw[0..24].try_into().expect("ev0"));
+        assert_eq!((ev0.type_, ev0.code, ev0.value), (evdev::EV_KEY, 30, 1));
+        fs.close(kbd);
     }
 }

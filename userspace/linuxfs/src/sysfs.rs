@@ -534,14 +534,17 @@ pub fn normalize_pci_bdf(raw: &str) -> String {
 /// a given `/sys/class/<class>` directory.
 #[must_use]
 pub fn class_entries(class_name: &str, schemes: &[String]) -> Vec<(String, String)> {
+    if class_name == "drm" {
+        return crate::enumerate_drm_cards(schemes)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, scheme)| (format!("card{idx}"), scheme))
+            .collect();
+    }
     let mut out = Vec::new();
     let mut idx = 0usize;
     for s in schemes {
         match class_name {
-            "drm" if s.starts_with("display") => {
-                out.push((format!("card{idx}"), s.clone()));
-                idx += 1;
-            }
             "block"
                 if s.starts_with("disk")
                     || s.starts_with("nvme")

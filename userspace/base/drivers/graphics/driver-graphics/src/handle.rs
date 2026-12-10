@@ -21,6 +21,10 @@ use crate::{
 /// Type must not have any padding or contain any references.
 pub(crate) unsafe trait DrmEvent {}
 unsafe impl DrmEvent for RedoxDrmEventConnectorHotplug {}
+// SAFETY: `drm_event_vblank` is `#[repr(C)]` with fields
+// `(drm_event { u32, u32 }, u64, u32, u32, u32, u32)` = 32 bytes, zero padding.
+const _: () = assert!(size_of::<drm_sys::drm_event_vblank>() == 32);
+unsafe impl DrmEvent for drm_sys::drm_event_vblank {}
 
 #[derive(Debug)]
 pub(crate) struct DrmHandle<T: GraphicsAdapter> {

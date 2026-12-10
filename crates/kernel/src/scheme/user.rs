@@ -2545,7 +2545,7 @@ impl KernelScheme for UserScheme {
     }
 
     #[cfg(feature = "linux_abi")]
-    fn fstat_kernel(&self, file: usize, token: &mut CleanLockToken) -> Result<syscall::data::Stat> {
+    fn fstat_kernel(&self, file: usize, token: &mut CleanLockToken) -> Result<crate::scheme::KernelStat> {
         let mut st = syscall::data::Stat::default();
         let stat_len = size_of::<syscall::data::Stat>();
         let ctx = { context::current().read(token.token()).caller_ctx() };
@@ -2562,8 +2562,13 @@ impl KernelScheme for UserScheme {
         match call_res.and_then(Response::into_regular) {
             Ok(_) => {
                 address.release_copy_to(&mut st, stat_len, token)?;
+                let raw_dev = st.st_dev;
                 st.st_dev = self.inner.scheme_id.get() as u64;
-                Ok(st)
+                let rdev = match st.st_mode & syscall::flag::MODE_TYPE {
+                    syscall::flag::MODE_CHR | 0x6000 => raw_dev,
+                    _ => 0,
+                };
+                Ok(crate::scheme::KernelStat { stat: st, rdev })
             }
             Err(err) => {
                 let _ = address.release(token);

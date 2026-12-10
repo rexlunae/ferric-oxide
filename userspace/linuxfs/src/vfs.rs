@@ -402,6 +402,24 @@ pub trait VirtualFs {
     ///
     /// Returns [`FsError::BadHandle`] or [`FsError::NotDirectory`].
     fn entries(&self, id: HandleId) -> Result<Vec<DirRecord>, FsError>;
+
+    /// Returns an optional external event file descriptor (for example
+    /// `/scheme/input/consumer`) that the scheme event loop should watch for
+    /// `EVENT_READ` readiness alongside the scheme socket.
+    fn external_event_fd(&mut self) -> Option<usize> {
+        None
+    }
+
+    /// Polls any external event sources (such as `/scheme/input/consumer`) and
+    /// enqueues translated events into open handles.
+    fn poll_external_events(&mut self) {}
+
+    /// Drains handle IDs that newly received readable data and require an
+    /// `EVENT_READ` readiness notification (`Response::post_fevent`) to wake
+    /// sleeping `poll`/`ppoll`/`epoll` waiters.
+    fn drain_readable_notifications(&mut self) -> Vec<HandleId> {
+        Vec::new()
+    }
 }
 
 /// Allocates monotonically increasing handle IDs backed by a `BTreeMap`.
@@ -464,6 +482,11 @@ impl<T> HandleTable<T> {
     /// Iterates mutably over all currently open handles.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.entries.values_mut()
+    }
+
+    /// Iterates mutably over `(id, handle)` pairs for all currently open handles.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&HandleId, &mut T)> {
+        self.entries.iter_mut()
     }
 }
 

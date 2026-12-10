@@ -22,7 +22,7 @@ if ! command -v "${cc_bin}" >/dev/null 2>&1; then
     cc_bin="gcc"
 fi
 
-"${cc_bin}" -ffreestanding -nostdlib -static -O2 -Wall -Wextra -Werror \
+"${cc_bin}" -ffreestanding -fno-builtin -nostdlib -static -O2 -Wall -Wextra -Werror \
     -fno-stack-protector -fno-asynchronous-unwind-tables \
     "${src}" -o "${out}"
 
