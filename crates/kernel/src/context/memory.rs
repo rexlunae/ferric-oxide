@@ -16,7 +16,7 @@ use core::{
     mem::ManuallyDrop,
     num::NonZeroUsize,
     ops::{Bound, Deref},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use rmm::{Arch as _, FrameAllocator, FrameCount, PageFlush, PhysicalAddress, Unmapped};
 use smallvec::SmallVec;
@@ -72,10 +72,84 @@ pub fn map_flags(page_flags: PageFlags<RmmA>) -> MapFlags {
     flags
 }
 
+/// Per-page reference lease shared across `fork` (`try_clone`) and partial
+/// `munmap` splits of a single scheme `MmapPrep` reservation.
+///
+/// Ensures the backing scheme receives `kfunmap` for each page range exactly
+/// once — when the last address space holding that page unmaps it.
+#[derive(Debug)]
+pub struct FmapLease {
+    start_page: usize,
+    page_refs: Vec<AtomicUsize>,
+}
+
+impl FmapLease {
+    /// Creates a new lease covering `page_count` pages starting at byte `base_offset`.
+    pub fn new(base_offset: usize, page_count: usize) -> Self {
+        let mut page_refs = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            page_refs.push(AtomicUsize::new(1));
+        }
+        Self {
+            start_page: base_offset / PAGE_SIZE,
+            page_refs,
+        }
+    }
+
+    /// Increments the per-page lease count for `page_count` pages starting at
+    /// file page `first_page`.
+    pub fn acquire_range(&self, first_page: usize, page_count: usize) {
+        let rel_start = first_page.saturating_sub(self.start_page);
+        for i in 0..page_count {
+            if let Some(slot) = self.page_refs.get(rel_start.saturating_add(i)) {
+                slot.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Decrements the per-page lease count for `page_count` pages starting at
+    /// file page `first_page` and returns every contiguous `(byte_offset, byte_len)`
+    /// slice whose count just dropped to zero.
+    pub fn release_range(&self, first_page: usize, page_count: usize) -> Vec<(usize, usize)> {
+        let rel_start = first_page.saturating_sub(self.start_page);
+        let mut out = Vec::new();
+        let mut run_start: Option<usize> = None;
+        let mut run_pages: usize = 0;
+
+        for i in 0..page_count {
+            let page = first_page.saturating_add(i);
+            let released = self
+                .page_refs
+                .get(rel_start.saturating_add(i))
+                .is_some_and(|slot| slot.fetch_sub(1, Ordering::AcqRel) == 1);
+            if released {
+                if run_start.is_none() {
+                    run_start = Some(page);
+                }
+                run_pages = run_pages.saturating_add(1);
+            } else if let Some(start) = run_start.take() {
+                out.push((
+                    start.saturating_mul(PAGE_SIZE),
+                    run_pages.saturating_mul(PAGE_SIZE),
+                ));
+                run_pages = 0;
+            }
+        }
+        if let Some(start) = run_start {
+            out.push((
+                start.saturating_mul(PAGE_SIZE),
+                run_pages.saturating_mul(PAGE_SIZE),
+            ));
+        }
+        out
+    }
+}
+
 pub struct UnmapResult {
     pub file_desc: Option<GrantFileRef>,
     pub size: usize,
     pub flags: MunmapFlags,
+    pub extra_ranges: Vec<(usize, usize)>,
 }
 pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 
@@ -97,8 +171,24 @@ impl UnmapResult {
             (desc.scheme_ref.upgrade(), desc.number)
         };
 
-        let funmap_result = scheme_res
-            .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
+        let mut funmap_result: Result<()> = Ok(());
+        if self.size > 0 || !self.extra_ranges.is_empty() {
+            match scheme_res {
+                Ok(scheme) => {
+                    if self.size > 0 {
+                        funmap_result =
+                            scheme.kfunmap(number, base_offset, self.size, self.flags, token);
+                    }
+                    for (off, sz) in self.extra_ranges {
+                        let r = scheme.kfunmap(number, off, sz, self.flags, token);
+                        if funmap_result.is_ok() {
+                            funmap_result = r;
+                        }
+                    }
+                }
+                Err(err) => funmap_result = Err(err),
+            }
+        }
 
         if let Ok(fd) = Arc::try_unwrap(description) {
             fd.into_inner().try_close(token)?;
@@ -366,6 +456,29 @@ impl AddrSpaceWrapper {
                     &mut NopFlusher,
                     false,
                 )?),
+                Provider::FmapBorrowed {
+                    ref file_ref,
+                    ref lease,
+                    ..
+                } if grant_info.mapped => {
+                    let mut copied = Grant::copy_mappings(
+                        grant_base,
+                        grant_base,
+                        grant_info.page_count,
+                        grant_info.flags,
+                        this_mapper,
+                        &mut new.inner.get_mut().table.utable,
+                        &mut this_flusher,
+                        &mut NopFlusher,
+                        CopyMappingsMode::Borrowed,
+                    )?;
+                    copied.info.provider = Provider::FmapBorrowed {
+                        file_ref: file_ref.clone(),
+                        lease: lease.clone(),
+                        pin_refcount: 0,
+                    };
+                    Some(copied)
+                }
                 Provider::FmapBorrowed { .. } => None,
             };
             // Ferric Oxide: the journal names each grant the copy leaves out (`mm.clone_skip`).
@@ -380,6 +493,18 @@ impl AddrSpaceWrapper {
             };
 
             new.inner.get_mut().grants.insert(new_grant);
+        }
+        // Commit shared `FmapLease` references only after every grant succeeded,
+        // so an OOM mid-clone never leaks a lease reference.
+        for (_, grant_info) in new.inner.get_mut().grants.iter() {
+            if let Provider::FmapBorrowed {
+                ref file_ref,
+                lease: Some(ref lease),
+                ..
+            } = grant_info.provider
+            {
+                lease.acquire_range(file_ref.base_offset / PAGE_SIZE, grant_info.page_count);
+            }
         }
         #[cfg(feature = "sys_proc")]
         new.inner.get_mut().images.clone_from(&guard.images);
@@ -1839,6 +1964,7 @@ pub enum Provider {
     /// PageInfo, or treated as PhysBorrowed if any frame lacks a PageInfo.
     FmapBorrowed {
         file_ref: GrantFileRef,
+        lease: Option<Arc<FmapLease>>,
         pin_refcount: usize,
     },
 }
@@ -2334,6 +2460,7 @@ impl Grant {
             drop(src_flusher);
         }
 
+        let lease = Some(Arc::new(FmapLease::new(file_ref.base_offset, span.count)));
         Ok(Self {
             base: span.base,
             info: GrantInfo {
@@ -2342,6 +2469,7 @@ impl Grant {
                 flags: new_flags,
                 provider: Provider::FmapBorrowed {
                     file_ref,
+                    lease,
                     pin_refcount: 0,
                 },
             },
@@ -2933,14 +3061,57 @@ impl Grant {
             is_fmap_shared.unwrap_or(false) && self.info.flags.has_write(),
         );
 
-        UnmapResult {
-            size: self.info.page_count * PAGE_SIZE,
-            file_desc: match provider {
-                Provider::Allocated { cow_file_ref, .. } => cow_file_ref,
-                Provider::FmapBorrowed { file_ref, .. } => Some(file_ref),
-                _ => None,
+        match provider {
+            Provider::Allocated { cow_file_ref, .. } => UnmapResult {
+                size: self.info.page_count.saturating_mul(PAGE_SIZE),
+                file_desc: cow_file_ref,
+                flags: munmap_flags,
+                extra_ranges: Vec::new(),
             },
-            flags: munmap_flags,
+            Provider::FmapBorrowed {
+                mut file_ref,
+                lease,
+                ..
+            } => {
+                if let Some(lease) = lease {
+                    let mut released = lease.release_range(
+                        file_ref.base_offset / PAGE_SIZE,
+                        self.info.page_count,
+                    );
+                    if let Some((first_off, first_sz)) = released.first().copied() {
+                        file_ref.base_offset = first_off;
+                        let extra_ranges = released.split_off(1);
+                        UnmapResult {
+                            size: first_sz,
+                            file_desc: Some(file_ref),
+                            flags: munmap_flags,
+                            extra_ranges,
+                        }
+                    } else {
+                        // Other forked address spaces still map every page in this
+                        // slice: drop our description Arc without calling `kfunmap`.
+                        UnmapResult {
+                            size: 0,
+                            file_desc: Some(file_ref),
+                            flags: munmap_flags,
+                            extra_ranges: Vec::new(),
+                        }
+                    }
+                } else {
+                    UnmapResult {
+                        size: self.info.page_count.saturating_mul(PAGE_SIZE),
+                        file_desc: Some(file_ref),
+                        flags: munmap_flags,
+                        extra_ranges: Vec::new(),
+                    }
+                }
+            }
+            _ => UnmapResult {
+                size: self.info.page_count.saturating_mul(PAGE_SIZE),
+                file_desc: None,
+                flags: munmap_flags,
+                extra_ranges: Vec::new(),
+            },
         }
     }
 
@@ -2991,8 +3162,13 @@ impl Grant {
                         is_pinned_userscheme_borrow: false,
                     },
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed { base },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        ref lease,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: file_ref.clone(),
+                        lease: lease.clone(),
                         pin_refcount: 0,
                     },
                 },
@@ -3056,11 +3232,16 @@ impl Grant {
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed {
                         base: base.next_by(this_span.count),
                     },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        ref lease,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: GrantFileRef {
                             base_offset: file_ref.base_offset + this_span.count * PAGE_SIZE,
                             description: Arc::clone(&file_ref.description),
                         },
+                        lease: lease.clone(),
                         pin_refcount: 0,
                     },
                 },

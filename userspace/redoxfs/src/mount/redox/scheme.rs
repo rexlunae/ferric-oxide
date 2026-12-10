@@ -276,6 +276,18 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        self.open_internal_with_meta(start_ptr, path, None, None, flags, ctx)
+    }
+
+    fn open_internal_with_meta(
+        &mut self,
+        start_ptr: TreePtr<Node>,
+        path: RedoxReference<'_>,
+        override_path: Option<&str>,
+        override_parent: Option<TreePtr<Node>>,
+        flags: usize,
+        ctx: &CallerCtx,
+    ) -> Result<OpenResult> {
         let CallerCtx { uid, gid, .. } = *ctx;
 
         // println!("Open '{}' {:X}", &path, flags);
@@ -286,7 +298,8 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         let node_opt = self
             .fs
             .tx(|tx| Self::path_nodes(scheme_name, tx, start_ptr, &path, uid, gid, &mut nodes))?;
-        let parent_ptr_opt = nodes.last().map(|x| x.0.ptr());
+        let parent_ptr_opt = override_parent.or_else(|| nodes.last().map(|x| x.0.ptr()));
+        let display_path = override_path.unwrap_or_else(|| path.as_ref());
         let handle: Handle<D> = match node_opt {
             ResolveResult::External(path) => return self.open_external(path, flags),
             ResolveResult::Normal(Some((node, _node_name))) => {
@@ -314,7 +327,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 
                         Handle::ResourceDir((
                             DirResource::new(
-                                path.to_string(),
+                                display_path.to_string(),
                                 parent_ptr_opt,
                                 node.ptr(),
                                 Some(data),
@@ -328,7 +341,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     } else {
                         Handle::ResourceDir((
                             DirResource::new(
-                                path.to_string(),
+                                display_path.to_string(),
                                 parent_ptr_opt,
                                 node.ptr(),
                                 None,
@@ -417,7 +430,13 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     }
 
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(
+                            display_path.to_string(),
+                            parent_ptr_opt,
+                            node_ptr,
+                            flags,
+                            uid,
+                        ),
                         PhantomData,
                     ))
                 }
@@ -477,7 +496,13 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     ))
                 } else {
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(
+                            display_path.to_string(),
+                            parent_ptr_opt,
+                            node_ptr,
+                            flags,
+                            uid,
+                        ),
                         PhantomData,
                     ))
                 }
@@ -801,9 +826,18 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         if path.is_empty() {
             if let Some(res) = Handle::get_resource_or(self.handles.get(&dirfd))? {
                 let node_ptr = res.node_ptr();
+                let orig_path = res.path().to_string();
+                let orig_parent = res.parent_ptr_opt();
                 let was_unlinked = self.unlinked_handles.contains(&dirfd);
                 let empty_ref = RedoxReference::new("").ok_or(Error::new(EINVAL))?;
-                let result = self.open_internal(node_ptr, empty_ref, flags, ctx)?;
+                let result = self.open_internal_with_meta(
+                    node_ptr,
+                    empty_ref,
+                    Some(&orig_path),
+                    orig_parent,
+                    flags,
+                    ctx,
+                )?;
                 if was_unlinked {
                     if let OpenResult::ThisScheme { number, .. } = result {
                         self.unlinked_handles.insert(number);

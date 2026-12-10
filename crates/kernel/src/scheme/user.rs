@@ -1416,6 +1416,16 @@ impl UserInner {
         let src = match base_page_opt {
             Some(base_addr) => Some({
                 if base_addr % PAGE_SIZE != 0 {
+                    let abort_ctx = context::current().read(token.token()).caller_ctx();
+                    let _ = self.call(
+                        abort_ctx,
+                        Vec::new(),
+                        Opcode::Munmap,
+                        [file as u64, unaligned_size as u64, 0, map.offset as u64],
+                        &mut PageSpan::empty(),
+                        token,
+                        DEF_ALLOW_DIRECT_SWITCH,
+                    );
                     return Err(Error::new(EINVAL));
                 }
                 let addr_space_lock = &src_address_space;
@@ -1439,7 +1449,7 @@ impl UserInner {
         // we've checked Arc::ptr_eq(&src_address_space, &dst_addr_space) before,
         // but it's difficult to apply src.arquire_rewrite
         let mut clean_token = unsafe { CleanLockToken::new() };
-        let dst_base = {
+        let mmap_res = {
             dst_addr_space.acquire_write(clean_token.downgrade()).mmap(
                 &dst_addr_space,
                 dst_base,
@@ -1457,7 +1467,25 @@ impl UserInner {
                         flusher,
                     )
                 },
-            )?
+            )
+        };
+        let dst_base = match mmap_res {
+            Ok(base) => base,
+            Err(err) => {
+                // Undo the scheme's `MmapPrep` reservation when installing the
+                // grant fails (e.g. `MAP_FIXED_NOREPLACE` conflict or OOM).
+                let abort_ctx = context::current().read(token.token()).caller_ctx();
+                let _ = self.call(
+                    abort_ctx,
+                    Vec::new(),
+                    Opcode::Munmap,
+                    [file as u64, unaligned_size as u64, 0, map.offset as u64],
+                    &mut PageSpan::empty(),
+                    token,
+                    DEF_ALLOW_DIRECT_SWITCH,
+                );
+                return Err(err);
+            }
         };
 
         handle_notify_files(notify_files, token);

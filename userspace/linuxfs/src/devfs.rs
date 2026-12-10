@@ -85,15 +85,19 @@ struct ShmInode {
     gid: u32,
     perm: u16,
     pages: Vec<AlignedPage>,
+    page_map_counts: Vec<usize>,
     len: usize,
     open_handles: usize,
-    active_maps: usize,
     unlinked: bool,
 }
 
 impl ShmInode {
     fn allocated_bytes(&self) -> usize {
         self.pages.len().saturating_mul(SHM_PAGE_SIZE)
+    }
+
+    fn has_active_maps(&self) -> bool {
+        self.page_map_counts.iter().any(|&c| c > 0)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
@@ -211,12 +215,35 @@ impl<B: DevBackend> DevFs<B> {
 
     fn reclaim_shm_if_unused(&mut self, inode_id: u64) {
         let should_drop = self.shm_inodes.get(&inode_id).is_some_and(|inode| {
-            inode.unlinked && inode.open_handles == 0 && inode.active_maps == 0
+            inode.unlinked && inode.open_handles == 0 && !inode.has_active_maps()
         });
         if should_drop && let Some(removed) = self.shm_inodes.remove(&inode_id) {
             self.shm_allocated_bytes = self
                 .shm_allocated_bytes
                 .saturating_sub(removed.allocated_bytes());
+        }
+    }
+
+    fn trim_unmapped_shm_pages(&mut self, inode_id: u64) {
+        let Some(inode) = self.shm_inodes.get_mut(&inode_id) else {
+            return;
+        };
+        if inode.has_active_maps() {
+            return;
+        }
+        let needed_pages = inode.len.div_ceil(SHM_PAGE_SIZE);
+        if needed_pages < inode.pages.len() {
+            let old_bytes = inode.allocated_bytes();
+            inode.pages.truncate(needed_pages);
+            inode.page_map_counts.truncate(needed_pages);
+            let new_bytes = inode.allocated_bytes();
+            self.shm_allocated_bytes = self
+                .shm_allocated_bytes
+                .saturating_sub(old_bytes.saturating_sub(new_bytes));
+            let tail_end = needed_pages.saturating_mul(SHM_PAGE_SIZE);
+            if inode.len < tail_end {
+                inode.zero_range(inode.len, tail_end);
+            }
         }
     }
 
@@ -234,7 +261,7 @@ impl<B: DevBackend> DevFs<B> {
         if needed_pages <= cur_pages {
             return Ok(());
         }
-        if inode.active_maps > 0 {
+        if inode.has_active_maps() {
             return Err(FsError::Busy);
         }
         let delta_bytes = needed_pages
@@ -252,6 +279,7 @@ impl<B: DevBackend> DevFs<B> {
             .get_mut(&inode_id)
             .ok_or(FsError::NotFound)?;
         inode.pages.resize(needed_pages, AlignedPage::default());
+        inode.page_map_counts.resize(needed_pages, 0);
         self.shm_allocated_bytes = next_total;
         Ok(())
     }
@@ -268,12 +296,14 @@ impl<B: DevBackend> DevFs<B> {
             .ok_or(FsError::NotFound)?;
         let old_len = inode.len;
         if new_len < old_len {
-            if inode.active_maps > 0 {
-                // Keep backing pages pinned at their existing addresses while mapped.
+            if inode.has_active_maps() {
+                // Keep backing pages pinned at their existing addresses while mapped;
+                // `munmap` trims and refunds excess pages once the last mapping ends.
                 inode.zero_range(new_len, old_len);
             } else {
                 let old_bytes = inode.allocated_bytes();
                 inode.pages.truncate(needed_pages);
+                inode.page_map_counts.truncate(needed_pages);
                 let new_bytes = inode.allocated_bytes();
                 self.shm_allocated_bytes = self
                     .shm_allocated_bytes
@@ -428,9 +458,9 @@ impl<B: DevBackend> DevFs<B> {
                 gid: caller.gid,
                 perm: mode,
                 pages: Vec::new(),
+                page_map_counts: Vec::new(),
                 len: 0,
                 open_handles: 1,
-                active_maps: 0,
                 unlinked: false,
             },
         );
@@ -715,25 +745,39 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         let end = off_usize
             .checked_add(size)
             .ok_or(FsError::InvalidArgument)?;
-        let needed_pages = end.div_ceil(SHM_PAGE_SIZE);
-        self.ensure_shm_pages(inode_id, needed_pages)?;
+        let start_page = off_usize / SHM_PAGE_SIZE;
+        let end_page = end.div_ceil(SHM_PAGE_SIZE);
+        self.ensure_shm_pages(inode_id, end_page)?;
         let file = self
             .shm_inodes
             .get_mut(&inode_id)
             .ok_or(FsError::NotFound)?;
-        file.active_maps = file.active_maps.saturating_add(1);
+        for count in &mut file.page_map_counts[start_page..end_page] {
+            *count = count.saturating_add(1);
+        }
         let base_addr = file.pages.as_ptr() as usize;
         base_addr
             .checked_add(off_usize)
             .ok_or(FsError::InvalidArgument)
     }
 
-    fn munmap(&mut self, id: HandleId, _offset: u64, _size: usize) -> Result<(), FsError> {
+    fn munmap(&mut self, id: HandleId, offset: u64, size: usize) -> Result<(), FsError> {
         let kind = self.handles.get(id)?.kind.clone();
         if let DevHandleKind::ShmFile { inode_id, .. } = kind {
-            if let Some(file) = self.shm_inodes.get_mut(&inode_id) {
-                file.active_maps = file.active_maps.saturating_sub(1);
+            if size > 0
+                && let Ok(off_usize) = usize::try_from(offset)
+                && let Some(end) = off_usize.checked_add(size)
+                && let Some(file) = self.shm_inodes.get_mut(&inode_id)
+            {
+                let start_page = off_usize / SHM_PAGE_SIZE;
+                let end_page = end.div_ceil(SHM_PAGE_SIZE).min(file.page_map_counts.len());
+                if start_page < end_page {
+                    for count in &mut file.page_map_counts[start_page..end_page] {
+                        *count = count.saturating_sub(1);
+                    }
+                }
             }
+            self.trim_unmapped_shm_pages(inode_id);
             self.reclaim_shm_if_unused(inode_id);
         }
         Ok(())
@@ -1071,5 +1115,52 @@ mod tests {
         fs.close(ro);
         fs.close(fd_b);
         fs.close(fd_c);
+    }
+
+    #[test]
+    fn shm_partial_unmap_pins_remaining_pages_and_final_unmap_refunds_quota() {
+        let mut fs = DevFs::with_shm_quota(MockDevBackend::default(), 2 * SHM_PAGE_SIZE);
+        let alice = Caller::new(10, 1000, 1000);
+
+        let fd = fs
+            .open("shm/two", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("create");
+        fs.truncate(fd, (2 * SHM_PAGE_SIZE) as u64)
+            .expect("grow 2p");
+
+        // Map both pages, then partially unmap only page 0.
+        let _addr = fs
+            .mmap_prep(
+                fd,
+                0,
+                2 * SHM_PAGE_SIZE,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+            )
+            .expect("map 2p");
+        fs.munmap(fd, 0, SHM_PAGE_SIZE).expect("unmap page 0");
+
+        // Page 1 is still mapped, so resizing beyond 2 pages must stay Busy.
+        assert_eq!(
+            fs.truncate(fd, (3 * SHM_PAGE_SIZE) as u64)
+                .expect_err("busy"),
+            FsError::Busy
+        );
+
+        // Truncate logical length to 0 while still mapped, then unmap page 1.
+        fs.truncate(fd, 0).expect("shrink to 0 while mapped");
+        assert_eq!(fs.statvfs(fd).expect("statvfs").f_bfree, 0);
+        fs.munmap(fd, SHM_PAGE_SIZE as u64, SHM_PAGE_SIZE)
+            .expect("unmap page 1");
+
+        // Final unmap trims backing pages to logical length (0) and refunds full quota
+        // even while the file remains linked.
+        assert_eq!(fs.statvfs(fd).expect("statvfs after unmap").f_bfree, 2);
+        let fd2 = fs
+            .open("shm/other", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("other");
+        fs.truncate(fd2, (2 * SHM_PAGE_SIZE) as u64)
+            .expect("quota refunded");
+        fs.close(fd2);
+        fs.close(fd);
     }
 }

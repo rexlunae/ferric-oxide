@@ -979,7 +979,26 @@ fn reopen_existing_description(
     }
 
     // Try inode-preserving empty-path reopen (`RedoxFS`, `ramfs`, `devfs`).
-    match open_on_desc(&existing, "", redox_flags, redox_fcntl_flags, token) {
+    // Mirror Linux's plain-`O_RDONLY` directory-open rule when `ramfs` returns
+    // `EISDIR` without `O_DIRECTORY`.
+    let reopen_res = match open_on_desc(&existing, "", redox_flags, redox_fcntl_flags, token) {
+        Err(err)
+            if err.errno == syscall::error::EISDIR
+                && (flags_u32 & O_ACCMODE) == O_RDONLY
+                && (flags_u32 & (O_CREAT | O_TRUNC | O_PATH)) == 0
+                && (redox_flags & REDOX_O_DIRECTORY) == 0 =>
+        {
+            open_on_desc(
+                &existing,
+                "",
+                redox_flags | REDOX_O_DIRECTORY,
+                redox_fcntl_flags,
+                token,
+            )
+        }
+        other => other,
+    };
+    match reopen_res {
         Ok(fresh) => {
             release_description(existing, token);
             return Ok(fresh);

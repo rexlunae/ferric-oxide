@@ -1864,6 +1864,38 @@ void guest_main(uintptr_t *sp) {
         if (sys3(NR_READ, rf2, (long)rbuf2, 5) != 5 || !cstreq(rbuf2, "hello")) {
             fail(206, "reopened /proc/self/fd regular file shared EOF cursor");
         }
+        /* Reopen a ramfs directory (/tmp) via /proc/self/fd/<n> using plain O_RDONLY */
+        long td = sys4(NR_OPENAT, -100, (long)"/tmp", LINUX_O_DIRECTORY | 02000000, 0);
+        if (td < 0) {
+            fail(206, "openat /tmp directory failed");
+        }
+        char td_path[64];
+        {
+            const char *pfx = "/proc/self/fd/";
+            size_t pos = 0;
+            while (pfx[pos]) {
+                td_path[pos] = pfx[pos];
+                pos++;
+            }
+            int v = (int)td;
+            char digits[16];
+            size_t d = 0;
+            while (v > 0 && d < sizeof(digits)) {
+                digits[d++] = (char)('0' + (v % 10));
+                v /= 10;
+            }
+            while (d > 0) {
+                td_path[pos++] = digits[--d];
+            }
+            td_path[pos] = '\0';
+        }
+        long td2 = sys4(NR_OPENAT, -100, (long)td_path, 02000000 /* plain O_RDONLY|O_CLOEXEC */, 0);
+        if (td2 < 0) {
+            fail(206, "reopen /tmp dir via /proc/self/fd with plain O_RDONLY failed");
+        }
+        (void)sys1(NR_CLOSE, td2);
+        (void)sys1(NR_CLOSE, td);
+
         (void)sys1(NR_CLOSE, rf2);
         (void)sys1(NR_CLOSE, rf);
         (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-reopen", 0);
@@ -1968,6 +2000,13 @@ void guest_main(uintptr_t *sp) {
             fail(219, "fork for /dev/shm MAP_SHARED test failed");
         }
         if (shm_pid == 0) {
+            /* Child accesses the INHERITED MAP_SHARED mapping directly after fork */
+            if (p_map[0] != 'P' || p_map[1] != '1') {
+                sys1(NR_EXIT_GROUP, 50);
+            }
+            p_map[2] = 'F';
+            p_map[3] = 'K';
+            /* Also verify a second independent open/mmap shares the same backing */
             long cfd = sys4(NR_OPENAT, -100, (long)"/dev/shm/ferric-l3-shm", 2 | 02000000, 0);
             if (cfd < 0) {
                 sys1(NR_EXIT_GROUP, 51);
@@ -1976,7 +2015,7 @@ void guest_main(uintptr_t *sp) {
             if ((long)c_map < 0 && (long)c_map >= -4095) {
                 sys1(NR_EXIT_GROUP, 52);
             }
-            if (c_map[0] != 'P' || c_map[1] != '1') {
+            if (c_map[0] != 'P' || c_map[1] != '1' || c_map[2] != 'F' || c_map[3] != 'K') {
                 sys1(NR_EXIT_GROUP, 53);
             }
             c_map[0] = 'C';
@@ -1990,8 +2029,15 @@ void guest_main(uintptr_t *sp) {
         if (wpid != shm_pid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 0) {
             fail(219, "/dev/shm MAP_SHARED child failed");
         }
-        if (p_map[0] != 'C' || p_map[1] != '2') {
+        if (p_map[0] != 'C' || p_map[1] != '2' || p_map[2] != 'F' || p_map[3] != 'K') {
             fail(219, "parent did not observe child MAP_SHARED write on /dev/shm");
+        }
+        /* MAP_FIXED_NOREPLACE onto an occupied address must return -EEXIST (-17) cleanly */
+        long conflict = sys6(
+            NR_MMAP, (long)p_map, 4096, 3, 1 | 0x100000 /* MAP_SHARED|MAP_FIXED_NOREPLACE */, shm_fd, 0
+        );
+        if (conflict != -17 /* -EEXIST */) {
+            fail(219, "MAP_FIXED_NOREPLACE onto occupied /dev/shm mapping did not return -EEXIST");
         }
         (void)sys2(NR_MUNMAP, (long)p_map, 4096);
     }
