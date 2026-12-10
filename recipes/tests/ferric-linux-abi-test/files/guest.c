@@ -861,6 +861,61 @@ void guest_main(uintptr_t *sp) {
         sys3(NR_FACCESSAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
         fail(110, "relative unlinkat targeted replacement dir instead of moved cwd");
     }
+    /* Trailing-slash open(O_CREAT) must fail (-EISDIR) without creating a dir,
+     * while mkdir("/tmp/ferric-linux-l2b-moved/new-dir/") must succeed. */
+    if (sys4(NR_OPENAT, -100, (long)"/tmp/ferric-linux-l2b-moved/bad-file/", 1 | 0100 | 02000000, 0755) != -21 /* -EISDIR */) {
+        fail(111, "openat trailing-slash O_CREAT did not return -EISDIR");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"/tmp/ferric-linux-l2b-moved/bad-file", 0) != -2 /* -ENOENT */) {
+        fail(112, "openat trailing-slash O_CREAT unexpectedly created entry");
+    }
+    if (sys3(NR_MKDIRAT, -100, (long)"/tmp/ferric-linux-l2b-moved/build..old/", 0755) != 0) {
+        fail(113, "mkdirat with trailing slash and literal .. in name failed");
+    }
+    long dd_fd = sys4(NR_OPENAT, -100, (long)"/tmp/ferric-linux-l2b-moved/build..old/nested.txt", 2 | 0100 | 02000000, 0644);
+    if (dd_fd < 0) {
+        fail(114, "openat nested file under literal build..old failed");
+    }
+    if (sys4(NR_PWRITE64, dd_fd, (long)"fixed!", 6, 0) != 6) {
+        fail(115, "pwrite64 nested.txt failed");
+    }
+    /* MAP_FIXED_NOREPLACE and MAP_FIXED of a ramfs file into a recently freed page must succeed */
+    long free_slot = sys6(NR_MMAP, 0, 4096, 0x3, 0x22, -1, 0);
+    if (free_slot < 0 || sys2(NR_MUNMAP, free_slot, 4096) != 0) {
+        fail(116, "alloc/munmap free_slot failed");
+    }
+    long fnr = sys6(NR_MMAP, free_slot, 4096, 0x1 /* PROT_READ */, 0x100002 /* MAP_PRIVATE|MAP_FIXED_NOREPLACE */, dd_fd, 0);
+    if (fnr != free_slot || ((const char *)(uintptr_t)fnr)[0] != 'f' || ((const char *)(uintptr_t)fnr)[5] != '!') {
+        fail(117, "MAP_FIXED_NOREPLACE ramfs file into freed page failed");
+    }
+    /* Second MAP_FIXED_NOREPLACE over occupied range must fail with -EEXIST (-17) */
+    if (sys6(NR_MMAP, free_slot, 4096, 0x1, 0x100002, dd_fd, 0) != -17 /* -EEXIST */) {
+        fail(118, "MAP_FIXED_NOREPLACE over occupied range did not return -EEXIST");
+    }
+    /* MAP_FIXED over occupied range must succeed */
+    long ffix = sys6(NR_MMAP, free_slot, 4096, 0x1, 0x12 /* MAP_PRIVATE|MAP_FIXED */, dd_fd, 0);
+    if (ffix != free_slot || ((const char *)(uintptr_t)ffix)[0] != 'f') {
+        fail(119, "MAP_FIXED ramfs file over occupied range failed");
+    }
+    (void)sys2(NR_MUNMAP, ffix, 4096);
+    (void)sys1(NR_CLOSE, dd_fd);
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved/build..old/nested.txt", 0) != 0 ||
+        sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved/build..old", 0x200) != 0) {
+        fail(120, "cleanup build..old failed");
+    }
+
+    /* Remove current working directory by absolute path; relative rename into it must fail (-ENOENT) */
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved", 0x200 /* AT_REMOVEDIR */) != 0) {
+        fail(121, "rmdir of active cwd failed");
+    }
+    if (sys5(NR_RENAMEAT2, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", -100, (long)"should-not-hit-root", 0) != -2 /* -ENOENT */) {
+        fail(122, "rename into deleted cwd did not return -ENOENT");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"/tmp/should-not-hit-root", 0) != -2 ||
+        sys3(NR_FACCESSAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
+        fail(123, "rename into deleted cwd leaked entry into /tmp root");
+    }
+
     if (sys1(NR_FCHDIR, root_fd) != 0) {
         fail(84, "fchdir(root_fd) failed");
     }
@@ -872,8 +927,7 @@ void guest_main(uintptr_t *sp) {
     if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
         fail(86, "unlinkat replacement renamed.txt failed");
     }
-    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0 ||
-        sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b-moved", 0x200 /* AT_REMOVEDIR */) != 0) {
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0) {
         fail(87, "unlinkat AT_REMOVEDIR failed");
     }
 

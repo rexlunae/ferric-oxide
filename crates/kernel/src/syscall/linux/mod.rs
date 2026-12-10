@@ -748,33 +748,84 @@ fn linux_mmap(
                 // regular files; materialize a private copy-on-write snapshot
                 // into anonymous pages and apply the requested protection.
                 //
-                // Always stage into a fresh non-fixed mapping first when
-                // `MAP_FIXED` / `MAP_FIXED_NOREPLACE` is requested so a failed
-                // read or permission error never destroys an existing mapping
-                // at `addr`.
+                // Always stage into a fresh non-fixed mapping outside the
+                // target `[addr, addr + aligned_len)` span (or exact-match
+                // `addr` when the span is completely free) so a failed read
+                // never destroys an existing mapping and the staging range
+                // never collides with itself during `mremap`.
                 let is_fixed = redox_flags.contains(MapFlags::MAP_FIXED);
                 let is_fixed_noreplace = redox_flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
-                let stage_map = Map {
-                    offset: 0,
-                    size: aligned_len,
-                    flags: MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
-                    address: if is_fixed || is_fixed_noreplace {
-                        0
-                    } else {
-                        addr
-                    },
-                };
-                let staged = match MemoryScheme::fmap_anonymous(
-                    &addrspace,
-                    &stage_map,
-                    false,
-                    MemoryType::Writeback,
-                    token,
-                ) {
-                    Ok(a) => a,
-                    Err(e) => {
+                let mut overlap_probes = vec::Vec::new();
+                let staged = if is_fixed || is_fixed_noreplace {
+                    let Some(target_end) = addr.checked_add(aligned_len) else {
                         release_description(desc, token);
-                        return Err(map_err(e));
+                        return Err(LinuxErrno::ENOMEM);
+                    };
+                    let mut chosen = None;
+                    for attempt in 0..3 {
+                        let hint = if attempt == 0 { target_end } else { 0 };
+                        let probe_map = Map {
+                            offset: 0,
+                            size: aligned_len,
+                            flags: MapFlags::MAP_PRIVATE
+                                | MapFlags::PROT_READ
+                                | MapFlags::PROT_WRITE,
+                            address: hint,
+                        };
+                        match MemoryScheme::fmap_anonymous(
+                            &addrspace,
+                            &probe_map,
+                            false,
+                            MemoryType::Writeback,
+                            token,
+                        ) {
+                            Ok(candidate) => {
+                                let cand_end = candidate.saturating_add(aligned_len);
+                                if candidate == addr || cand_end <= addr || candidate >= target_end
+                                {
+                                    chosen = Some(candidate);
+                                    break;
+                                }
+                                overlap_probes.push(candidate);
+                            }
+                            Err(e) => {
+                                for p in overlap_probes {
+                                    let _ = funmap(p, aligned_len, token);
+                                }
+                                release_description(desc, token);
+                                return Err(map_err(e));
+                            }
+                        }
+                    }
+                    for p in overlap_probes {
+                        let _ = funmap(p, aligned_len, token);
+                    }
+                    match chosen {
+                        Some(a) => a,
+                        None => {
+                            release_description(desc, token);
+                            return Err(LinuxErrno::ENOMEM);
+                        }
+                    }
+                } else {
+                    let stage_map = Map {
+                        offset: 0,
+                        size: aligned_len,
+                        flags: MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+                        address: addr,
+                    };
+                    match MemoryScheme::fmap_anonymous(
+                        &addrspace,
+                        &stage_map,
+                        false,
+                        MemoryType::Writeback,
+                        token,
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            release_description(desc, token);
+                            return Err(map_err(e));
+                        }
                     }
                 };
                 let req_prot = translate_prot(prot_raw);
@@ -802,6 +853,11 @@ fn linux_mmap(
                     }
                     if req_prot != (MapFlags::PROT_READ | MapFlags::PROT_WRITE) {
                         mprotect(staged, aligned_len, req_prot, token).map_err(map_err)?;
+                    }
+                    if (is_fixed || is_fixed_noreplace) && staged == addr {
+                        // Non-fixed placement landed directly on `addr`, so
+                        // the target span was free and is already populated.
+                        return Ok(staged);
                     }
                     if is_fixed_noreplace {
                         let mflags = MremapFlags::FIXED.bits() | req_prot.bits();

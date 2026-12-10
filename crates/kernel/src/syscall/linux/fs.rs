@@ -309,28 +309,36 @@ fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Op
     }
 }
 
-/// Reads the raw Redox `fpath` of an already-open description.
-fn raw_fpath_of(desc: &Arc<LockedFileDescription>, token: &mut CleanLockToken) -> Option<String> {
+/// Reads the raw Redox `fpath` of an already-open description, preserving
+/// scheme errors (such as `ENOENT` on an unlinked directory).
+fn raw_fpath_of(
+    desc: &Arc<LockedFileDescription>,
+    token: &mut CleanLockToken,
+) -> LinuxResult<String> {
     let mut fbuf = vec![0u8; PATH_MAX];
-    let flen = {
-        let (scheme_res, num) = {
-            let d = desc.read(token.token());
-            (d.scheme_ref.upgrade(), d.number)
-        };
-        match scheme_res {
-            Ok(s) => s.fpath_kernel(num, &mut fbuf, token).unwrap_or(0),
-            Err(_) => 0,
-        }
+    let (scheme, num) = {
+        let d = desc.read(token.token());
+        (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
     };
+    let flen = scheme
+        .fpath_kernel(num, &mut fbuf, token)
+        .map_err(map_err)?;
     let s = fbuf
         .get(..flen)
-        .and_then(|b| core::str::from_utf8(b).ok())?
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .ok_or(LinuxErrno::EINVAL)?
         .trim_end_matches('\0');
     if s.is_empty() {
-        None
-    } else {
-        Some(String::from(s))
+        return Err(LinuxErrno::ENOENT);
     }
+    Ok(String::from(s))
+}
+
+/// Returns `true` when `path` contains a complete `..` path component (not a
+/// substring like `build..old`).
+#[inline]
+fn has_parent_component(path: &str) -> bool {
+    path.split('/').any(|comp| comp == "..")
 }
 
 /// Returns the live Linux working directory path by querying `cwd_fd`'s
@@ -340,20 +348,18 @@ fn live_cwd_path(
     cwd_fd_opt: Option<FileHandle>,
     cached_cwd: &str,
     token: &mut CleanLockToken,
-) -> String {
+) -> LinuxResult<String> {
     if let Some(cwd_fd) = cwd_fd_opt
         && let Ok(cwd_desc) = file_description(cwd_fd, token)
     {
         let live = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
         release_description(cwd_desc, token);
-        if let Some(path) = live {
-            return path;
-        }
+        return live;
     }
     if cached_cwd.is_empty() {
-        String::from("/")
+        Ok(String::from("/"))
     } else {
-        String::from(cached_cwd)
+        Ok(String::from(cached_cwd))
     }
 }
 
@@ -388,7 +394,7 @@ fn resolve_dir_components(
     raw_dir: &str,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<LockedFileDescription>> {
-    if !raw_dir.contains("..") {
+    if !has_parent_component(raw_dir) {
         if raw_dir == "." {
             if start_dirfd == AT_FDCWD {
                 let (_, cwd_fd_opt, _, _, _) = current_ns_cwd(token);
@@ -437,9 +443,13 @@ fn resolve_dir_components(
         if comp.is_empty() || comp == "." {
             continue;
         }
-        let cur_linux = raw_fpath_of(&cur_desc, token)
-            .map(|s| redox_fpath_to_linux(&s))
-            .unwrap_or_else(|| String::from("/"));
+        let cur_linux = match raw_fpath_of(&cur_desc, token) {
+            Ok(s) => redox_fpath_to_linux(&s),
+            Err(err) => {
+                release_description(cur_desc, token);
+                return Err(err);
+            }
+        };
         let next_abs = if comp == ".." {
             match cur_linux.rsplit_once('/') {
                 Some(("", _)) | None => String::from("/"),
@@ -488,7 +498,7 @@ fn open_linux_description(
     }
 
     let (ns_fd_opt, cwd_fd_opt, cached_cwd, root_prefix, _umask) = current_ns_cwd(token);
-    let has_dotdot = raw_path.contains("..");
+    let has_dotdot = has_parent_component(raw_path);
     let had_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
     let eff_flags = if had_trailing_slash && (redox_flags & REDOX_O_SYMLINK) == 0 {
         redox_flags | REDOX_O_DIRECTORY
@@ -518,9 +528,13 @@ fn open_linux_description(
         };
         if leaf == "." || leaf == ".." {
             let dir_desc = resolve_dir_components(dirfd_raw, trimmed, token)?;
-            let dir_linux = raw_fpath_of(&dir_desc, token)
-                .map(|s| redox_fpath_to_linux(&s))
-                .unwrap_or_else(|| String::from("/"));
+            let dir_linux = match raw_fpath_of(&dir_desc, token) {
+                Ok(s) => redox_fpath_to_linux(&s),
+                Err(err) => {
+                    release_description(dir_desc, token);
+                    return Err(err);
+                }
+            };
             release_description(dir_desc, token);
             return open_absolute_with_ctx(
                 ns_fd_opt,
@@ -532,9 +546,13 @@ fn open_linux_description(
             );
         }
         let parent_desc = resolve_dir_components(dirfd_raw, parent_raw, token)?;
-        let parent_linux = raw_fpath_of(&parent_desc, token)
-            .map(|s| redox_fpath_to_linux(&s))
-            .unwrap_or_else(|| String::from("/"));
+        let parent_linux = match raw_fpath_of(&parent_desc, token) {
+            Ok(s) => redox_fpath_to_linux(&s),
+            Err(err) => {
+                release_description(parent_desc, token);
+                return Err(err);
+            }
+        };
         release_description(parent_desc, token);
         let target_abs = if parent_linux == "/" {
             format!("/{leaf}")
@@ -571,21 +589,19 @@ fn open_linux_description(
                 return open_absolute_resolved(&next_path, eff_flags, redox_fcntl_flags, token);
             }
             Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
-                let base_str_opt = raw_fpath_of(&base_desc, token);
+                let base_str_res = raw_fpath_of(&base_desc, token);
                 release_description(base_desc, token);
-                if let Some(base_str) = base_str_opt {
-                    let base_linux = redox_fpath_to_linux(&base_str);
-                    let abs = normalize_posix_path(&base_linux, raw_path);
-                    return open_absolute_with_ctx(
-                        ns_fd_opt,
-                        &root_prefix,
-                        &abs,
-                        eff_flags,
-                        redox_fcntl_flags,
-                        token,
-                    );
-                }
-                return Err(map_err(err));
+                let base_str = base_str_res?;
+                let base_linux = redox_fpath_to_linux(&base_str);
+                let abs = normalize_posix_path(&base_linux, raw_path);
+                return open_absolute_with_ctx(
+                    ns_fd_opt,
+                    &root_prefix,
+                    &abs,
+                    eff_flags,
+                    redox_fcntl_flags,
+                    token,
+                );
             }
             Err(err) => {
                 release_description(base_desc, token);
@@ -614,9 +630,9 @@ fn open_linux_description(
                     return open_absolute_resolved(&next_path, eff_flags, redox_fcntl_flags, token);
                 }
                 Err(err) if matches!(err.errno, EACCES | ENOSYS | EOPNOTSUPP) => {
-                    let live = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
+                    let live_res = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
                     release_description(cwd_desc, token);
-                    let base = live.unwrap_or(cached_cwd);
+                    let base = live_res?;
                     let abs = normalize_posix_path(&base, raw_path);
                     return open_absolute_with_ctx(
                         ns_fd_opt,
@@ -757,6 +773,13 @@ pub(super) fn linux_openat(
     let umask = context::current().read(token.token()).linux.umask;
     let flags_u32 = flags_raw as u32;
     let tr = linux_open_flags_to_redox(arch, flags_u32, mode_raw as u32, umask);
+
+    // On Linux, `open("foo/", O_CREAT, ...)` must fail (`EISDIR`) rather than
+    // forwarding `O_CREAT | O_DIRECTORY` (which Redox schemes interpret as
+    // `mkdir`). `O_PATH` already clears `REDOX_O_CREAT` in `tr.redox_flags`.
+    if path.ends_with('/') && (tr.redox_flags & REDOX_O_CREAT) != 0 {
+        return Err(LinuxErrno::EISDIR);
+    }
 
     // Reserve a lower descriptor slot BEFORE invoking the backing scheme so
     // `O_CREAT` / `O_TRUNC` can never mutate the filesystem when the table is
@@ -1097,7 +1120,7 @@ pub(super) fn linux_getcwd(buf_ptr: usize, size: usize, token: &mut CleanLockTok
         return Err(LinuxErrno::EINVAL);
     }
     let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
-    let cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token);
+    let cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token)?;
     let needed = cwd.len().checked_add(1).ok_or(LinuxErrno::ENAMETOOLONG)?;
     if size < needed {
         return Err(LinuxErrno::ERANGE);
@@ -1174,9 +1197,10 @@ pub(super) fn linux_chdir(path_ptr: usize, token: &mut CleanLockToken) -> LinuxR
     }
     let new_cwd = raw_fpath_of(&desc, token)
         .map(|s| redox_fpath_to_linux(&s))
-        .unwrap_or_else(|| {
+        .unwrap_or_else(|_| {
             let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
-            let old_cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token);
+            let old_cwd =
+                live_cwd_path(cwd_fd_opt, &cached_cwd, token).unwrap_or_else(|_| cached_cwd);
             normalize_posix_path(&old_cwd, &path)
         });
     replace_cwd_upper_fd(desc, new_cwd, token)
@@ -1198,7 +1222,7 @@ pub(super) fn linux_fchdir(fd: FileHandle, token: &mut CleanLockToken) -> LinuxR
     }
     let new_cwd = raw_fpath_of(&desc, token)
         .map(|s| redox_fpath_to_linux(&s))
-        .unwrap_or_else(|| String::from("/"));
+        .unwrap_or_else(|_| String::from("/"));
 
     // Clone the description reference for the upper cwd_fd slot and release
     // our temporary reference.
@@ -1420,7 +1444,13 @@ pub(super) fn linux_unlinkat(
     // non-directory parent errors).
     let parent_desc = resolve_dir_components(dirfd_raw, parent_raw, token)?;
 
-    let parent_fpath = raw_fpath_of(&parent_desc, token).unwrap_or_default();
+    let parent_fpath = match raw_fpath_of(&parent_desc, token) {
+        Ok(p) => p,
+        Err(err) => {
+            release_description(parent_desc, token);
+            return Err(err);
+        }
+    };
 
     // Linux `unlink("path/")` (without `AT_REMOVEDIR`) must never delete a
     // regular file: it returns `ENOTDIR` for non-directories and `EISDIR` for
@@ -1499,7 +1529,9 @@ pub(super) fn linux_renameat2(
     let (dst_parent_raw, dst_leaf, dst_trailing_slash) = split_parent_leaf_raw(&new_path)?;
 
     // Resolve both parent directories in real filesystem order from their live
-    // directory descriptors (`dirfd` / `cwd_fd`).
+    // directory descriptors (`dirfd` / `cwd_fd`). Propagate `fpath` errors
+    // (such as `ENOENT` on a deleted working directory) rather than falling
+    // back to the scheme root.
     let dst_parent_desc = resolve_dir_components(newdirfd, dst_parent_raw, token)?;
     let (dst_scheme_id, dst_parent_rel) = {
         let scheme_res = { dst_parent_desc.read(token.token()).scheme_ref.upgrade() };
@@ -1511,7 +1543,13 @@ pub(super) fn linux_renameat2(
             }
         };
         let sid = scheme.scheme_id();
-        let raw_fpath = raw_fpath_of(&dst_parent_desc, token).unwrap_or_default();
+        let raw_fpath = match raw_fpath_of(&dst_parent_desc, token) {
+            Ok(p) => p,
+            Err(err) => {
+                release_description(dst_parent_desc, token);
+                return Err(err);
+            }
+        };
         let rel = match split_explicit_scheme(&raw_fpath) {
             Some((_, r)) => String::from(r.trim_matches('/')),
             None => String::from(raw_fpath.trim_matches('/')),
@@ -1527,9 +1565,13 @@ pub(super) fn linux_renameat2(
     };
 
     let src_parent_desc = resolve_dir_components(olddirfd, old_parent_raw, token)?;
-    let src_parent_linux = raw_fpath_of(&src_parent_desc, token)
-        .map(|s| redox_fpath_to_linux(&s))
-        .unwrap_or_else(|| String::from("/"));
+    let src_parent_linux = match raw_fpath_of(&src_parent_desc, token) {
+        Ok(s) => redox_fpath_to_linux(&s),
+        Err(err) => {
+            release_description(src_parent_desc, token);
+            return Err(err);
+        }
+    };
     release_description(src_parent_desc, token);
     let src_abs = if src_parent_linux == "/" {
         format!("/{old_leaf}")
