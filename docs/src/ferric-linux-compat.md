@@ -215,9 +215,10 @@ rules.
       (`/sys/class/{drm,input,block,net,tty,misc}`), `/sys/dev/{char,block}`,
       `/sys/fs`, and `/sys/kernel`.
     - `devfsd` (`/scheme/dev` → `/dev`): `/dev/{null,zero,full,random,urandom,
-      tty,ptmx,pts/*,shm/*,fd,stdin,stdout,stderr,dri,input}` with an in-memory
-      sticky-bit `/dev/shm` tmpfs store and `-ENOSPC` write enforcement on
-      `/dev/full`.
+      tty,ptmx,pts/*,shm/*,fd,stdin,stdout,stderr,dri/*,input/*}` with an
+      in-memory sticky-bit `/dev/shm` tmpfs store, `-ENOSPC` write enforcement
+      on `/dev/full`, and live `/dev/dri/{cardN,renderD<128+N>}` and
+      `/dev/input/eventN` discovery backed by active display and input schemes.
   - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
     `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control/status
     handle (with extended v2 config carrying `initial_brk`, inherited `umask`,
@@ -263,6 +264,19 @@ rules.
       `kill`/`tgkill`/`tkill`, and full `x86_64` + `aarch64` `rt_sigframe`
       delivery/restoration (`rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
       `sigaltstack`, `rt_sigreturn`).
+    - Event loops, IPC, `memfd`, and `AF_UNIX` (`scheme/linux_ipc.rs`,
+      `linux/ipc.rs`): kernel scheme `GlobalSchemes::LinuxIpc` backing
+      `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`
+      (level-triggered, `EPOLLET`, `EPOLLONESHOT`), `poll`/`ppoll`,
+      `eventfd`/`eventfd2` (`EFD_SEMAPHORE`), `timerfd_create`/
+      `timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`,
+      `memfd_create` (with `F_ADD_SEALS`/`F_GET_SEALS` and zero-copy
+      `MAP_SHARED` `mmap`), and `AF_UNIX` `socket`/`socketpair`/`bind`/
+      `listen`/`accept`/`accept4`/`connect`/`getsockname`/`getpeername`/
+      `sendto`/`recvfrom`/`sendmsg`/`recvmsg`/`shutdown`/`setsockopt`/
+      `getsockopt` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, path &
+      abstract namespaces, `SO_PEERCRED`, and `SCM_RIGHTS` file-descriptor
+      passing across processes).
   - `crates/relibc/redox-rt/src/proc.rs` & `userspace/base/bootstrap/src/procmgr.rs`:
     automatic Linux ELF64 detection in `fexec_impl` (handling static ELF64 and
     `PT_INTERP` dynamic linkers, incremental `PT_NOTE` scanning, 16-byte-aligned
@@ -273,17 +287,19 @@ rules.
   - `recipes/tests/ferric-linux-abi-test`: end-to-end KVM smoke test executing
     a freestanding static Linux ELF64 binary plus a freestanding `PT_INTERP`
     dynamic ELF64 binary and interpreter in QEMU (`config/ferric-smoke.toml`),
-    verifying L2a + L2b + L2c + L3 syscalls (including caught signals on
+    verifying L2a + L2b + L2c + L3 + L4 syscalls (including caught signals on
     `sigaltstack`, CoW `fork` + `wait4`, `SIGUSR2` fatal signal reaping,
     `clone` worker threads + `futex` join, `vfork` + Linux-to-Linux static and
     `PT_INTERP` `execve`, live `/proc`, `/sys`, and `/dev` scheme daemons,
-    `statfs` superblock magics, and `chroot` sysroot isolation).
-- **Remaining work (L4–L5):**
-  - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`
-    `SCM_RIGHTS`, and `/dev/dri` + `/dev/input` backends for Linux Wayland and
-    COSMIC (L4).
-  - Cross-tested Linux vs Ferric behavioral test suite and performance
-    comparisons on both `x86_64` and `aarch64` (L5).
+    `statfs` superblock magics, `chroot` sysroot isolation, `eventfd2`,
+    `timerfd_*` + `epoll_pwait`, `signalfd4` + `ppoll`, `memfd_create` seals +
+    zero-copy `MAP_SHARED` over `AF_UNIX` `SCM_RIGHTS`, named `AF_UNIX`
+    `bind`/`listen`/`connect`/`accept4` + `SO_PEERCRED`, and abstract
+    `SOCK_SEQPACKET` message boundaries).
+- **Remaining work (L5):**
+  - Cross-tested Linux vs Ferric behavioral test suite, full DRM/evdev ioctl
+    compatibility for unmodified Linux COSMIC Wayland workloads, and
+    performance comparisons on both `x86_64` and `aarch64` (L5).
 
 ## Clean-Room Policy and References
 

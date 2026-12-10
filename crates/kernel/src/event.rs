@@ -366,4 +366,8 @@ pub fn trigger_locked(
             ) {}
         }
     }
+
+    // Wake any Linux `epoll_wait` / `poll` waiters blocked on `LinuxIpc`.
+    #[cfg(feature = "linux_abi")]
+    crate::scheme::linux_ipc::notify_any_event(token);
 }

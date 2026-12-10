@@ -43,6 +43,7 @@ pub mod arch;
 pub mod elf;
 pub mod errno;
 pub mod fs;
+pub mod ipc;
 pub mod proc;
 pub mod types;
 

@@ -12,6 +12,7 @@
 #define NR_WRITE 1
 #define NR_CLOSE 3
 #define NR_FSTAT 5
+#define NR_POLL 7
 #define NR_LSEEK 8
 #define NR_MMAP 9
 #define NR_MPROTECT 10
@@ -29,6 +30,21 @@
 #define NR_MREMAP 25
 #define NR_DUP 32
 #define NR_GETPID 39
+#define NR_SOCKET 41
+#define NR_CONNECT 42
+#define NR_ACCEPT 43
+#define NR_SENDTO 44
+#define NR_RECVFROM 45
+#define NR_SENDMSG 46
+#define NR_RECVMSG 47
+#define NR_SHUTDOWN 48
+#define NR_BIND 49
+#define NR_LISTEN 50
+#define NR_GETSOCKNAME 51
+#define NR_GETPEERNAME 52
+#define NR_SOCKETPAIR 53
+#define NR_SETSOCKOPT 54
+#define NR_GETSOCKOPT 55
 #define NR_CLONE 56
 #define NR_FORK 57
 #define NR_VFORK 58
@@ -67,6 +83,8 @@
 #define NR_CLOCK_GETTIME 228
 #define NR_CLOCK_GETRES 229
 #define NR_EXIT_GROUP 231
+#define NR_EPOLL_WAIT 232
+#define NR_EPOLL_CTL 233
 #define NR_TGKILL 234
 #define NR_OPENAT 257
 #define NR_MKDIRAT 258
@@ -74,12 +92,22 @@
 #define NR_UNLINKAT 263
 #define NR_READLINKAT 267
 #define NR_FACCESSAT 269
+#define NR_PPOLL 271
 #define NR_SET_ROBUST_LIST 273
 #define NR_GET_ROBUST_LIST 274
+#define NR_EPOLL_PWAIT 281
+#define NR_TIMERFD_CREATE 283
+#define NR_TIMERFD_SETTIME 286
+#define NR_TIMERFD_GETTIME 287
+#define NR_ACCEPT4 288
+#define NR_SIGNALFD4 289
+#define NR_EVENTFD2 290
+#define NR_EPOLL_CREATE1 291
 #define NR_DUP3 292
 #define NR_PIPE2 293
 #define NR_PRLIMIT64 302
 #define NR_RENAMEAT2 316
+#define NR_MEMFD_CREATE 319
 #define NR_STATX 332
 #define LINUX_O_DIRECTORY 0200000
 
@@ -121,6 +149,10 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #elif defined(__aarch64__)
 
 #define NR_GETCWD 17
+#define NR_EVENTFD2 19
+#define NR_EPOLL_CREATE1 20
+#define NR_EPOLL_CTL 21
+#define NR_EPOLL_PWAIT 22
 #define NR_DUP 23
 #define NR_DUP3 24
 #define NR_FCNTL 25
@@ -145,10 +177,15 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_WRITEV 66
 #define NR_PREAD64 67
 #define NR_PWRITE64 68
+#define NR_PPOLL 73
+#define NR_SIGNALFD4 74
 #define NR_READLINKAT 78
 #define NR_NEWFSTATAT 79
 #define NR_FSTAT 80
 #define NR_FSYNC 82
+#define NR_TIMERFD_CREATE 85
+#define NR_TIMERFD_SETTIME 86
+#define NR_TIMERFD_GETTIME 87
 #define NR_EXIT 93
 #define NR_EXIT_GROUP 94
 #define NR_FUTEX 98
@@ -178,6 +215,21 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_GETEUID 175
 #define NR_GETEGID 177
 #define NR_GETTID 178
+#define NR_SOCKET 198
+#define NR_SOCKETPAIR 199
+#define NR_BIND 200
+#define NR_LISTEN 201
+#define NR_ACCEPT 202
+#define NR_CONNECT 203
+#define NR_GETSOCKNAME 204
+#define NR_GETPEERNAME 205
+#define NR_SENDTO 206
+#define NR_RECVFROM 207
+#define NR_SETSOCKOPT 208
+#define NR_GETSOCKOPT 209
+#define NR_SHUTDOWN 210
+#define NR_SENDMSG 211
+#define NR_RECVMSG 212
 #define NR_BRK 214
 #define NR_MUNMAP 215
 #define NR_MREMAP 216
@@ -185,9 +237,11 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_EXECVE 221
 #define NR_MMAP 222
 #define NR_MPROTECT 226
+#define NR_ACCEPT4 242
 #define NR_WAIT4 260
 #define NR_PRLIMIT64 261
 #define NR_RENAMEAT2 276
+#define NR_MEMFD_CREATE 279
 #define NR_STATX 291
 #define LINUX_O_DIRECTORY 040000
 
@@ -2186,6 +2240,370 @@ void guest_main(uintptr_t *sp) {
     wpid = sys4(NR_WAIT4, dpid, (long)&wstatus, 0, 0);
     if (wpid != dpid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 88) {
         fail(229, "PT_INTERP dynamic ELF64 execution did not return exit code 88");
+    }
+
+    /* --- Phase L4: epoll, poll/ppoll, eventfd2, timerfd, signalfd4, memfd, AF_UNIX + SCM_RIGHTS --- */
+    {
+        /* 1. eventfd2 (counter + semaphore modes) */
+        long efd = sys2(NR_EVENTFD2, 3, 00004000 | 02000000 /* EFD_NONBLOCK|EFD_CLOEXEC */);
+        if (efd < 0) {
+            fail(230, "eventfd2 failed");
+        }
+        uint64_t val = 0;
+        if (sys3(NR_READ, efd, (long)&val, 8) != 8 || val != 3) {
+            fail(231, "eventfd2 initial read mismatch");
+        }
+        if (sys3(NR_READ, efd, (long)&val, 8) != -11 /* -EAGAIN */) {
+            fail(232, "eventfd2 empty nonblock read did not return -EAGAIN");
+        }
+        val = 5;
+        if (sys3(NR_WRITE, efd, (long)&val, 8) != 8) {
+            fail(233, "eventfd2 write failed");
+        }
+        val = 0;
+        if (sys3(NR_READ, efd, (long)&val, 8) != 8 || val != 5) {
+            fail(234, "eventfd2 post-write read mismatch");
+        }
+
+        long s_efd = sys2(NR_EVENTFD2, 2, 1 | 00004000 | 02000000 /* EFD_SEMAPHORE|NONBLOCK|CLOEXEC */);
+        if (s_efd < 0) {
+            fail(235, "eventfd2 semaphore failed");
+        }
+        if (sys3(NR_READ, s_efd, (long)&val, 8) != 8 || val != 1 ||
+            sys3(NR_READ, s_efd, (long)&val, 8) != 8 || val != 1 ||
+            sys3(NR_READ, s_efd, (long)&val, 8) != -11) {
+            fail(236, "eventfd2 semaphore decrement semantics failed");
+        }
+        (void)sys1(NR_CLOSE, s_efd);
+
+        /* 2. timerfd_create / settime / gettime + epoll_create1 / ctl / pwait */
+        struct {
+            int64_t it_interval_sec;
+            int64_t it_interval_nsec;
+            int64_t it_value_sec;
+            int64_t it_value_nsec;
+        } tspec = {0, 0, 0, 5000000 /* 5 ms */}, cur_tspec = {0, 0, 0, 0};
+        long tfd = sys2(NR_TIMERFD_CREATE, 1 /* CLOCK_MONOTONIC */, 00004000 | 02000000);
+        if (tfd < 0) {
+            fail(237, "timerfd_create failed");
+        }
+        if (sys4(NR_TIMERFD_SETTIME, tfd, 0, (long)&tspec, 0) != 0) {
+            fail(238, "timerfd_settime failed");
+        }
+        if (sys2(NR_TIMERFD_GETTIME, tfd, (long)&cur_tspec) != 0) {
+            fail(239, "timerfd_gettime failed");
+        }
+
+        long epfd = sys1(NR_EPOLL_CREATE1, 02000000 /* EPOLL_CLOEXEC */);
+        if (epfd < 0) {
+            fail(240, "epoll_create1 failed");
+        }
+#if defined(__x86_64__)
+        struct __attribute__((packed)) linux_epoll_event {
+            uint32_t events;
+            uint64_t data;
+        };
+#else
+        struct linux_epoll_event {
+            uint32_t events;
+            uint32_t _pad;
+            uint64_t data;
+        };
+#endif
+        struct linux_epoll_event ev_add = {0};
+        ev_add.events = 0x001 /* EPOLLIN */;
+        ev_add.data = 0xdeadbeef0001ULL;
+        if (sys4(NR_EPOLL_CTL, epfd, 1 /* EPOLL_CTL_ADD */, tfd, (long)&ev_add) != 0) {
+            fail(241, "epoll_ctl ADD timerfd failed");
+        }
+        struct linux_epoll_event ev_out[4] = {{0}};
+        long n_ev = sys6(NR_EPOLL_PWAIT, epfd, (long)ev_out, 4, 2000, 0, 8);
+        if (n_ev != 1 || (ev_out[0].events & 0x001) == 0 || ev_out[0].data != 0xdeadbeef0001ULL) {
+            fail(242, "epoll_pwait did not wake on timerfd expiration");
+        }
+        uint64_t exp_cnt = 0;
+        if (sys3(NR_READ, tfd, (long)&exp_cnt, 8) != 8 || exp_cnt < 1) {
+            fail(243, "timerfd read after epoll_pwait failed");
+        }
+        if (sys4(NR_EPOLL_CTL, epfd, 2 /* EPOLL_CTL_DEL */, tfd, 0) != 0) {
+            fail(244, "epoll_ctl DEL timerfd failed");
+        }
+
+        /* Test EPOLLET + EPOLLONESHOT on eventfd */
+        ev_add.events = 0x001 | 0x80000000U | 0x40000000U /* EPOLLIN|EPOLLET|EPOLLONESHOT */;
+        ev_add.data = 0x12345678ULL;
+        if (sys4(NR_EPOLL_CTL, epfd, 1, efd, (long)&ev_add) != 0) {
+            fail(245, "epoll_ctl ADD eventfd failed");
+        }
+        val = 1;
+        if (sys3(NR_WRITE, efd, (long)&val, 8) != 8) {
+            fail(246, "eventfd write for epoll failed");
+        }
+        if (sys6(NR_EPOLL_PWAIT, epfd, (long)ev_out, 4, 100, 0, 8) != 1 ||
+            ev_out[0].data != 0x12345678ULL) {
+            fail(247, "epoll_pwait EPOLLONESHOT first trigger failed");
+        }
+        if (sys6(NR_EPOLL_PWAIT, epfd, (long)ev_out, 4, 0, 0, 8) != 0) {
+            fail(248, "epoll_pwait EPOLLONESHOT did not disarm");
+        }
+        if (sys3(NR_READ, efd, (long)&val, 8) != 8) {
+            fail(249, "eventfd drain failed");
+        }
+        (void)sys1(NR_CLOSE, epfd);
+        (void)sys1(NR_CLOSE, tfd);
+        (void)sys1(NR_CLOSE, efd);
+
+        /* 3. signalfd4 + ppoll */
+        uint64_t sfd_mask = 1ULL << (10 - 1); /* SIGUSR1 = 10 */
+        uint64_t old_mask = 0;
+        if (sys4(NR_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, (long)&sfd_mask, (long)&old_mask, 8) != 0) {
+            fail(250, "rt_sigprocmask block SIGUSR1 for signalfd4 failed");
+        }
+        long sfd = sys4(NR_SIGNALFD4, -1, (long)&sfd_mask, 8, 00004000 | 02000000);
+        if (sfd < 0) {
+            fail(251, "signalfd4 create failed");
+        }
+        uint8_t sinfo[128] = {0};
+        if (sys3(NR_READ, sfd, (long)sinfo, sizeof(sinfo)) != -11) {
+            fail(252, "signalfd4 empty read did not return -EAGAIN");
+        }
+        if (sys2(NR_KILL, self_pid, 10 /* SIGUSR1 */) != 0) {
+            fail(253, "kill(SIGUSR1) for signalfd4 failed");
+        }
+        struct {
+            int32_t fd;
+            int16_t events;
+            int16_t revents;
+        } pfd_arr[1] = {{(int32_t)sfd, 0x001 /* POLLIN */, 0}};
+        struct {
+            int64_t tv_sec;
+            int64_t tv_nsec;
+        } ptimeout = {0, 100000000};
+        if (sys5(NR_PPOLL, (long)pfd_arr, 1, (long)&ptimeout, 0, 8) != 1 ||
+            (pfd_arr[0].revents & 0x001) == 0) {
+            fail(254, "ppoll did not report POLLIN on signalfd4");
+        }
+        if (sys3(NR_READ, sfd, (long)sinfo, sizeof(sinfo)) != 128) {
+            fail(255, "signalfd4 read did not return 128 bytes");
+        }
+        uint32_t ssi_signo = 0;
+        for (size_t i = 0; i < 4; i++) {
+            ssi_signo |= ((uint32_t)sinfo[i]) << (8 * i);
+        }
+        if (ssi_signo != 10) {
+            fail(256, "signalfd4 ssi_signo != SIGUSR1");
+        }
+        (void)sys1(NR_CLOSE, sfd);
+        (void)sys4(NR_RT_SIGPROCMASK, 2 /* SIG_SETMASK */, (long)&old_mask, 0, 8);
+
+        /* 4. memfd_create + seals + MAP_SHARED zero-copy across AF_UNIX SCM_RIGHTS + fork */
+        long mfd = sys2(NR_MEMFD_CREATE, (long)"ferric-wl", 1 | 2 /* MFD_CLOEXEC|MFD_ALLOW_SEALING */);
+        if (mfd < 0) {
+            fail(257, "memfd_create failed");
+        }
+        if (sys2(NR_FTRUNCATE, mfd, 4096) != 0) {
+            fail(258, "memfd ftruncate failed");
+        }
+        if (sys3(NR_FCNTL, mfd, 1033 /* F_ADD_SEALS */, 2 | 4 /* F_SEAL_SHRINK|F_SEAL_GROW */) != 0) {
+            fail(259, "memfd F_ADD_SEALS failed");
+        }
+        if (sys3(NR_FCNTL, mfd, 1034 /* F_GET_SEALS */, 0) != (2 | 4)) {
+            fail(260, "memfd F_GET_SEALS mismatch");
+        }
+        if (sys2(NR_FTRUNCATE, mfd, 8192) != -1 /* -EPERM */) {
+            fail(261, "sealed memfd ftruncate did not fail with -EPERM");
+        }
+        char *shm_map = (char *)sys6(
+            NR_MMAP, 0, 4096, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, mfd, 0
+        );
+        if ((long)shm_map < 0 && (long)shm_map >= -4095) {
+            fail(262, "mmap(MAP_SHARED) on memfd failed");
+        }
+        const char *init_msg = "wl-shm-ok";
+        for (size_t i = 0; i < 10; i++) {
+            shm_map[i] = init_msg[i];
+        }
+
+        int sv[2] = {-1, -1};
+        if (sys4(NR_SOCKETPAIR, 1 /* AF_UNIX */, 1 | 02000000 /* SOCK_STREAM|SOCK_CLOEXEC */, 0, (long)sv) != 0) {
+            fail(263, "socketpair(AF_UNIX) failed");
+        }
+        long u_pid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+        if (u_pid < 0) {
+            fail(264, "fork for SCM_RIGHTS test failed");
+        }
+        if (u_pid == 0) {
+            (void)sys1(NR_CLOSE, sv[0]);
+            (void)sys1(NR_CLOSE, mfd);
+            char rbyte[8] = {0};
+            struct linux_iovec riov = {rbyte, sizeof(rbyte)};
+            union {
+                uint8_t buf[32];
+                uint64_t align;
+            } cbuf = {{0}};
+            struct {
+                void *msg_name;
+                uint32_t msg_namelen;
+                uint32_t _pad0;
+                struct linux_iovec *msg_iov;
+                size_t msg_iovlen;
+                void *msg_control;
+                size_t msg_controllen;
+                int32_t msg_flags;
+                int32_t _pad1;
+            } rmsg = {NULL, 0, 0, &riov, 1, cbuf.buf, sizeof(cbuf.buf), 0, 0};
+            long rn = sys3(NR_RECVMSG, sv[1], (long)&rmsg, 0);
+            if (rn != 2 || rbyte[0] != 'g' || rbyte[1] != 'o') {
+                sys1(NR_EXIT_GROUP, 71);
+            }
+            if (rmsg.msg_controllen < 20) {
+                sys1(NR_EXIT_GROUP, 72);
+            }
+            int32_t rx_fd = -1;
+            for (size_t i = 0; i < 4; i++) {
+                ((uint8_t *)&rx_fd)[i] = cbuf.buf[16 + i];
+            }
+            if (rx_fd < 0) {
+                sys1(NR_EXIT_GROUP, 73);
+            }
+            char rx_check[16] = {0};
+            if (sys4(NR_PREAD64, rx_fd, (long)rx_check, 9, 0) != 9 || !cstreq(rx_check, "wl-shm-ok")) {
+                sys1(NR_EXIT_GROUP, 74);
+            }
+            char *cmap = (char *)sys6(NR_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, rx_fd, 0);
+            if ((long)cmap < 0 && (long)cmap >= -4095) {
+                sys1(NR_EXIT_GROUP, 75);
+            }
+            const char *ack = "child-ack";
+            for (size_t i = 0; i < 10; i++) {
+                cmap[64 + i] = ack[i];
+            }
+            (void)sys2(NR_MUNMAP, (long)cmap, 4096);
+            (void)sys1(NR_CLOSE, rx_fd);
+            (void)sys1(NR_CLOSE, sv[1]);
+            sys1(NR_EXIT_GROUP, 0);
+        }
+        (void)sys1(NR_CLOSE, sv[1]);
+        char sbyte[2] = {'g', 'o'};
+        struct linux_iovec siov = {sbyte, 2};
+        union {
+            uint8_t buf[24];
+            uint64_t align;
+        } scbuf = {{0}};
+        /* cmsg_len = 20, cmsg_level = SOL_SOCKET (1), cmsg_type = SCM_RIGHTS (1), fd = mfd */
+        uint64_t clen = 20;
+        int32_t clevel = 1, ctype = 1, sfd_i32 = (int32_t)mfd;
+        for (size_t i = 0; i < 8; i++) scbuf.buf[i] = ((const uint8_t *)&clen)[i];
+        for (size_t i = 0; i < 4; i++) scbuf.buf[8 + i] = ((const uint8_t *)&clevel)[i];
+        for (size_t i = 0; i < 4; i++) scbuf.buf[12 + i] = ((const uint8_t *)&ctype)[i];
+        for (size_t i = 0; i < 4; i++) scbuf.buf[16 + i] = ((const uint8_t *)&sfd_i32)[i];
+        struct {
+            void *msg_name;
+            uint32_t msg_namelen;
+            uint32_t _pad0;
+            struct linux_iovec *msg_iov;
+            size_t msg_iovlen;
+            void *msg_control;
+            size_t msg_controllen;
+            int32_t msg_flags;
+            int32_t _pad1;
+        } smsg = {NULL, 0, 0, &siov, 1, scbuf.buf, 20, 0, 0};
+        if (sys3(NR_SENDMSG, sv[0], (long)&smsg, 0) != 2) {
+            fail(265, "sendmsg SCM_RIGHTS failed");
+        }
+        wstatus = 0;
+        wpid = sys4(NR_WAIT4, u_pid, (long)&wstatus, 0, 0);
+        if (wpid != u_pid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 0) {
+            fail(266, "SCM_RIGHTS child failed");
+        }
+        if (!cstreq(shm_map + 64, "child-ack")) {
+            fail(267, "parent did not observe child MAP_SHARED memfd write");
+        }
+        (void)sys2(NR_MUNMAP, (long)shm_map, 4096);
+        (void)sys1(NR_CLOSE, mfd);
+        (void)sys1(NR_CLOSE, sv[0]);
+
+        /* 5. Named AF_UNIX bind/listen/connect/accept4 + SO_PEERCRED + abstract SEQPACKET */
+        struct {
+            uint16_t sun_family;
+            char sun_path[108];
+        } sun = {1 /* AF_UNIX */, "/run/ferric-l4.sock"};
+        long srv = sys3(NR_SOCKET, 1, 1 | 02000000, 0);
+        long cli = sys3(NR_SOCKET, 1, 1 | 02000000, 0);
+        if (srv < 0 || cli < 0) {
+            fail(268, "socket(AF_UNIX, SOCK_STREAM) failed");
+        }
+        if (sys3(NR_BIND, srv, (long)&sun, 2 + 19 + 1) != 0) {
+            fail(269, "bind(/run/ferric-l4.sock) failed");
+        }
+        if (sys2(NR_LISTEN, srv, 4) != 0) {
+            fail(270, "listen(AF_UNIX) failed");
+        }
+        if (sys3(NR_CONNECT, cli, (long)&sun, 2 + 19 + 1) != 0) {
+            fail(271, "connect(/run/ferric-l4.sock) failed");
+        }
+        long acc = sys4(NR_ACCEPT4, srv, 0, 0, 02000000);
+        if (acc < 0) {
+            fail(272, "accept4(AF_UNIX) failed");
+        }
+        struct {
+            int32_t pid;
+            uint32_t uid;
+            uint32_t gid;
+        } peer_cred = {0, 0, 0};
+        uint32_t cred_len = sizeof(peer_cred);
+        if (sys5(NR_GETSOCKOPT, acc, 1 /* SOL_SOCKET */, 17 /* SO_PEERCRED */, (long)&peer_cred, (long)&cred_len) != 0 ||
+            peer_cred.pid != self_pid) {
+            fail(273, "getsockopt(SO_PEERCRED) failed");
+        }
+        if (sys3(NR_WRITE, cli, (long)"hello-ux", 8) != 8) {
+            fail(274, "write on connected AF_UNIX socket failed");
+        }
+        char ux_rb[16] = {0};
+        if (sys3(NR_READ, acc, (long)ux_rb, 8) != 8 || !cstreq(ux_rb, "hello-ux")) {
+            fail(275, "read on accepted AF_UNIX socket mismatch");
+        }
+        (void)sys2(NR_SHUTDOWN, cli, 2 /* SHUT_RDWR */);
+        (void)sys1(NR_CLOSE, acc);
+        (void)sys1(NR_CLOSE, cli);
+        (void)sys1(NR_CLOSE, srv);
+
+        /* Abstract namespace SOCK_SEQPACKET message boundary preservation */
+        struct {
+            uint16_t sun_family;
+            char sun_path[108];
+        } abs_sun = {1, {0}};
+        const char *abs_name = "ferric-l4-seq";
+        for (size_t i = 0; i < 13; i++) {
+            abs_sun.sun_path[1 + i] = abs_name[i];
+        }
+        long seq_s = sys3(NR_SOCKET, 1, 5 | 02000000 /* SOCK_SEQPACKET */, 0);
+        long seq_c = sys3(NR_SOCKET, 1, 5 | 02000000, 0);
+        if (seq_s < 0 || seq_c < 0 ||
+            sys3(NR_BIND, seq_s, (long)&abs_sun, 2 + 1 + 13) != 0 ||
+            sys2(NR_LISTEN, seq_s, 4) != 0 ||
+            sys3(NR_CONNECT, seq_c, (long)&abs_sun, 2 + 1 + 13) != 0) {
+            fail(276, "abstract SOCK_SEQPACKET setup failed");
+        }
+        long seq_a = sys4(NR_ACCEPT4, seq_s, 0, 0, 02000000);
+        if (seq_a < 0) {
+            fail(277, "abstract SOCK_SEQPACKET accept4 failed");
+        }
+        if (sys3(NR_WRITE, seq_c, (long)"msg1", 4) != 4 ||
+            sys3(NR_WRITE, seq_c, (long)"msg2", 4) != 4) {
+            fail(278, "SEQPACKET write failed");
+        }
+        char srb[16] = {0};
+        if (sys3(NR_READ, seq_a, (long)srb, sizeof(srb)) != 4 || !cstreq(srb, "msg1")) {
+            fail(279, "SEQPACKET first message boundary broken");
+        }
+        srb[0] = srb[1] = srb[2] = srb[3] = srb[4] = 0;
+        if (sys3(NR_READ, seq_a, (long)srb, sizeof(srb)) != 4 || !cstreq(srb, "msg2")) {
+            fail(280, "SEQPACKET second message boundary broken");
+        }
+        (void)sys1(NR_CLOSE, seq_a);
+        (void)sys1(NR_CLOSE, seq_c);
+        (void)sys1(NR_CLOSE, seq_s);
     }
 
     /* Unknown syscall must return -ENOSYS (-38) */

@@ -80,6 +80,9 @@ pub mod regbuf;
 pub mod ring;
 
 /// `memory:` - a scheme for accessing physical memory
+// Ferric Oxide: kernel-backed Linux ABI IPC/event objects (Phase L4, `kernel.linux_abi`).
+#[cfg(feature = "linux_abi")]
+pub mod linux_ipc;
 pub mod memory;
 
 /// Ferric Oxide: `kernel.pcache` - the shared page cache (`page_cache`)
@@ -598,6 +601,9 @@ pub const ALL_KERNEL_SCHEMES: &[GlobalSchemes] = &[
     // Ferric Oxide: see `pcache`.
     #[cfg(feature = "page_cache")]
     GlobalSchemes::Pcache,
+    // Ferric Oxide: see `linux_ipc`.
+    #[cfg(feature = "linux_abi")]
+    GlobalSchemes::LinuxIpc,
 ];
 
 // Ferric Oxide: 32 rather than 16, room for the fork's kernel schemes (`kernel.pcache` is
@@ -654,6 +660,11 @@ impl SchemeExt for GlobalSchemes {
             Self::Pcache => &pcache::PcacheScheme,
             #[cfg(not(feature = "page_cache"))]
             Self::Pcache => &AcpiScheme, // unreachable: not in ALL_KERNEL_SCHEMES
+            // Ferric Oxide: Linux ABI IPC/event scheme.
+            #[cfg(feature = "linux_abi")]
+            Self::LinuxIpc => &linux_ipc::LinuxIpcScheme,
+            #[cfg(not(feature = "linux_abi"))]
+            Self::LinuxIpc => &AcpiScheme, // unreachable: not in ALL_KERNEL_SCHEMES
         }
     }
     fn scheme_id(self) -> SchemeId {

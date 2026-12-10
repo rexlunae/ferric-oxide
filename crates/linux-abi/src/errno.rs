@@ -100,6 +100,14 @@ impl LinuxErrno {
     pub const EILSEQ: Self = Self(84);
     /// Socket operation on non-socket.
     pub const ENOTSOCK: Self = Self(88);
+    /// Message too long.
+    pub const EMSGSIZE: Self = Self(90);
+    /// Protocol not available.
+    pub const ENOPROTOOPT: Self = Self(92);
+    /// Protocol not supported.
+    pub const EPROTONOSUPPORT: Self = Self(93);
+    /// Socket type not supported.
+    pub const ESOCKTNOSUPPORT: Self = Self(94);
     /// Operation not supported.
     pub const EOPNOTSUPP: Self = Self(95);
     /// Address family not supported by protocol.
