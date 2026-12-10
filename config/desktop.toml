@@ -8,16 +8,15 @@ include = ["server.toml"]
 filesystem_size = 2048
 
 # Package settings
+# Ships the Redox-ported COSMIC Wayland stack. Unported upstream components
+# (cosmic-applets, cosmic-bg, cosmic-notifications, cosmic-osd) stay in
+# recipes/cosmic/ until their Redox wayland-rs/libcosmic ports exist.
 [packages]
 cosmic-app-library = {}
-cosmic-applets = {}
-cosmic-bg = {}
 cosmic-comp = {}
 cosmic-edit = {}
 cosmic-files = {}
 cosmic-icons = {}
-cosmic-notifications = {}
-cosmic-osd = {}
 cosmic-panel = {}
 cosmic-settings = {}
 cosmic-term = {}
@@ -102,9 +101,6 @@ if [ "${COSMIC_DEBUG:-0}" = "1" ]; then
     printenv
 fi
 
-cosmic-bg &
 cosmic-panel &
-cosmic-notifications &
-cosmic-osd &
-exec cosmic-term
+exec libcosmic-wayland_application
 """

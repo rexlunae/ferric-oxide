@@ -5,12 +5,14 @@ the default `desktop` image in `config/desktop.toml`. Orbital, `liborbital`,
 X11, and other inherited desktop environments (GNOME, KDE, XFCE, MATE, LXDE)
 have been removed from the repository.
 
-`config/desktop.toml` builds the COSMIC desktop stack (`cosmic-comp`,
-`cosmic-panel`, `cosmic-bg`, `cosmic-applets`, `cosmic-app-library`,
-`cosmic-notifications`, `cosmic-osd`, `cosmic-settings`, `cosmic-term`,
-`cosmic-files`, `cosmic-edit`, `cosmic-icons`, `cosmic-wallpapers`, and
-`libcosmic-wayland`) together with `libwayland`, `wayland-protocols`, `seatd`,
-`libxkbcommon`, `xkeyboard-config`, `libdrm`, and `mesa`.
+`config/desktop.toml` builds the Redox-ported COSMIC Wayland stack
+(`cosmic-comp`, `cosmic-panel`, `cosmic-app-library`, `cosmic-settings`,
+`cosmic-term`, `cosmic-files`, `cosmic-edit`, `cosmic-icons`,
+`cosmic-wallpapers`, and `libcosmic-wayland`) together with `libwayland`,
+`wayland-protocols`, `seatd`, `libxkbcommon`, `xkeyboard-config`, `libdrm`, and
+`mesa`. Unported upstream components (`cosmic-applets`, `cosmic-bg`,
+`cosmic-notifications`, `cosmic-osd`) remain in `recipes/cosmic/` for future
+porting work and are not yet part of the default desktop image.
 
 `/usr/lib/init.d/20_cosmic` launches `/usr/bin/cosmic-session` directly on VT 3,
 which starts `cosmic-comp wayland-session`. Loader, Rust, and Wayland protocol
