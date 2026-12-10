@@ -92,8 +92,12 @@ fn snapshots(token: &mut CleanLockToken) -> Vec<Snapshot> {
         // Export Linux TIDs for Linux ABI contexts so `/proc/<pid>/task/<tid>`
         // and `/proc/thread-self` match `gettid(2)` instead of internal debug IDs.
         #[cfg(feature = "linux_abi")]
-        let id = if context.abi == ferric_linux_abi::Abi::Linux && context.linux.tid != 0 {
-            context.linux.tid as u32
+        let id = if context.abi == ferric_linux_abi::Abi::Linux {
+            if context.linux.tid != 0 {
+                context.linux.tid as u32
+            } else {
+                context.pid as u32
+            }
         } else {
             context.debug_id
         };
