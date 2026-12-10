@@ -2468,21 +2468,17 @@ impl<'a> ProcScheme<'a> {
                 return SendResult::Succeeded;
             }
 
-            let Some(mut sig_pctl) = target_proc.sig_pctl.as_ref() else {
-                // Linux ABI processes do not register Redox `sig_pctl`; detect
-                // them via `proc:<id>/abi` and route group, stop/cont, SIGKILL,
-                // and cross-ABI signals through their privileged `status_hndl`.
-                let is_linux = target_proc.threads.first().is_some_and(|t| {
-                    t.borrow().fd.dup(b"abi").ok().is_some_and(|abi_hndl| {
-                        let mut buf = [0u8; 3];
-                        matches!(abi_hndl.read(&mut buf), Ok(3) if buf[0] == 1)
-                    })
-                });
-                if !is_linux {
-                    log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
-                    return SendResult::Invalid;
-                }
-
+            // Check current ABI first via `proc:<id>/abi`: a native Redox
+            // process that exec'd a Linux binary in place can still retain its
+            // pre-exec `sig_pctl` mapping in `procmgr`, so Linux ABI delivery
+            // must take precedence over `sig_pctl` presence.
+            let is_linux = target_proc.threads.first().is_some_and(|t| {
+                t.borrow().fd.dup(b"abi").ok().is_some_and(|abi_hndl| {
+                    let mut buf = [0u8; 3];
+                    matches!(abi_hndl.read(&mut buf), Ok(3) if buf[0] == 1)
+                })
+            });
+            if is_linux {
                 const LINUX_SIGNAL_VERB: usize = 0x4c49_4e58;
                 // Handle Linux default self-stop (`128 + stop_sig`) preserving
                 // exact `WSTOPSIG` (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
@@ -2568,10 +2564,14 @@ impl<'a> ProcScheme<'a> {
                 } else {
                     SendResult::Invalid
                 };
-            };
+            }
             if is_linux_ctrl {
                 return SendResult::Invalid;
             }
+            let Some(mut sig_pctl) = target_proc.sig_pctl.as_ref() else {
+                log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
+                return SendResult::Invalid;
+            };
             log::trace!("PCTL {:#x?}", **sig_pctl);
             log::trace!(
                 "STS {:?} NTHRD {}",

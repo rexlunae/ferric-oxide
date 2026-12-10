@@ -1560,13 +1560,13 @@ void guest_main(uintptr_t *sp) {
     if (wpid != spid || (wstatus & 0xff) != 0x7f || ((wstatus >> 8) & 0xff) != 20) {
         fail(180, "wait4(WUNTRACED) after SIGTSTP did not report WSTOPSIG=SIGTSTP");
     }
-    if (sys2(NR_KILL, spid, 18 /* SIGCONT */) != 0) {
-        fail(181, "kill(child, SIGCONT) after SIGTSTP failed");
+    if (sys3(NR_TGKILL, spid, spid, 18 /* SIGCONT */) != 0) {
+        fail(181, "tgkill(child, child, SIGCONT) after SIGTSTP failed");
     }
     wstatus = 0;
     wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 8 /* WCONTINUED */, 0);
     if (wpid != spid || wstatus != 0xffff) {
-        fail(182, "wait4(WCONTINUED) after SIGTSTP+SIGCONT did not report continued status");
+        fail(182, "wait4(WCONTINUED) after SIGTSTP+tgkill(SIGCONT) did not report continued status");
     }
     if (sys2(NR_KILL, -spid, 15 /* SIGTERM */) != 0) {
         fail(177, "kill(-pgid, SIGTERM) to Linux process group failed");
@@ -1575,6 +1575,30 @@ void guest_main(uintptr_t *sp) {
     wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 0, 0);
     if (wpid != spid || (wstatus & 0x7f) != 15) {
         fail(178, "wait4 after kill(-pgid, SIGTERM) did not report SIGTERM");
+    }
+
+    /* Thread-directed SIGCONT must discard pending stop signals (SIGTSTP) */
+    uint64_t tstp_mask = 1ULL << (20 - 1);
+    uint64_t old_mask_tstp = 0;
+    if (sys4(NR_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, (long)&tstp_mask, (long)&old_mask_tstp, 8) != 0) {
+        fail(183, "rt_sigprocmask(SIG_BLOCK, SIGTSTP) failed");
+    }
+    if (sys2(NR_KILL, self_pid, 20 /* SIGTSTP */) != 0) {
+        fail(184, "kill(self, SIGTSTP) while blocked failed");
+    }
+    uint64_t pend_tstp = 0;
+    if (sys2(NR_RT_SIGPENDING, (long)&pend_tstp, 8) != 0 || (pend_tstp & tstp_mask) == 0) {
+        fail(185, "rt_sigpending did not observe blocked SIGTSTP");
+    }
+    if (sys3(NR_TGKILL, self_pid, self_tid, 18 /* SIGCONT */) != 0) {
+        fail(186, "tgkill(self, self, SIGCONT) failed");
+    }
+    pend_tstp = 0;
+    if (sys2(NR_RT_SIGPENDING, (long)&pend_tstp, 8) != 0 || (pend_tstp & tstp_mask) != 0) {
+        fail(187, "tgkill(SIGCONT) did not discard pending SIGTSTP");
+    }
+    if (sys4(NR_RT_SIGPROCMASK, 2 /* SIG_SETMASK */, (long)&old_mask_tstp, 0, 8) != 0) {
+        fail(188, "rt_sigprocmask restore after SIGTSTP test failed");
     }
 
     /* --- Phase L2c: vfork + Linux-to-Linux execve + FD_CLOEXEC + SIG_IGN --- */

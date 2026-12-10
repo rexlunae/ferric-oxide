@@ -273,9 +273,62 @@ fn kill_linux_thread_group(
     Ok(0)
 }
 
-/// Ensures a target Linux thread group has a shared [`LinuxSignalTable`] and
-/// queues a process-directed signal into `shared_pending`, waking an unblocked
-/// thread in `target_pid` if one exists.
+/// Bitmask of POSIX/Linux job-control stop signals discarded when `SIGCONT`
+/// is generated for a process or any of its threads.
+#[inline]
+fn stop_signals_mask() -> u64 {
+    sig_bit(sig::SIGSTOP).unwrap_or(0)
+        | sig_bit(sig::SIGTSTP).unwrap_or(0)
+        | sig_bit(sig::SIGTTIN).unwrap_or(0)
+        | sig_bit(sig::SIGTTOU).unwrap_or(0)
+}
+
+/// Collects all live Linux threads belonging to `target_pid`.
+fn collect_linux_thread_group(
+    target_pid: usize,
+    token: &mut CleanLockToken,
+) -> Vec<Arc<context::ContextLock>> {
+    let mut members = Vec::new();
+    let mut l1 = token.token();
+    let mut contexts_guard = context::contexts(l1.downgrade());
+    let (contexts, mut l2) = contexts_guard.token_split();
+    for ctx_ref in contexts.iter() {
+        let ctx_arc = &ctx_ref.0;
+        let guard = ctx_arc.read(l2.token());
+        if guard.abi == Abi::Linux && !guard.status.is_dead() && guard.pid == target_pid {
+            members.push(Arc::clone(ctx_arc));
+        }
+    }
+    members
+}
+
+/// Discards all pending job-control stop signals (`SIGSTOP`, `SIGTSTP`,
+/// `SIGTTIN`, `SIGTTOU`) from both the thread-group shared queue and every
+/// thread's private pending set for `target_pid`.
+fn clear_pending_stop_signals(target_pid: usize, token: &mut CleanLockToken) {
+    let stop_mask = stop_signals_mask();
+    let members = collect_linux_thread_group(target_pid, token);
+    let mut cleared_shared = false;
+    for member in &members {
+        let shared = {
+            let mut g = member.write(token.token());
+            g.linux.sigpending &= !stop_mask;
+            if !cleared_shared {
+                g.linux.shared_pending.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(queue) = shared {
+            queue.write(token.token()).pending &= !stop_mask;
+            cleared_shared = true;
+        }
+    }
+}
+
+/// Ensures a target Linux thread group has a `LinuxSharedPending` queue and
+/// queues a process-directed signal into it, waking an unblocked thread in
+/// `target_pid` if one exists.
 fn queue_process_signal_inner(
     target_pid: usize,
     signum: u32,
@@ -283,19 +336,7 @@ fn queue_process_signal_inner(
     sender_pid: i32,
     token: &mut CleanLockToken,
 ) -> bool {
-    let mut members = Vec::new();
-    {
-        let mut l1 = token.token();
-        let mut contexts_guard = context::contexts(l1.downgrade());
-        let (contexts, mut l2) = contexts_guard.token_split();
-        for ctx_ref in contexts.iter() {
-            let ctx_arc = &ctx_ref.0;
-            let guard = ctx_arc.read(l2.token());
-            if guard.abi == Abi::Linux && !guard.status.is_dead() && guard.pid == target_pid {
-                members.push(Arc::clone(ctx_arc));
-            }
-        }
-    }
+    let members = collect_linux_thread_group(target_pid, token);
     if members.is_empty() {
         return false;
     }
@@ -330,15 +371,12 @@ fn queue_process_signal_inner(
         chosen.unwrap_or(candidate)
     };
 
+    if signum == sig::SIGCONT {
+        clear_pending_stop_signals(target_pid, token);
+    }
+
     {
         let mut qg = queue.write(token.token());
-        if signum == sig::SIGCONT {
-            let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
-                | sig_bit(sig::SIGTSTP).unwrap_or(0)
-                | sig_bit(sig::SIGTTIN).unwrap_or(0)
-                | sig_bit(sig::SIGTTOU).unwrap_or(0);
-            qg.pending &= !stop_mask;
-        }
         qg.pending |= bit;
         let idx = (signum as usize).saturating_sub(1);
         if let Some(slot) = qg.pending_pid.get_mut(idx) {
@@ -346,19 +384,11 @@ fn queue_process_signal_inner(
         }
     }
 
-    // Wake an eligible thread that does not block `signum` (and clear any
-    // thread-local pending stop signals on SIGCONT).
+    // Wake an eligible thread that does not block `signum`.
     let mut woke = false;
     for member in &members {
         let wake_cpu = {
             let mut g = member.write(token.token());
-            if signum == sig::SIGCONT {
-                let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
-                    | sig_bit(sig::SIGTSTP).unwrap_or(0)
-                    | sig_bit(sig::SIGTTIN).unwrap_or(0)
-                    | sig_bit(sig::SIGTTOU).unwrap_or(0);
-                g.linux.sigpending &= !stop_mask;
-            }
             if !woke && (g.linux.sigmask & bit) == 0 {
                 g.unblock_no_ipi();
                 Some(g.cpu_id)
@@ -405,18 +435,14 @@ pub fn queue_signal_from_procmgr(
             crate::syscall::error::ESRCH,
         ));
     }
+    if signum == sig::SIGCONT {
+        clear_pending_stop_signals(target_pid, token);
+    }
     let mut guard = target.write(token.token());
     if guard.abi != Abi::Linux || guard.status.is_dead() {
         return Err(crate::syscall::error::Error::new(
             crate::syscall::error::ESRCH,
         ));
-    }
-    if signum == sig::SIGCONT {
-        let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
-            | sig_bit(sig::SIGTSTP).unwrap_or(0)
-            | sig_bit(sig::SIGTTIN).unwrap_or(0)
-            | sig_bit(sig::SIGTTOU).unwrap_or(0);
-        guard.linux.sigpending &= !stop_mask;
     }
     guard.linux.sigpending |= bit;
     let idx = (signum as usize).saturating_sub(1);
@@ -465,6 +491,10 @@ fn queue_signal_on_context(
         return kill_linux_thread_group(target_pid, sender_euid, token);
     }
     if signum == sig::SIGCONT {
+        // Generating `SIGCONT` discards pending stop signals throughout the
+        // target process before stopped threads are resumed, even when
+        // directed at a single thread (`tgkill`/`tkill`).
+        clear_pending_stop_signals(target_pid, token);
         // For thread-directed `SIGCONT` (`tgkill`/`tkill`), request a
         // resume-only `procmgr` unstop + `wait4(WCONTINUED)` notification
         // (`128 + SIGCONT`) so we do not double-enqueue `SIGCONT`, then
@@ -475,12 +505,12 @@ fn queue_signal_on_context(
             u64::from(sig::SIGCONT)
         };
         let mut empty = [];
-        let _ = call_procmgr(
+        call_procmgr(
             &mut empty,
             CallFlags::empty(),
             &[PROC_CALL_KILL, target_pid as u64, procmgr_sig],
             token,
-        );
+        )?;
         if !thread_directed {
             return Ok(0);
         }
