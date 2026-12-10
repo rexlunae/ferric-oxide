@@ -1,6 +1,16 @@
-#TODO compile and test
+#TODO port to Redox (needs Redox wayland-rs/libcosmic patches and non-systemd/D-Bus path)
 [source]
 git = "https://github.com/pop-os/cosmic-osd"
 shallow_clone = true
 [build]
-template = "cargo"
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+cookbook_cargo --no-default-features
+"""

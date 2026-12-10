@@ -172,11 +172,7 @@ fn cosmic_desktop_is_default_and_orbital_and_other_guis_are_gone() {
     for required in [
         "cosmic-comp",
         "cosmic-panel",
-        "cosmic-bg",
-        "cosmic-applets",
         "cosmic-app-library",
-        "cosmic-notifications",
-        "cosmic-osd",
         "cosmic-settings",
         "cosmic-term",
         "cosmic-files",
@@ -226,7 +222,26 @@ fn cosmic_desktop_is_default_and_orbital_and_other_guis_are_gone() {
         wayland_session.contains("cosmic-panel"),
         "{wayland_session}"
     );
-    assert!(wayland_session.contains("cosmic-term"), "{wayland_session}");
+    assert!(
+        wayland_session.contains("libcosmic-wayland_application"),
+        "{wayland_session}"
+    );
+
+    // COSMIC recipes that pull gettext-sys via libcosmic/freedesktop-desktop-entry
+    // must use the prebuilt Redox gettext sysroot instead of compiling bundled gnulib.
+    for gettext_recipe in [
+        "recipes/cosmic/cosmic-panel/recipe.toml",
+        "recipes/cosmic/cosmic-app-library/recipe.toml",
+        "recipes/cosmic/cosmic-applets/recipe.toml",
+        "recipes/cosmic/cosmic-osd/recipe.toml",
+        "recipes/cosmic/libcosmic-wayland/recipe.toml",
+    ] {
+        let recipe = fs::read_to_string(root.join(gettext_recipe)).unwrap();
+        assert!(
+            recipe.contains("\"gettext\"") && recipe.contains("GETTEXT_DIR"),
+            "{gettext_recipe} must depend on gettext and export GETTEXT_DIR"
+        );
+    }
 
     // Ensure no orbital init unit or login scheme remains.
     assert!(

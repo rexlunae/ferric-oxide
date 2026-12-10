@@ -5,12 +5,14 @@ branch = "redox-wayland"
 shallow_clone = true
 [build]
 dependencies = [
+    "gettext",
     "libwayland",
     "libxkbcommon",
 ]
 template = "custom"
 script = """
 DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 cookbook_cargo_packages application
 mv "${COOKBOOK_STAGE}/usr/bin/application" "${COOKBOOK_STAGE}/usr/bin/libcosmic-wayland_application"
 """
