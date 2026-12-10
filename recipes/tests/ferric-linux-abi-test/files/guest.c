@@ -879,6 +879,15 @@ void guest_main(uintptr_t *sp) {
     if (sys4(NR_PWRITE64, dd_fd, (long)"fixed!", 6, 0) != 6) {
         fail(115, "pwrite64 nested.txt failed");
     }
+    /* Trailing "/." on a regular file (including a name containing "..") must
+     * return -ENOTDIR and leave file contents untouched even with O_WRONLY|O_TRUNC. */
+    if (sys4(NR_OPENAT, -100, (long)"/tmp/ferric-linux-l2b-moved/build..old/nested.txt/.", 1 | 01000 | 02000000, 0) != -20 /* -ENOTDIR */) {
+        fail(124, "openat regular-file/. with O_WRONLY|O_TRUNC did not return -ENOTDIR");
+    }
+    char dd_check[8] = {0};
+    if (sys4(NR_PREAD64, dd_fd, (long)dd_check, 6, 0) != 6 || !cstreq(dd_check, "fixed!")) {
+        fail(125, "rejected openat regular-file/. truncated file contents");
+    }
     /* MAP_FIXED_NOREPLACE and MAP_FIXED of a ramfs file into a recently freed page must succeed */
     long free_slot = sys6(NR_MMAP, 0, 4096, 0x3, 0x22, -1, 0);
     if (free_slot < 0 || sys2(NR_MUNMAP, free_slot, 4096) != 0) {
@@ -929,6 +938,36 @@ void guest_main(uintptr_t *sp) {
     }
     if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0) {
         fail(87, "unlinkat AT_REMOVEDIR failed");
+    }
+
+    /* Exercise ramfs specifically via /scheme/logging (present in all images):
+     * MAP_PRIVATE snapshot fallback (non-fixed + MAP_FIXED_NOREPLACE + MAP_FIXED)
+     * and failed MAP_FIXED on O_WRONLY leaving original mapping intact. */
+    long rfd = sys4(NR_OPENAT, -100, (long)"/scheme/logging/ferric-linux-ramfs.txt",
+                    2 | 0100 | 01000 | 02000000 /* O_RDWR|O_CREAT|O_TRUNC|O_CLOEXEC */, 0644);
+    if (rfd >= 0) {
+        if (sys4(NR_PWRITE64, rfd, (long)"ramfs-ok!", 9, 0) != 9) {
+            fail(126, "pwrite64 ramfs failed");
+        }
+        long rm = sys6(NR_MMAP, 0, 4096, 0x1 /* PROT_READ */, 0x2 /* MAP_PRIVATE */, rfd, 0);
+        if (rm < 0 || ((const char *)(uintptr_t)rm)[0] != 'r' || ((const char *)(uintptr_t)rm)[8] != '!') {
+            fail(127, "ramfs MAP_PRIVATE snapshot mmap failed");
+        }
+        if (sys2(NR_MUNMAP, rm, 4096) != 0) {
+            fail(128, "ramfs munmap failed");
+        }
+        long rfnr = sys6(NR_MMAP, rm, 4096, 0x1, 0x100002 /* MAP_PRIVATE|MAP_FIXED_NOREPLACE */, rfd, 0);
+        if (rfnr != rm || ((const char *)(uintptr_t)rfnr)[0] != 'r') {
+            fail(129, "ramfs MAP_FIXED_NOREPLACE into freed slot failed");
+        }
+        if (sys6(NR_MMAP, rm, 4096, 0x1, 0x100002, rfd, 0) != -17 /* -EEXIST */) {
+            fail(130, "ramfs MAP_FIXED_NOREPLACE over occupied slot did not return -EEXIST");
+        }
+        (void)sys2(NR_MUNMAP, rfnr, 4096);
+        (void)sys1(NR_CLOSE, rfd);
+        if (sys3(NR_UNLINKAT, -100, (long)"/scheme/logging/ferric-linux-ramfs.txt", 0) != 0) {
+            fail(131, "unlinkat ramfs fixture failed");
+        }
     }
 
     /* Unknown syscall must return -ENOSYS (-38) */

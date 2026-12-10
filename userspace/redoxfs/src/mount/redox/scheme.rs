@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::mem;
 use std::str;
@@ -99,6 +99,11 @@ pub struct FileScheme<'sock, D: Disk> {
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
+    // Open handle IDs whose underlying node has been unlinked (last link
+    // removed) so `fpath` and relative `openat`/`unlinkat` report `ENOENT`
+    // instead of reusing a stale pre-removal path.
+    unlinked_handles: BTreeSet<usize>,
+
     proc_creds_capability: Fd,
 
     // Ferric Oxide: the kernel's page cache, when it has one (see `pcache`).
@@ -111,6 +116,14 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         self.other_scheme_fd_map.remove(&node_id);
         if let Some(pcache) = &mut self.pcache {
             pcache.removed(node_id);
+        }
+        for (&handle_id, handle) in &self.handles {
+            if handle
+                .resource()
+                .is_ok_and(|res| res.node_ptr().id() == node_id)
+            {
+                self.unlinked_handles.insert(handle_id);
+            }
         }
     }
 
@@ -150,6 +163,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
             handles: BTreeMap::new(),
             fmap: BTreeMap::new(),
             other_scheme_fd_map: BTreeMap::new(),
+            unlinked_handles: BTreeSet::new(),
             proc_creds_capability: {
                 libredox::Fd::open(
                     "/scheme/proc/proc-creds-capability",
@@ -782,6 +796,9 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
+        if path.is_relative() && self.unlinked_handles.contains(&dirfd) {
+            return Err(Error::new(ENOENT));
+        }
         let path_to_open = match Handle::get_resource_or(self.handles.get(&dirfd))? {
             // If pathname is absolute, then dirfd is ignored.
             Some(res) if path.is_relative() => resolve_path(res, path)?,
@@ -794,6 +811,9 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         let uid = ctx.uid;
         let gid = ctx.gid;
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
+        if path.is_relative() && self.unlinked_handles.contains(&dirfd) {
+            return Err(Error::new(ENOENT));
+        }
         let path = match Handle::get_resource_or(self.handles.get(&dirfd))? {
             // If pathname is absolute, then dirfd is ignored.
             Some(res) if path.is_relative() => resolve_path(res, path)?,
@@ -889,6 +909,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         use std::io::Write;
         // println!("Fpath {}, {:X} {}", id, buf.as_ptr() as usize, buf.len());
 
+        if self.unlinked_handles.contains(&id) {
+            return Err(Error::new(ENOENT));
+        }
+
         let mut writer = &mut buf[..];
 
         let handle = self.handles.get(&id);
@@ -944,28 +968,63 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
         // println!("Frename {}, {} from {}, {}", id, new_path, ctx.uid, ctx.gid);
 
-        let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+        let (old_path_owned, moved_node_id, new_path_owned, replaced) = {
+            let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
 
-        let old_path = file.redox_path();
-        let (_, Some(old_name)) = old_path.dirname_split() else {
-            return Err(Error::new(EPERM));
+            let old_path = file.redox_path();
+            let (_, Some(old_name)) = old_path.dirname_split() else {
+                return Err(Error::new(EPERM));
+            };
+
+            let scheme_name = &self.scheme_name;
+            let old_name = old_name.as_ref();
+            let old_path_owned = file.path().to_string();
+            let moved_node_id = file.node_ptr().id();
+            let replaced = self.fs.tx(|tx| {
+                let (orig_parent_ptr, _, new_parent, new_name) =
+                    Self::validate_new_link(scheme_name, file, &new_path, ctx, tx)?;
+
+                tx.rename_node_replaced(
+                    orig_parent_ptr,
+                    old_name,
+                    new_parent.ptr(),
+                    new_name.as_ref(),
+                )
+            })?;
+
+            (
+                old_path_owned,
+                moved_node_id,
+                new_path.as_ref().to_string(),
+                replaced,
+            )
         };
 
-        let scheme_name = &self.scheme_name;
-        let old_name = old_name.as_ref();
-        let replaced = self.fs.tx(|tx| {
-            let (orig_parent_ptr, _, new_parent, new_name) =
-                Self::validate_new_link(scheme_name, file, &new_path, ctx, tx)?;
-
-            tx.rename_node_replaced(
-                orig_parent_ptr,
-                old_name,
-                new_parent.ptr(),
-                new_name.as_ref(),
-            )
-        })?;
-
-        file.set_path(new_path.as_ref());
+        // Update cached paths on ALL open handles pointing to the renamed node
+        // or its descendants (such as an open `cwd_fd` or `dirfd`) so `fpath`
+        // and relative operations immediately reflect the new location.
+        let old_prefix = if old_path_owned.is_empty() {
+            None
+        } else {
+            Some(format!("{old_path_owned}/"))
+        };
+        for handle in self.handles.values_mut() {
+            let Ok(res) = handle.resource_mut() else {
+                continue;
+            };
+            if res.node_ptr().id() == moved_node_id {
+                res.set_path(&new_path_owned);
+            } else if let Some(ref prefix) = old_prefix {
+                if let Some(suffix) = res.path().strip_prefix(prefix.as_str()) {
+                    let updated = if new_path_owned.is_empty() {
+                        suffix.to_string()
+                    } else {
+                        format!("{new_path_owned}/{suffix}")
+                    };
+                    res.set_path(&updated);
+                }
+            }
+        }
         if let Some(node_id) = replaced {
             self.removed(node_id);
         }
@@ -1079,6 +1138,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
     fn on_close(&mut self, id: usize) {
         // println!("Close {}", id);
+        self.unlinked_handles.remove(&id);
         let Some(file) = self.handles.remove(&id) else {
             return;
         };

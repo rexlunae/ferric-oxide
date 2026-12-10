@@ -341,6 +341,36 @@ fn has_parent_component(path: &str) -> bool {
     path.split('/').any(|comp| comp == "..")
 }
 
+/// Returns `true` when `path` requires the resolved target to be a directory
+/// under POSIX/Linux rules (trailing `/` or final `.` component such as `/.`).
+#[inline]
+fn requires_directory(path: &str) -> bool {
+    if path == "/" {
+        return false;
+    }
+    if path.ends_with('/') {
+        return true;
+    }
+    matches!(path.rsplit('/').next(), Some("."))
+}
+
+/// Strips trailing `/` and `/.` components to inspect the underlying target
+/// path without mutating it.
+fn strip_trailing_dir_markers(path: &str) -> &str {
+    let mut cur = path;
+    loop {
+        let trimmed = cur.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "/";
+        }
+        if let Some(prefix) = trimmed.strip_suffix("/.") {
+            cur = if prefix.is_empty() { "/" } else { prefix };
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 /// Returns the live Linux working directory path by querying `cwd_fd`'s
 /// current `fpath` (so renames of the working directory are immediately
 /// reflected), falling back to the cached path only when `cwd_fd` is absent.
@@ -499,8 +529,8 @@ fn open_linux_description(
 
     let (ns_fd_opt, cwd_fd_opt, cached_cwd, root_prefix, _umask) = current_ns_cwd(token);
     let has_dotdot = has_parent_component(raw_path);
-    let had_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
-    let eff_flags = if had_trailing_slash && (redox_flags & REDOX_O_SYMLINK) == 0 {
+    let must_be_dir = requires_directory(raw_path);
+    let eff_flags = if must_be_dir && (redox_flags & REDOX_O_SYMLINK) == 0 {
         redox_flags | REDOX_O_DIRECTORY
     } else {
         redox_flags
@@ -776,9 +806,29 @@ pub(super) fn linux_openat(
 
     // On Linux, `open("foo/", O_CREAT, ...)` must fail (`EISDIR`) rather than
     // forwarding `O_CREAT | O_DIRECTORY` (which Redox schemes interpret as
-    // `mkdir`). `O_PATH` already clears `REDOX_O_CREAT` in `tr.redox_flags`.
-    if path.ends_with('/') && (tr.redox_flags & REDOX_O_CREAT) != 0 {
-        return Err(LinuxErrno::EISDIR);
+    // `mkdir`). Likewise, any write/create/truncate open on a path ending in
+    // `/` or `/.` must validate that the target is a directory BEFORE mutating
+    // the filesystem (so `open("/tmp/file/.", O_WRONLY|O_TRUNC)` returns
+    // `ENOTDIR` without truncating `file`). `O_PATH` already clears creation
+    // and truncation bits in `tr.redox_flags`.
+    if requires_directory(&path) {
+        if path.ends_with('/') && (tr.redox_flags & REDOX_O_CREAT) != 0 {
+            return Err(LinuxErrno::EISDIR);
+        }
+        let mutating_or_write = (tr.redox_flags & (REDOX_O_CREAT | syscall::flag::O_TRUNC)) != 0
+            || ((flags_u32 & O_PATH) == 0 && (flags_u32 & O_ACCMODE) != O_RDONLY);
+        if mutating_or_write {
+            let probe_path = strip_trailing_dir_markers(&path);
+            let probe = open_linux_description(dirfd_raw, probe_path, REDOX_O_STAT, 0, token)?;
+            let st = stat_from_description(&probe, token);
+            release_description(probe, token);
+            let st = st?;
+            return if (st.st_mode & MODE_TYPE) == MODE_DIR {
+                Err(LinuxErrno::EISDIR)
+            } else {
+                Err(LinuxErrno::ENOTDIR)
+            };
+        }
     }
 
     // Reserve a lower descriptor slot BEFORE invoking the backing scheme so
@@ -831,9 +881,9 @@ pub(super) fn linux_openat(
         }
     };
 
-    // If `O_PATH` or `O_DIRECTORY` was combined with a trailing slash on a
-    // non-directory, verify directory type before exposing the fd.
-    if path.ends_with('/') && path != "/" && (flags_u32 & O_PATH) != 0 {
+    // If `O_PATH` was combined with a trailing `/` or `/.` on a non-directory,
+    // verify directory type before exposing the fd.
+    if requires_directory(&path) && (flags_u32 & O_PATH) != 0 {
         let is_dir = stat_from_description(&desc, token)
             .map(|st| (st.st_mode & MODE_TYPE) == MODE_DIR)
             .unwrap_or(false);
