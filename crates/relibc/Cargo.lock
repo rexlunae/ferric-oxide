@@ -206,6 +206,15 @@ name = "ferric-hwrand"
 version = "0.1.0"
 
 [[package]]
+name = "ferric-linux-abi"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "simple_endian",
+ "thiserror",
+]
+
+[[package]]
 name = "ferric-procinfo"
 version = "0.1.0"
 
@@ -507,6 +516,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "ferric-hwrand",
+ "ferric-linux-abi",
  "ferric-procinfo",
  "generic-rt",
  "goblin",
@@ -662,6 +672,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "simple_endian"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fefb7154bf9471272770ebfc50bc8ce4c52b8394ac189288655966948ad611fa"
+dependencies = [
+ "simple_endian_derive",
+]
+
+[[package]]
+name = "simple_endian_derive"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eff6284c89365acc991ef7104aba51708740641a71296c933b7be99e17a5663"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -717,6 +747,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.7",
 ]
 
 [[package]]

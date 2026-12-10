@@ -190,21 +190,35 @@ rules.
   defaults to `false` during initial bring-up so default native Redox images
   remain unchanged; it will promote to default-on once L2/L3 smoke validation
   passes in CI.
-- **Implemented foundation (L1 / early L2):**
+- **Implemented foundation (L1 / L2a):**
   - `crates/linux-abi` (`ferric-linux-abi`): `no_std`, `#![deny(missing_docs)]`,
     `#![forbid(unsafe_code)]` crate defining `x86_64` and `aarch64` syscall
-    numbers, ABI structs and layout assertions, Linux↔Redox errno mapping,
-    ELF64 ABI detection, initial stack/`auxv` serialization, and `/proc`,
-    `/sys`, `/dev`, and sysroot path contracts with host unit tests.
+    numbers, ABI structs and layout assertions, Linux↔Redox errno and status
+    flag mapping, `proc:<id>/abi` wire config/status codecs, ELF64 ABI
+    detection, initial stack/`auxv` serialization, and `/proc`, `/sys`, `/dev`,
+    and sysroot path contracts with host unit tests.
   - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
-    `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control handle, and
-    initial `x86_64` + `aarch64` kernel syscall dispatcher covering core fd I/O,
-    `brk`/`mmap`/`munmap`/`mprotect`, `arch_prctl`, `futex`, clocks/sleep,
-    identity, `uname`, `getrandom`, and `exit`/`exit_group`.
-- **Remaining work (L2–L5):**
-  - Linux ELF64 loader + `procmgr` auto-detection and `execve`/`clone`/`wait4`
-    lifecycle, plus Linux signal frames (`rt_sigaction`, `rt_sigprocmask`,
-    `rt_sigreturn`).
+    `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control/status
+    handle (with atomic `execve` switch on `AwaitingAddrSpaceChange`),
+    per-descriptor `FD_CLOEXEC` and lowest-free-slot allocation on `FdTbl`,
+    and initial `x86_64` + `aarch64` kernel syscall dispatcher covering core fd
+    I/O, `pipe`/`pipe2`, `brk`/`mmap`/`munmap`/`mprotect`, `arch_prctl`,
+    `futex` (with relative-to-monotonic timeout conversion), clocks/sleep,
+    identity, `uname`, `getrandom`, and `exit`/`exit_group` (with
+    `clear_child_tid` cleanup on all exit paths).
+  - `crates/relibc/redox-rt/src/proc.rs` & `userspace/base/bootstrap/src/procmgr.rs`:
+    automatic Linux ELF64 detection in `fexec_impl` (handling static ELF64 and
+    `PT_INTERP` dynamic linkers, 16-byte-aligned Linux stack and standard
+    `auxv`, initial `brk` handoff, and clean `ENOEXEC` rejection when
+    `kernel.linux_abi` is disabled) plus Linux exit-code reaping in `procmgr`.
+  - `recipes/tests/ferric-linux-abi-test`: end-to-end smoke test executing a
+    freestanding static Linux ELF64 binary in QEMU (`config/ferric-smoke.toml`).
+- **Remaining work (L2b–L5):**
+  - File/path syscalls (`openat`, `fstat`, `newfstatat`, `statx`, `getdents64`,
+    `getcwd`, `chdir`, `readlinkat`, `unlinkat`, `mkdirat`), process/thread
+    lifecycle (`clone`/`clone3`, `execve` from Linux contexts, `wait4`),
+    Linux signal frames (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`),
+    and dynamic `glibc`/`musl` interpreter bring-up.
   - Userspace `procfsd`, `sysfsd`, and `devfsd` scheme daemons and sysroot
     namespace mounting.
   - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`

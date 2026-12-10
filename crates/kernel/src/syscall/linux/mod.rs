@@ -7,6 +7,7 @@
 //!
 //! Unimplemented syscalls always return `-ENOSYS` and never fake success.
 
+use alloc::sync::Arc;
 use core::mem::size_of;
 
 use ferric_linux_abi::{
@@ -14,25 +15,29 @@ use ferric_linux_abi::{
     errno::LinuxErrno,
     types::{
         apply_linux_setfl_to_redox, redox_status_flags_to_linux, ClockId, FcntlCmd, FutexCmd,
-        MmapFlags, MmapProt, SeekWhence, Utsname, FD_CLOEXEC, O_CLOEXEC, UIO_MAXIOV,
+        MmapFlags, MmapProt, SeekWhence, Utsname, FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK, UIO_MAXIOV,
     },
 };
 
 use crate::{
-    context::{self, file::InternalFlags, memory::AddrSpace},
+    context::{
+        self,
+        file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
+        memory::AddrSpace,
+    },
     memory::PAGE_SIZE,
     scheme::{
         memory::{MemoryScheme, MemoryType},
-        FileHandle,
+        pipe, FileHandle,
     },
-    sync::CleanLockToken,
+    sync::{CleanLockToken, RwLock},
     syscall::{
         close,
-        data::{Map, TimeSpec},
+        data::{GlobalSchemes, Map, TimeSpec},
         dup2,
         error::Error,
         exit_this_context, file_op_generic, file_op_generic_ext,
-        flag::{MapFlags, FUTEX_WAKE, F_SETFL},
+        flag::{MapFlags, FUTEX_WAKE, F_SETFL, O_NONBLOCK as REDOX_O_NONBLOCK, O_RDONLY, O_WRONLY},
         fs::{duplicate_file, file_description, lseek_description, release_description},
         funmap, futex,
         futex::futex_wait_deadline,
@@ -144,6 +149,8 @@ fn dispatch_inner(
                 token,
             )
         }
+        LinuxSyscall::Pipe => linux_pipe2(a0, 0, token),
+        LinuxSyscall::Pipe2 => linux_pipe2(a0, a1, token),
         LinuxSyscall::Fcntl => linux_fcntl(FileHandle::from(a0), a1, a2, token),
         LinuxSyscall::Mmap => linux_mmap(a0, a1, a2, a3, a4, a5, token),
         LinuxSyscall::Munmap => {
@@ -346,7 +353,47 @@ fn linux_writev(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let total_req = validate_iov_total(iov_base, iovcnt)?;
-    let _positioned = descriptor_is_positioned(fd, token)?;
+    let description = file_description(fd, token).map_err(map_err)?;
+    let pipe_info = {
+        let desc = description.read(token.token());
+        if matches!(desc.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::Pipe)) {
+            Some((desc.number, desc.flags))
+        } else {
+            None
+        }
+    };
+    if let Some((pipe_id, pipe_flags)) = pipe_info {
+        let res = (|| {
+            if total_req == 0 {
+                return Ok(0);
+            }
+            let mut slices = alloc::vec::Vec::new();
+            for i in 0..iovcnt {
+                let (base, len) = read_iovec(iov_base, i)?;
+                if len == 0 {
+                    continue;
+                }
+                match UserSlice::ro(base, len) {
+                    Ok(buf) => slices.push(buf),
+                    Err(err) => {
+                        if slices.is_empty() {
+                            return Err(map_err(err));
+                        }
+                        break;
+                    }
+                }
+            }
+            let slice_total = slices
+                .iter()
+                .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+                .ok_or(LinuxErrno::EINVAL)?;
+            pipe::write_vectored(pipe_id, &slices, slice_total, pipe_flags, token).map_err(map_err)
+        })();
+        release_description(description, token);
+        return res;
+    }
+    release_description(description, token);
+
     if total_req == 0 {
         return Ok(0);
     }
@@ -382,6 +429,91 @@ fn linux_writev(
         }
     }
     Ok(total)
+}
+
+fn linux_pipe2(pipefd_ptr: usize, flags: usize, token: &mut CleanLockToken) -> LinuxResult {
+    let allowed = (O_CLOEXEC | O_NONBLOCK) as usize;
+    if flags & !allowed != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let cloexec = flags & (O_CLOEXEC as usize) != 0;
+    let nonblock = flags & (O_NONBLOCK as usize) != 0;
+    let dst = UserSlice::wo(pipefd_ptr, 8).map_err(map_err)?;
+
+    let (read_id, write_id) = pipe::pipe_pair(token).map_err(map_err)?;
+    let nb_flag = if nonblock { REDOX_O_NONBLOCK as u32 } else { 0 };
+    let read_desc = FileDescriptor {
+        description: Arc::new(RwLock::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
+            number: read_id,
+            flags: (O_RDONLY as u32) | nb_flag,
+            internal_flags: InternalFlags::empty(),
+        })),
+    };
+    let write_desc = FileDescriptor {
+        description: Arc::new(RwLock::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Pipe),
+            number: write_id,
+            flags: (O_WRONLY as u32) | nb_flag,
+            internal_flags: InternalFlags::empty(),
+        })),
+    };
+
+    let installed = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut subtoken) = current.token_split();
+        let mut files = context.files.write(subtoken.token());
+        match files.insert_file_at_least(0, read_desc, cloexec) {
+            Ok(rfd) => match files.insert_file_at_least(0, write_desc, cloexec) {
+                Ok(wfd) => Ok((rfd, wfd)),
+                Err((err, uninserted_w)) => {
+                    let removed_r = files.remove_file(rfd);
+                    Err((err, removed_r, Some(uninserted_w)))
+                }
+            },
+            Err((err, uninserted_r)) => Err((err, Some(uninserted_r), Some(write_desc))),
+        }
+    };
+
+    let (rfd, wfd) = match installed {
+        Ok(pair) => pair,
+        Err((err, fd_a, fd_b)) => {
+            if let Some(fd) = fd_a {
+                let _ = fd.close(token);
+            }
+            if let Some(fd) = fd_b {
+                let _ = fd.close(token);
+            }
+            return Err(map_err(err));
+        }
+    };
+
+    let Ok(rfd_i32) = i32::try_from(rfd.get()) else {
+        let _ = close(rfd, token);
+        let _ = close(wfd, token);
+        return Err(LinuxErrno::EMFILE);
+    };
+    let Ok(wfd_i32) = i32::try_from(wfd.get()) else {
+        let _ = close(rfd, token);
+        let _ = close(wfd, token);
+        return Err(LinuxErrno::EMFILE);
+    };
+    let mut raw = [0u8; 8];
+    if let Some(a) = raw.get_mut(..4) {
+        a.copy_from_slice(&rfd_i32.to_ne_bytes());
+    }
+    if let Some(b) = raw.get_mut(4..8) {
+        b.copy_from_slice(&wfd_i32.to_ne_bytes());
+    }
+    if let Err(err) = dst.copy_from_slice(&raw) {
+        let _ = close(rfd, token);
+        let _ = close(wfd, token);
+        return Err(map_err(err));
+    }
+    Ok(0)
 }
 
 fn linux_dup_min(

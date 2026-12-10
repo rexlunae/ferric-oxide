@@ -473,6 +473,14 @@ impl KernelScheme for ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
+                    #[cfg(feature = "linux_abi")]
+                    if let Some((new_abi, initial_brk)) = context.linux.pending_exec_abi.take() {
+                        context.abi = new_abi;
+                        context.linux = crate::context::LinuxContextState::new();
+                        context.linux.brk_base = initial_brk;
+                        context.linux.brk_current = initial_brk;
+                    }
+
                     Ok(context.set_addr_space(Some(new), token))
                 })?;
                 if let Some(old_ctx) = old_ctx
@@ -1308,16 +1316,34 @@ impl ContextHandle {
             }
             #[cfg(feature = "linux_abi")]
             Self::Abi => {
-                let mut byte = [0u8; 1];
-                buf.copy_to_slice(&mut byte)?;
-                let abi = ferric_linux_abi::Abi::from_wire(byte[0])
-                    .map_err(|_| Error::new(EINVAL))?;
-                let mut ctx = context.write(token.token());
-                if ctx.abi != abi {
-                    ctx.abi = abi;
-                    ctx.linux = crate::context::LinuxContextState::new();
+                let len = buf.len();
+                if len != 1 && len != ferric_linux_abi::AbiConfig::WIRE_LEN {
+                    return Err(Error::new(EINVAL));
                 }
-                Ok(1)
+                let mut raw = [0u8; ferric_linux_abi::AbiConfig::WIRE_LEN];
+                let slice = raw.get_mut(..len).ok_or(Error::new(EINVAL))?;
+                buf.copy_to_slice(slice)?;
+                let cfg =
+                    ferric_linux_abi::AbiConfig::from_wire(slice).map_err(|_| Error::new(EINVAL))?;
+                let initial_brk = usize::try_from(cfg.initial_brk).map_err(|_| Error::new(EINVAL))?;
+                let mut ctx = context.write(token.token());
+                if matches!(
+                    ctx.status,
+                    Status::HardBlocked {
+                        reason: HardBlockedReason::NotYetStarted
+                    }
+                ) {
+                    ctx.abi = cfg.abi;
+                    ctx.linux = crate::context::LinuxContextState::new();
+                    ctx.linux.brk_base = initial_brk;
+                    ctx.linux.brk_current = initial_brk;
+                } else {
+                    // Defer switching a running thread until its execve
+                    // AwaitingAddrSpaceChange commits the new ELF image, so the
+                    // loader's remaining Redox syscalls complete normally.
+                    ctx.linux.pending_exec_abi = Some((cfg.abi, initial_brk));
+                }
+                Ok(len)
             }
             ContextHandle::Status { privileged } => {
                 let mut args = buf.usizes();
@@ -1597,7 +1623,12 @@ impl ContextHandle {
             } // TODO: Replace write() with SYS_SENDFD?
             #[cfg(feature = "linux_abi")]
             ContextHandle::Abi => {
-                let wire = [context.read(token.token()).abi.to_wire()];
+                let ctx = context.read(token.token());
+                let status = ferric_linux_abi::AbiStatus {
+                    abi: ctx.abi,
+                    exit_status: ctx.linux.exit_status.map(|code| (code & 0xff) as u8),
+                };
+                let wire = status.to_wire();
                 buf.copy_common_bytes_from_slice(&wire)
             }
             ContextHandle::Status { .. } => {

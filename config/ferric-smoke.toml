@@ -87,6 +87,9 @@ ferric-iobench = "source"
 # Opens a queue socket on e1000d and exchanges ARP and ICMP with QEMU's gateway through its
 # own rings, in copy mode (drivers.net_bypass and kernel.regbuf, which CI turns on).
 ferric-netq-test = "source"
+# Executes a freestanding static Linux ELF64 binary through the Tier 1 Linux ABI
+# (kernel.linux_abi, which CI turns on); skips cleanly with ENOEXEC otherwise.
+ferric-linux-abi-test = "source"
 # fox is the system package manager: the installer records the image's packages
 # in fox's database, and the script below checks them against their signatures.
 fox = "source"
@@ -152,6 +155,7 @@ ferric-ioport-test || echo FERRIC_TEST_FAIL ioport exited with an error
 ferric-owner-test || echo FERRIC_TEST_FAIL owner exited with an error
 ferric-append-test || echo FERRIC_TEST_FAIL append exited with an error
 ferric-scheme-self-test || echo FERRIC_TEST_FAIL scheme-self-open exited with an error
+ferric-linux-abi-test || echo FERRIC_TEST_FAIL linux-abi exited with an error
 ferric-trace-test || echo FERRIC_TEST_FAIL trace exited with an error
 # Saves a capture through the ring mappings and reads it back, on a kernel with kernel.trace. The /scheme listing says
 # whether it has one, as in ferric-trace-test; the trace-overhead baseline image has none.
