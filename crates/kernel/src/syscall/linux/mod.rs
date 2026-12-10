@@ -7,7 +7,9 @@
 //!
 //! Unimplemented syscalls always return `-ENOSYS` and never fake success.
 
-use alloc::sync::Arc;
+mod fs;
+
+use alloc::{sync::Arc, vec};
 use core::mem::size_of;
 
 use ferric_linux_abi::{
@@ -15,7 +17,8 @@ use ferric_linux_abi::{
     errno::LinuxErrno,
     types::{
         apply_linux_setfl_to_redox, redox_status_flags_to_linux, ClockId, FcntlCmd, FutexCmd,
-        MmapFlags, MmapProt, SeekWhence, Utsname, FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK, UIO_MAXIOV,
+        MmapFlags, MmapProt, SeekWhence, Utsname, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
+        FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK, UIO_MAXIOV,
     },
 };
 
@@ -35,8 +38,8 @@ use crate::{
         close,
         data::{GlobalSchemes, Map, TimeSpec},
         dup2,
-        error::Error,
-        exit_this_context, file_op_generic, file_op_generic_ext,
+        error::{Error, ENOSYS, EOPNOTSUPP},
+        exit_this_context,
         flag::{MapFlags, FUTEX_WAKE, F_SETFL, O_NONBLOCK as REDOX_O_NONBLOCK, O_RDONLY, O_WRONLY},
         fs::{duplicate_file, file_description, lseek_description, release_description},
         funmap, futex,
@@ -58,6 +61,16 @@ fn map_err(err: Error) -> LinuxErrno {
 fn align_up_page(addr: usize) -> Option<usize> {
     let mask = PAGE_SIZE.checked_sub(1)?;
     addr.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Validates a Linux file descriptor integer, rejecting negative values and
+/// high-bit Redox upper-table handles (`UPPER_FDTBL_TAG`).
+#[inline]
+pub(super) fn lower_fd(raw: usize) -> LinuxResult<FileHandle> {
+    if raw > i32::MAX as usize {
+        return Err(LinuxErrno::EBADF);
+    }
+    Ok(FileHandle::from(raw))
 }
 
 /// Dispatches a Linux system call for a context running under
@@ -94,65 +107,63 @@ fn dispatch_inner(
     match call {
         LinuxSyscall::Read => {
             let buf = UserSlice::wo(a1, a2).map_err(map_err)?;
-            sys_read(FileHandle::from(a0), buf, token).map_err(map_err)
+            sys_read(lower_fd(a0)?, buf, token).map_err(map_err)
         }
         LinuxSyscall::Write => {
             let buf = UserSlice::ro(a1, a2).map_err(map_err)?;
-            sys_write(FileHandle::from(a0), buf, token).map_err(map_err)
+            sys_write(lower_fd(a0)?, buf, token).map_err(map_err)
         }
-        LinuxSyscall::Pread64 => {
-            let offset = u64::try_from(a3 as i64).map_err(|_| LinuxErrno::EINVAL)?;
-            let buf = UserSlice::wo(a1, a2).map_err(map_err)?;
-            file_op_generic_ext(FileHandle::from(a0), token, |scheme, _, desc, token| {
-                scheme.kreadoff(desc.number, buf, offset, desc.flags, desc.flags, token)
-            })
-            .map_err(map_err)
+        LinuxSyscall::Pread64 => fs::linux_pread64(lower_fd(a0)?, a1, a2, a3 as i64, token),
+        LinuxSyscall::Pwrite64 => fs::linux_pwrite64(lower_fd(a0)?, a1, a2, a3 as i64, token),
+        LinuxSyscall::Readv => linux_readv(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Writev => linux_writev(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Open => fs::linux_openat(arch, AT_FDCWD, a0, a1, a2, token),
+        LinuxSyscall::OpenAt => fs::linux_openat(arch, a0 as i32, a1, a2, a3, token),
+        LinuxSyscall::Fstat => fs::linux_fstat(arch, lower_fd(a0)?, a1, token),
+        LinuxSyscall::Stat => fs::linux_newfstatat(arch, AT_FDCWD, a0, a1, 0, token),
+        LinuxSyscall::Lstat => {
+            fs::linux_newfstatat(arch, AT_FDCWD, a0, a1, AT_SYMLINK_NOFOLLOW, token)
         }
-        LinuxSyscall::Pwrite64 => {
-            let offset = u64::try_from(a3 as i64).map_err(|_| LinuxErrno::EINVAL)?;
-            let buf = UserSlice::ro(a1, a2).map_err(map_err)?;
-            file_op_generic_ext(FileHandle::from(a0), token, |scheme, _, desc, token| {
-                scheme.kwriteoff(desc.number, buf, offset, desc.flags, desc.flags, token)
-            })
-            .map_err(map_err)
+        LinuxSyscall::NewFstatAt => fs::linux_newfstatat(arch, a0 as i32, a1, a2, a3 as u32, token),
+        LinuxSyscall::Statx => fs::linux_statx(a0 as i32, a1, a2 as u32, a3 as u32, a4, token),
+        LinuxSyscall::Access => fs::linux_faccessat(AT_FDCWD, a0, a1 as u32, 0, token),
+        LinuxSyscall::FaccessAt => fs::linux_faccessat(a0 as i32, a1, a2 as u32, 0, token),
+        LinuxSyscall::FaccessAt2 => fs::linux_faccessat(a0 as i32, a1, a2 as u32, a3 as u32, token),
+        LinuxSyscall::Getcwd => fs::linux_getcwd(a0, a1, token),
+        LinuxSyscall::Chdir => fs::linux_chdir(a0, token),
+        LinuxSyscall::Fchdir => fs::linux_fchdir(lower_fd(a0)?, token),
+        LinuxSyscall::Getdents64 => fs::linux_getdents64(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Readlink => fs::linux_readlinkat(AT_FDCWD, a0, a1, a2, token),
+        LinuxSyscall::ReadlinkAt => fs::linux_readlinkat(a0 as i32, a1, a2, a3, token),
+        LinuxSyscall::Mkdir => fs::linux_mkdirat(AT_FDCWD, a0, a1 as u32, token),
+        LinuxSyscall::MkdirAt => fs::linux_mkdirat(a0 as i32, a1, a2 as u32, token),
+        LinuxSyscall::Unlink => fs::linux_unlinkat(AT_FDCWD, a0, 0, token),
+        LinuxSyscall::Rmdir => fs::linux_unlinkat(AT_FDCWD, a0, AT_REMOVEDIR, token),
+        LinuxSyscall::UnlinkAt => fs::linux_unlinkat(a0 as i32, a1, a2 as u32, token),
+        LinuxSyscall::Rename => fs::linux_renameat2(AT_FDCWD, a0, AT_FDCWD, a1, 0, token),
+        LinuxSyscall::RenameAt => fs::linux_renameat2(a0 as i32, a1, a2 as i32, a3, 0, token),
+        LinuxSyscall::RenameAt2 => {
+            fs::linux_renameat2(a0 as i32, a1, a2 as i32, a3, a4 as u32, token)
         }
-        LinuxSyscall::Readv => linux_readv(FileHandle::from(a0), a1, a2, token),
-        LinuxSyscall::Writev => linux_writev(FileHandle::from(a0), a1, a2, token),
-        LinuxSyscall::Close => close(FileHandle::from(a0), token)
-            .map(|()| 0)
-            .map_err(map_err),
-        LinuxSyscall::Lseek => linux_lseek(FileHandle::from(a0), a1 as i64, a2, token),
-        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => {
-            file_op_generic(FileHandle::from(a0), token, |scheme, number, token| {
-                scheme.fsync(number, token).map(|()| 0)
-            })
-            .map_err(map_err)
-        }
-        LinuxSyscall::Dup => linux_dup_min(FileHandle::from(a0), 0, false, token),
-        LinuxSyscall::Dup2 => linux_dup2(
-            FileHandle::from(a0),
-            FileHandle::from(a1),
-            false,
-            false,
-            token,
-        ),
+        LinuxSyscall::Ftruncate => fs::linux_ftruncate(lower_fd(a0)?, a1 as i64, token),
+        LinuxSyscall::Truncate => fs::linux_truncate(a0, a1 as i64, token),
+        LinuxSyscall::Close => close(lower_fd(a0)?, token).map(|()| 0).map_err(map_err),
+        LinuxSyscall::Lseek => linux_lseek(lower_fd(a0)?, a1 as i64, a2, token),
+        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => fs::linux_fsync(lower_fd(a0)?, token),
+        LinuxSyscall::Dup => linux_dup_min(lower_fd(a0)?, 0, false, token),
+        LinuxSyscall::Dup2 => linux_dup2(lower_fd(a0)?, lower_fd(a1)?, false, false, token),
         LinuxSyscall::Dup3 => {
             if a2 & !(O_CLOEXEC as usize) != 0 {
                 return Err(LinuxErrno::EINVAL);
             }
             let cloexec = a2 & (O_CLOEXEC as usize) != 0;
-            linux_dup2(
-                FileHandle::from(a0),
-                FileHandle::from(a1),
-                true,
-                cloexec,
-                token,
-            )
+            linux_dup2(lower_fd(a0)?, lower_fd(a1)?, true, cloexec, token)
         }
         LinuxSyscall::Pipe => linux_pipe2(a0, 0, token),
         LinuxSyscall::Pipe2 => linux_pipe2(a0, a1, token),
-        LinuxSyscall::Fcntl => linux_fcntl(FileHandle::from(a0), a1, a2, token),
+        LinuxSyscall::Fcntl => linux_fcntl(lower_fd(a0)?, a1, a2, token),
         LinuxSyscall::Mmap => linux_mmap(a0, a1, a2, a3, a4, a5, token),
+        LinuxSyscall::Mremap => fs::linux_mremap(a0, a1, a2, a3, a4, token),
         LinuxSyscall::Munmap => {
             if a1 == 0 || !a0.is_multiple_of(PAGE_SIZE) {
                 return Err(LinuxErrno::EINVAL);
@@ -356,7 +367,10 @@ fn linux_writev(
     let description = file_description(fd, token).map_err(map_err)?;
     let pipe_info = {
         let desc = description.read(token.token());
-        if matches!(desc.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::Pipe)) {
+        if matches!(
+            desc.scheme_ref,
+            KernelSchemeRef::Global(GlobalSchemes::Pipe)
+        ) {
             Some((desc.number, desc.flags))
         } else {
             None
@@ -696,10 +710,96 @@ fn linux_mmap(
         MemoryScheme::fmap_anonymous(&addrspace, &map, false, MemoryType::Writeback, token)
             .map_err(map_err)
     } else {
-        file_op_generic(FileHandle::from(fd_raw), token, |scheme, number, token| {
-            scheme.kfmap(number, &addrspace, &map, false, token)
-        })
-        .map_err(map_err)
+        let fh = lower_fd(fd_raw)?;
+        let desc = file_description(fh, token).map_err(map_err)?;
+        let (scheme, number, desc_flags) = {
+            let d = desc.read(token.token());
+            match d.scheme_ref.upgrade() {
+                Ok(s) => (s, d.number, d.flags),
+                Err(err) => {
+                    drop(d);
+                    release_description(desc, token);
+                    return Err(map_err(err));
+                }
+            }
+        };
+        let direct = scheme.kfmap(number, &addrspace, &map, false, token);
+        match direct {
+            Ok(mapped) => {
+                release_description(desc, token);
+                Ok(mapped)
+            }
+            Err(err) if is_private && matches!(err.errno, ENOSYS | EOPNOTSUPP) => {
+                // Schemes such as `ramfs` do not implement `mmap_prep` on
+                // regular files; materialize a private copy-on-write snapshot
+                // into anonymous pages and apply the requested protection.
+                let mut anon_flags =
+                    MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+                if redox_flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
+                    anon_flags |= MapFlags::MAP_FIXED_NOREPLACE;
+                } else if redox_flags.contains(MapFlags::MAP_FIXED) {
+                    anon_flags |= MapFlags::MAP_FIXED;
+                }
+                let anon_map = Map {
+                    offset: 0,
+                    size: aligned_len,
+                    flags: anon_flags,
+                    address: addr,
+                };
+                let mapped = match MemoryScheme::fmap_anonymous(
+                    &addrspace,
+                    &anon_map,
+                    false,
+                    MemoryType::Writeback,
+                    token,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        release_description(desc, token);
+                        return Err(map_err(e));
+                    }
+                };
+                let populate_res = (|| -> LinuxResult<()> {
+                    let mut kbuf = vec![0u8; PAGE_SIZE];
+                    let mut copied = 0usize;
+                    while copied < aligned_len {
+                        let step = (aligned_len - copied).min(PAGE_SIZE);
+                        let chunk = kbuf.get_mut(..step).ok_or(LinuxErrno::EINVAL)?;
+                        let file_off = (offset as u64)
+                            .checked_add(copied as u64)
+                            .ok_or(LinuxErrno::EOVERFLOW)?;
+                        let n = scheme
+                            .read_kernel(number, chunk, file_off, desc_flags, token)
+                            .map_err(map_err)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let dst_addr = mapped.checked_add(copied).ok_or(LinuxErrno::EFAULT)?;
+                        let dst = UserSlice::wo(dst_addr, n).map_err(map_err)?;
+                        let src = kbuf.get(..n).ok_or(LinuxErrno::EINVAL)?;
+                        dst.copy_from_slice(src).map_err(map_err)?;
+                        copied = copied.saturating_add(n);
+                    }
+                    let req_prot = translate_prot(prot_raw)?;
+                    if req_prot != (MapFlags::PROT_READ | MapFlags::PROT_WRITE) {
+                        mprotect(mapped, aligned_len, req_prot, token).map_err(map_err)?;
+                    }
+                    Ok(())
+                })();
+                release_description(desc, token);
+                match populate_res {
+                    Ok(()) => Ok(mapped),
+                    Err(e) => {
+                        let _ = funmap(mapped, aligned_len, token);
+                        Err(e)
+                    }
+                }
+            }
+            Err(err) => {
+                release_description(desc, token);
+                Err(map_err(err))
+            }
+        }
     }
 }
 

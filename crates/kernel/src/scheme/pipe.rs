@@ -568,6 +568,14 @@ impl KernelScheme for PipeScheme {
 
         Ok(())
     }
+    #[cfg(feature = "linux_abi")]
+    fn fstat_kernel(&self, _id: usize, _token: &mut CleanLockToken) -> Result<Stat> {
+        Ok(Stat {
+            st_dev: GlobalSchemes::Pipe.scheme_id().get() as u64,
+            st_mode: MODE_FIFO | 0o666,
+            ..Default::default()
+        })
+    }
     fn kfdwrite(
         &self,
         id: usize,

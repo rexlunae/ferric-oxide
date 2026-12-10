@@ -220,9 +220,28 @@ pub struct Context {
     pub(super) preempt_locks: usize,
 }
 
+/// Deferred Linux ABI exec configuration armed on a running thread during
+/// `execve` and applied atomically when `AwaitingAddrSpaceChange` commits.
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Debug)]
+pub struct PendingLinuxExec {
+    /// Target execution ABI personality.
+    pub abi: ferric_linux_abi::Abi,
+    /// Initial `brk(2)` program break.
+    pub initial_brk: usize,
+    /// Inherited POSIX file mode creation mask (`umask`).
+    pub umask: u32,
+    /// Upper-table Redox namespace descriptor (`initnsmgr`).
+    pub ns_fd: Option<FileHandle>,
+    /// Upper-table initial working directory descriptor.
+    pub cwd_fd: Option<FileHandle>,
+    /// Normalized initial POSIX working directory path.
+    pub cwd_path: alloc::string::String,
+}
+
 /// Per-context state maintained for [`ferric_linux_abi::Abi::Linux`] threads.
 #[cfg(feature = "linux_abi")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LinuxContextState {
     /// Start address of the process's `brk(2)` data segment (`0` until initialized).
     pub brk_base: usize,
@@ -234,9 +253,19 @@ pub struct LinuxContextState {
     pub umask: u32,
     /// Low 8-bit exit status recorded by `exit(2)` / `exit_group(2)`.
     pub exit_status: Option<i32>,
-    /// Pending `(abi, initial_brk)` armed on a running thread during `execve`,
+    /// Upper-table Redox namespace descriptor (`initnsmgr`) used to open
+    /// scheme roots (`/scheme/file`, `/scheme/tmp`, `/scheme/zero`, etc.).
+    pub ns_fd: Option<FileHandle>,
+    /// Upper-table current working directory descriptor (`AT_FDCWD`).
+    pub cwd_fd: Option<FileHandle>,
+    /// Normalized canonical POSIX working directory path (`getcwd(2)`).
+    pub cwd_path: alloc::string::String,
+    /// Optional root filesystem prefix for Linux sysroot/ext4 namespace isolation
+    /// (empty for unified POSIX `/`).
+    pub root_prefix: alloc::string::String,
+    /// Pending exec configuration armed on a running thread during `execve`,
     /// applied atomically when `AwaitingAddrSpaceChange` commits the new image.
-    pub pending_exec_abi: Option<(ferric_linux_abi::Abi, usize)>,
+    pub pending_exec: Option<alloc::boxed::Box<PendingLinuxExec>>,
 }
 
 #[cfg(feature = "linux_abi")]
@@ -249,7 +278,27 @@ impl LinuxContextState {
             clear_child_tid: 0,
             umask: 0o022,
             exit_status: None,
-            pending_exec_abi: None,
+            ns_fd: None,
+            cwd_fd: None,
+            cwd_path: alloc::string::String::new(),
+            root_prefix: alloc::string::String::new(),
+            pending_exec: None,
+        }
+    }
+
+    /// Initializes a fresh Linux context state from a [`PendingLinuxExec`].
+    pub fn from_exec(exec: PendingLinuxExec) -> Self {
+        Self {
+            brk_base: exec.initial_brk,
+            brk_current: exec.initial_brk,
+            clear_child_tid: 0,
+            umask: exec.umask & 0o777,
+            exit_status: None,
+            ns_fd: exec.ns_fd,
+            cwd_fd: exec.cwd_fd,
+            cwd_path: exec.cwd_path,
+            root_prefix: alloc::string::String::new(),
+            pending_exec: None,
         }
     }
 }
@@ -944,6 +993,73 @@ impl FdTbl {
             slot = next;
         }
         Err((Error::new(EMFILE), file))
+    }
+
+    /// Allocates the lowest unused descriptor in the upper file table
+    /// (`UPPER_FDTBL_TAG`) and installs `file`.
+    #[cfg(feature = "linux_abi")]
+    pub fn insert_upper_file(
+        &mut self,
+        file: FileDescriptor,
+    ) -> core::result::Result<FileHandle, (Error, FileDescriptor)> {
+        if self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err((Error::new(EMFILE), file));
+        }
+        let mut slot = 0usize;
+        while slot < super::CONTEXT_MAX_FILES {
+            if !self.upper_fdtbl.is_occupied(slot) {
+                if slot >= self.upper_fdtbl.allocated_size {
+                    let Some(target) = slot.checked_add(1) else {
+                        return Err((Error::new(EMFILE), file));
+                    };
+                    if let Err(err) = self.upper_fdtbl.resize(target) {
+                        return Err((err, file));
+                    }
+                }
+                let handle = FileHandle::from(slot | UPPER_FDTBL_TAG);
+                let inserted = self
+                    .insert_file(handle, file)
+                    .expect("upper_fdtbl resize guaranteed free slot");
+                return Ok(inserted);
+            }
+            let Some(next) = slot.checked_add(1) else {
+                return Err((Error::new(EMFILE), file));
+            };
+            slot = next;
+        }
+        Err((Error::new(EMFILE), file))
+    }
+
+    /// Replaces the file descriptor in upper-table slot `handle` (returning
+    /// any previously installed descriptor for the caller to close outside the
+    /// table lock), or returns `Err((err, file))` if the slot cannot be grown.
+    #[cfg(feature = "linux_abi")]
+    pub fn replace_upper_file(
+        &mut self,
+        handle: FileHandle,
+        file: FileDescriptor,
+    ) -> core::result::Result<Option<FileDescriptor>, (Error, FileDescriptor)> {
+        let raw = handle.get();
+        if raw & UPPER_FDTBL_TAG == 0 {
+            return Err((Error::new(EINVAL), file));
+        }
+        let slot = Self::strip_tags(raw);
+        if slot >= super::CONTEXT_MAX_FILES {
+            return Err((Error::new(EMFILE), file));
+        }
+        if slot >= self.upper_fdtbl.allocated_size {
+            let Some(target) = slot.checked_add(1) else {
+                return Err((Error::new(EMFILE), file));
+            };
+            if let Err(err) = self.upper_fdtbl.resize(target) {
+                return Err((err, file));
+            }
+        }
+        let old = self.remove_file(handle);
+        let _ = self
+            .insert_file(handle, file)
+            .expect("upper_fdtbl resize guaranteed valid slot");
+        Ok(old)
     }
 
     /// Returns whether `FD_CLOEXEC` is set on descriptor `i`.

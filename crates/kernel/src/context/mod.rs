@@ -24,12 +24,12 @@ use crate::{
 };
 
 use self::context::Kstack;
+#[cfg(feature = "linux_abi")]
+pub use self::context::{LinuxContextState, PendingLinuxExec};
 pub use self::{
     context::{BorrowedHtBuf, Context, Status},
     switch::{switch, ScheduleReason},
 };
-#[cfg(feature = "linux_abi")]
-pub use self::context::LinuxContextState;
 
 pub type ContextLock = RwLock<L4, Context>;
 pub type ArcContextLockWriteGuard = ArcRwLockWriteGuard<L4, Context>;

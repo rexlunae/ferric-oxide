@@ -260,6 +260,91 @@ fn strip_mount<'a>(trimmed: &'a str, mount: &str) -> Option<&'a str> {
     }
 }
 
+/// Normalizes a POSIX `path` relative to an absolute `cwd`, collapsing
+/// repeated slashes, `.` components, and `..` components without clamping past
+/// `/`.
+#[cfg(feature = "alloc")]
+pub fn normalize_posix_path(cwd: &str, path: &str) -> alloc::string::String {
+    use alloc::{string::String, vec::Vec};
+
+    let mut stack: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        for part in cwd.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+    }
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return String::from("/");
+    }
+    let mut out = String::new();
+    for part in stack {
+        out.push('/');
+        out.push_str(part);
+    }
+    out
+}
+
+/// Converts a Redox `fpath` result (such as `"/scheme/file/usr/bin"` or
+/// `"file:/usr/bin"` or `"/scheme/tmp/foo"`) into a canonical POSIX path for
+/// Linux `getcwd(2)` / `fchdir(2)` / `/proc/self/fd`.
+#[cfg(feature = "alloc")]
+pub fn redox_fpath_to_linux(fpath: &str) -> alloc::string::String {
+    use alloc::string::String;
+
+    let trimmed = fpath.trim_end_matches('\0');
+    if let Some(rest) = trimmed.strip_prefix("/scheme/file") {
+        let norm = if rest.is_empty() { "/" } else { rest };
+        return normalize_posix_path("/", norm);
+    }
+    if let Some(rest) = trimmed.strip_prefix("file:") {
+        let norm = if rest.is_empty() { "/" } else { rest };
+        return normalize_posix_path("/", norm);
+    }
+    for (scheme, mount) in [
+        ("tmp", "tmp"),
+        ("run", "run"),
+        ("procfs", "proc"),
+        ("proc", "proc"),
+        ("sysfs", "sys"),
+        ("sys", "sys"),
+        ("dev", "dev"),
+    ] {
+        let prefix = alloc::format!("/scheme/{scheme}");
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            if rest.is_empty() {
+                return alloc::format!("/{mount}");
+            }
+            if rest.starts_with('/') {
+                return normalize_posix_path("/", &alloc::format!("/{mount}{rest}"));
+            }
+        }
+        let colon = alloc::format!("{scheme}:");
+        if let Some(rest) = trimmed.strip_prefix(&colon) {
+            return normalize_posix_path("/", &alloc::format!("/{mount}/{rest}"));
+        }
+    }
+    if trimmed.starts_with('/') {
+        normalize_posix_path("/", trimmed)
+    } else {
+        String::from("/")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +427,23 @@ mod tests {
             route_linux_path("/procmail/rc"),
             LinuxMountTarget::RootFs("procmail/rc")
         );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn posix_path_normalization_and_fpath_conversion() {
+        assert_eq!(
+            normalize_posix_path("/home/user", "docs/../bin/./sh"),
+            "/home/user/bin/sh"
+        );
+        assert_eq!(
+            normalize_posix_path("/a/b", "/../../etc//hosts"),
+            "/etc/hosts"
+        );
+        assert_eq!(normalize_posix_path("/", ""), "/");
+        assert_eq!(redox_fpath_to_linux("/scheme/file/usr/bin"), "/usr/bin");
+        assert_eq!(redox_fpath_to_linux("file:/"), "/");
+        assert_eq!(redox_fpath_to_linux("/scheme/tmp/dir"), "/tmp/dir");
+        assert_eq!(redox_fpath_to_linux("tmp:foo"), "/tmp/foo");
     }
 }

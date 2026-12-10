@@ -199,26 +199,42 @@ rules.
     and sysroot path contracts with host unit tests.
   - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
     `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control/status
-    handle (with atomic `execve` switch on `AwaitingAddrSpaceChange`),
-    per-descriptor `FD_CLOEXEC` and lowest-free-slot allocation on `FdTbl`,
-    and initial `x86_64` + `aarch64` kernel syscall dispatcher covering core fd
-    I/O, `pipe`/`pipe2`, `brk`/`mmap`/`munmap`/`mprotect`, `arch_prctl`,
-    `futex` (with relative-to-monotonic timeout conversion), clocks/sleep,
-    identity, `uname`, `getrandom`, and `exit`/`exit_group` (with
-    `clear_child_tid` cleanup on all exit paths).
+    handle (with extended v2 config carrying `initial_brk`, inherited `umask`,
+    `ns_fd`, `cwd_fd`, and normalized `cwd_path`, plus atomic `execve` switch
+    on `AwaitingAddrSpaceChange`), per-descriptor `FD_CLOEXEC` and
+    lowest-free-slot allocation on `FdTbl`, and `x86_64` + `aarch64` kernel
+    syscall dispatch covering:
+    - Descriptor & positioned I/O: `read`, `write`, `pread64`, `pwrite64`,
+      `readv`, `writev` (atomic `PIPE_BUF` vectored pipe writes), `lseek`,
+      `close`, `dup`/`dup2`/`dup3`, `pipe`/`pipe2`, `fcntl`, `fsync`,
+      `fdatasync`.
+    - Filesystem, path, stat, and directory syscalls (`linux/fs.rs`):
+      `open`/`openat` (with cross-scheme symlink `EXDEV` resolution and
+      `/dev/{null,zero,random,urandom}` routing), `fstat`,
+      `stat`/`lstat`/`newfstatat` (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`),
+      `statx`, `access`/`faccessat`/`faccessat2`, `getcwd`, `chdir`, `fchdir`,
+      `getdents64`, `readlink`/`readlinkat`, `mkdir`/`mkdirat`,
+      `unlink`/`rmdir`/`unlinkat`, `rename`/`renameat`/`renameat2`
+      (`RENAME_NOREPLACE`), `truncate`/`ftruncate`.
+    - Memory, TLS, sync, and identity: `brk`, `mmap` (anonymous and
+      file-backed), `mremap`, `munmap`, `mprotect`, `arch_prctl`, `futex`
+      (with relative-to-monotonic timeout conversion), clocks/sleep, identity,
+      `umask`, `uname`, `getrandom`, and `exit`/`exit_group` (with
+      `clear_child_tid` cleanup on all exit paths).
   - `crates/relibc/redox-rt/src/proc.rs` & `userspace/base/bootstrap/src/procmgr.rs`:
     automatic Linux ELF64 detection in `fexec_impl` (handling static ELF64 and
-    `PT_INTERP` dynamic linkers, 16-byte-aligned Linux stack and standard
-    `auxv`, initial `brk` handoff, and clean `ENOEXEC` rejection when
-    `kernel.linux_abi` is disabled) plus Linux exit-code reaping in `procmgr`.
-  - `recipes/tests/ferric-linux-abi-test`: end-to-end smoke test executing a
-    freestanding static Linux ELF64 binary in QEMU (`config/ferric-smoke.toml`).
-- **Remaining work (L2b–L5):**
-  - File/path syscalls (`openat`, `fstat`, `newfstatat`, `statx`, `getdents64`,
-    `getcwd`, `chdir`, `readlinkat`, `unlinkat`, `mkdirat`), process/thread
-    lifecycle (`clone`/`clone3`, `execve` from Linux contexts, `wait4`),
-    Linux signal frames (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`),
-    and dynamic `glibc`/`musl` interpreter bring-up.
+    `PT_INTERP` dynamic linkers, incremental `PT_NOTE` scanning, 16-byte-aligned
+    Linux stack and standard `auxv`, initial `brk` + `umask` + `ns_fd`/`cwd_fd`
+    handoff, and clean `ENOEXEC` rejection when `kernel.linux_abi` is disabled)
+    plus Linux exit-code reaping in `procmgr`.
+  - `recipes/tests/ferric-linux-abi-test`: end-to-end KVM smoke test executing
+    a freestanding static Linux ELF64 binary in QEMU (`config/ferric-smoke.toml`)
+    and verifying core L2a + L2b syscalls.
+- **Remaining work (L2c–L5):**
+  - Process/thread lifecycle (`clone`/`clone3`/`fork`/`vfork`, `execve` from
+    Linux contexts, `wait4`), Linux signal frames (`rt_sigaction`,
+    `rt_sigprocmask`, `rt_sigreturn`), `prlimit64`/`ioctl` basics, and dynamic
+    `glibc`/`musl` interpreter bring-up.
   - Userspace `procfsd`, `sysfsd`, and `devfsd` scheme daemons and sysroot
     namespace mounting.
   - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`

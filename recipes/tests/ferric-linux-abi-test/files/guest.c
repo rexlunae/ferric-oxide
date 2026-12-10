@@ -11,26 +11,65 @@
 #define NR_READ 0
 #define NR_WRITE 1
 #define NR_CLOSE 3
+#define NR_FSTAT 5
 #define NR_LSEEK 8
 #define NR_MMAP 9
 #define NR_MPROTECT 10
 #define NR_MUNMAP 11
 #define NR_BRK 12
+#define NR_PREAD64 17
+#define NR_PWRITE64 18
 #define NR_READV 19
 #define NR_WRITEV 20
+#define NR_MREMAP 25
 #define NR_DUP 32
 #define NR_GETPID 39
 #define NR_UNAME 63
 #define NR_FCNTL 72
+#define NR_FSYNC 74
+#define NR_FTRUNCATE 77
+#define NR_GETCWD 79
+#define NR_CHDIR 80
+#define NR_FCHDIR 81
 #define NR_UMASK 95
 #define NR_ARCH_PRCTL 158
 #define NR_GETTID 186
 #define NR_FUTEX 202
+#define NR_GETDENTS64 217
 #define NR_CLOCK_GETTIME 228
 #define NR_CLOCK_GETRES 229
 #define NR_EXIT_GROUP 231
+#define NR_OPENAT 257
+#define NR_MKDIRAT 258
+#define NR_NEWFSTATAT 262
+#define NR_UNLINKAT 263
+#define NR_FACCESSAT 269
 #define NR_DUP3 292
 #define NR_PIPE2 293
+#define NR_RENAMEAT2 316
+#define NR_STATX 332
+#define LINUX_O_DIRECTORY 0200000
+
+struct linux_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t _pad0;
+    uint64_t st_rdev;
+    int64_t st_size;
+    int64_t st_blksize;
+    int64_t st_blocks;
+    int64_t st_atime;
+    int64_t st_atime_nsec;
+    int64_t st_mtime;
+    int64_t st_mtime_nsec;
+    int64_t st_ctime;
+    int64_t st_ctime_nsec;
+    int64_t _unused[3];
+};
 
 static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     long ret;
@@ -48,16 +87,30 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 
 #elif defined(__aarch64__)
 
+#define NR_GETCWD 17
 #define NR_DUP 23
 #define NR_DUP3 24
 #define NR_FCNTL 25
+#define NR_MKDIRAT 34
+#define NR_UNLINKAT 35
+#define NR_FTRUNCATE 46
+#define NR_FACCESSAT 48
+#define NR_CHDIR 49
+#define NR_FCHDIR 50
+#define NR_OPENAT 56
 #define NR_CLOSE 57
 #define NR_PIPE2 59
+#define NR_GETDENTS64 61
 #define NR_LSEEK 62
 #define NR_READ 63
 #define NR_WRITE 64
 #define NR_READV 65
 #define NR_WRITEV 66
+#define NR_PREAD64 67
+#define NR_PWRITE64 68
+#define NR_NEWFSTATAT 79
+#define NR_FSTAT 80
+#define NR_FSYNC 82
 #define NR_EXIT_GROUP 94
 #define NR_FUTEX 98
 #define NR_CLOCK_GETTIME 113
@@ -68,8 +121,34 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_GETTID 178
 #define NR_BRK 214
 #define NR_MUNMAP 215
+#define NR_MREMAP 216
 #define NR_MMAP 222
 #define NR_MPROTECT 226
+#define NR_RENAMEAT2 276
+#define NR_STATX 291
+#define LINUX_O_DIRECTORY 040000
+
+struct linux_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t _pad1;
+    int64_t st_size;
+    int32_t st_blksize;
+    int32_t _pad2;
+    int64_t st_blocks;
+    int64_t st_atime;
+    int64_t st_atime_nsec;
+    int64_t st_mtime;
+    int64_t st_mtime_nsec;
+    int64_t st_ctime;
+    int64_t st_ctime_nsec;
+    int32_t _unused[2];
+};
 
 static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     register long x8 __asm__("x8") = nr;
@@ -96,6 +175,43 @@ static inline long sys1(long nr, long a0) { return sys6(nr, a0, 0, 0, 0, 0, 0); 
 static inline long sys2(long nr, long a0, long a1) { return sys6(nr, a0, a1, 0, 0, 0, 0); }
 static inline long sys3(long nr, long a0, long a1, long a2) { return sys6(nr, a0, a1, a2, 0, 0, 0); }
 static inline long sys4(long nr, long a0, long a1, long a2, long a3) { return sys6(nr, a0, a1, a2, a3, 0, 0); }
+
+static inline long sys5(long nr, long a0, long a1, long a2, long a3, long a4) {
+    return sys6(nr, a0, a1, a2, a3, a4, 0);
+}
+
+struct linux_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t _reserved;
+};
+
+struct linux_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t _spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct linux_statx_timestamp stx_atime;
+    struct linux_statx_timestamp stx_btime;
+    struct linux_statx_timestamp stx_ctime;
+    struct linux_statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align;
+    uint32_t stx_dio_offset_align;
+    uint64_t _spare3[12];
+};
 
 struct linux_iovec {
     void *iov_base;
@@ -402,6 +518,247 @@ void guest_main(uintptr_t *sp) {
     long fr = sys4(NR_FUTEX, (long)&futex_word, 128 /* FUTEX_WAIT | PRIVATE */, 7, (long)&rel);
     if (fr != -110 /* -ETIMEDOUT */) {
         fail(33, "futex relative timeout did not return -ETIMEDOUT");
+    }
+
+    /* Phase L2b: getcwd, openat(/dev/zero, /dev/null), mkdirat, chdir, fchdir,
+     * pread64/pwrite64, fstat/newfstatat/statx/faccessat, file-backed mmap,
+     * mremap grow/shrink, ftruncate, getdents64, renameat2, unlinkat. */
+    char cwd_buf[256];
+    long cwd_len = sys2(NR_GETCWD, (long)cwd_buf, (long)sizeof(cwd_buf));
+    if (cwd_len < 2 || cwd_buf[0] != '/') {
+        fail(45, "getcwd failed");
+    }
+    if (sys2(NR_GETCWD, (long)cwd_buf, 1) != -34 /* -ERANGE */) {
+        fail(46, "getcwd(size=1) did not return -ERANGE");
+    }
+
+    /* /dev/zero & /dev/null via openat(AT_FDCWD, ...) */
+    long zfd = sys4(NR_OPENAT, -100 /* AT_FDCWD */, (long)"/dev/zero", 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (zfd < 0) {
+        fail(47, "openat /dev/zero failed");
+    }
+    uint8_t zbuf[16];
+    for (size_t i = 0; i < sizeof(zbuf); i++) {
+        zbuf[i] = 0xff;
+    }
+    if (sys3(NR_READ, zfd, (long)zbuf, (long)sizeof(zbuf)) != 16 || zbuf[0] != 0 || zbuf[15] != 0) {
+        fail(48, "read /dev/zero failed");
+    }
+    struct linux_stat zst;
+    if (sys2(NR_FSTAT, zfd, (long)&zst) != 0 || (zst.st_mode & 0xF000U) != 0x2000U /* S_IFCHR */) {
+        fail(49, "fstat /dev/zero failed or not S_IFCHR");
+    }
+    (void)sys1(NR_CLOSE, zfd);
+
+    long nfd = sys4(NR_OPENAT, -100, (long)"/dev/null", 1 | 02000000 /* O_WRONLY|O_CLOEXEC */, 0);
+    if (nfd < 0 || sys3(NR_WRITE, nfd, (long)"drop", 4) != 4) {
+        fail(50, "openat/write /dev/null failed");
+    }
+    (void)sys1(NR_CLOSE, nfd);
+
+    /* Open "/" for fchdir restoration later */
+    long root_fd = sys4(NR_OPENAT, -100, (long)"/", LINUX_O_DIRECTORY | 02000000, 0);
+    if (root_fd < 0) {
+        fail(51, "openat / failed");
+    }
+
+    /* Clean any stale test dir, then mkdirat + chdir + getcwd */
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b/sample.txt", 0);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */);
+    if (sys3(NR_MKDIRAT, -100, (long)"/tmp/ferric-linux-l2b", 0755) != 0) {
+        fail(52, "mkdirat /tmp/ferric-linux-l2b failed");
+    }
+    if (sys1(NR_CHDIR, (long)"/tmp/ferric-linux-l2b") != 0) {
+        fail(53, "chdir /tmp/ferric-linux-l2b failed");
+    }
+    cwd_len = sys2(NR_GETCWD, (long)cwd_buf, (long)sizeof(cwd_buf));
+    if (cwd_len <= 0 || !cstreq(cwd_buf, "/tmp/ferric-linux-l2b")) {
+        fail(54, "getcwd after chdir mismatch");
+    }
+
+    /* openat(O_CREAT|O_RDWR|O_TRUNC) + pwrite64/pread64 + cursor unchanged */
+    long ffd = sys4(NR_OPENAT, -100, (long)"sample.txt", 2 | 0100 | 01000 | 02000000, 0666);
+    if (ffd < 0) {
+        fail(55, "openat sample.txt O_CREAT failed");
+    }
+    if (sys4(NR_PWRITE64, ffd, (long)"hello-linux-fs!", 15, 0) != 15) {
+        fail(56, "pwrite64 failed");
+    }
+    if (sys3(NR_LSEEK, ffd, 0, 1 /* SEEK_CUR */) != 0) {
+        fail(57, "pwrite64 modified file cursor");
+    }
+    char rbuf[16];
+    for (size_t i = 0; i < sizeof(rbuf); i++) {
+        rbuf[i] = 0;
+    }
+    if (sys4(NR_PREAD64, ffd, (long)rbuf, 15, 0) != 15 || !cstreq(rbuf, "hello-linux-fs!")) {
+        fail(58, "pread64 mismatch");
+    }
+    if (sys3(NR_LSEEK, ffd, 0, 1 /* SEEK_CUR */) != 0) {
+        fail(59, "pread64 modified file cursor");
+    }
+
+    /* fstat, newfstatat (path + AT_EMPTY_PATH), statx, faccessat */
+    struct linux_stat fst;
+    if (sys2(NR_FSTAT, ffd, (long)&fst) != 0 ||
+        (fst.st_mode & 0xF000U) != 0x8000U /* S_IFREG */ ||
+        fst.st_size != 15) {
+        fail(60, "fstat sample.txt mismatch");
+    }
+    struct linux_stat nst;
+    if (sys4(NR_NEWFSTATAT, -100, (long)"sample.txt", (long)&nst, 0) != 0 || nst.st_size != 15) {
+        fail(61, "newfstatat sample.txt mismatch");
+    }
+    struct linux_stat est;
+    if (sys4(NR_NEWFSTATAT, ffd, (long)"", (long)&est, 0x1000 /* AT_EMPTY_PATH */) != 0 ||
+        est.st_size != 15) {
+        fail(62, "newfstatat AT_EMPTY_PATH mismatch");
+    }
+    struct linux_statx stx;
+    if (sys5(NR_STATX, -100, (long)"sample.txt", 0, 0x7ff /* STATX_BASIC_STATS */, (long)&stx) != 0 ||
+        stx.stx_size != 15 || (stx.stx_mode & 0xF000U) != 0x8000U) {
+        fail(63, "statx sample.txt mismatch");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"sample.txt", 6 /* R_OK|W_OK */) != 0) {
+        fail(64, "faccessat sample.txt failed");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"no-such-file", 0 /* F_OK */) != -2 /* -ENOENT */) {
+        fail(65, "faccessat missing file did not return -ENOENT");
+    }
+
+    /* File-backed mmap(MAP_PRIVATE) on /tmp (ramfs) + on argv[0] (redoxfs) */
+    long fm = sys6(NR_MMAP, 0, 4096, 0x1 /* PROT_READ */, 0x2 /* MAP_PRIVATE */, ffd, 0);
+    if (fm < 0) {
+        fail(66, "file-backed mmap on /tmp failed");
+    }
+    const char *fmp = (const char *)(uintptr_t)fm;
+    if (fmp[0] != 'h' || fmp[5] != '-' || fmp[14] != '!') {
+        fail(67, "file-backed mmap content mismatch");
+    }
+    if (sys2(NR_MUNMAP, fm, 4096) != 0) {
+        fail(68, "file-backed munmap failed");
+    }
+    long self_fd = sys4(NR_OPENAT, -100, (long)argv[0], 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (self_fd >= 0) {
+        long elfm = sys6(NR_MMAP, 0, 4096, 0x1 /* PROT_READ */, 0x2 /* MAP_PRIVATE */, self_fd, 0);
+        if (elfm < 0) {
+            fail(88, "file-backed mmap on redoxfs executable failed");
+        }
+        const uint8_t *ehdr = (const uint8_t *)(uintptr_t)elfm;
+        if (ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F') {
+            fail(89, "redoxfs file-backed mmap ELF magic mismatch");
+        }
+        if (sys2(NR_MUNMAP, elfm, 4096) != 0) {
+            fail(90, "redoxfs file-backed munmap failed");
+        }
+        (void)sys1(NR_CLOSE, self_fd);
+    }
+
+    /* Plain O_RDONLY open of a directory (without O_DIRECTORY) + openat(dirfd, ...) */
+    long dir_ro = sys4(NR_OPENAT, -100, (long)"/tmp/ferric-linux-l2b", 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (dir_ro < 0) {
+        fail(91, "openat directory with O_RDONLY without O_DIRECTORY failed");
+    }
+    long via_dirfd = sys4(NR_OPENAT, dir_ro, (long)"sample.txt", 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (via_dirfd < 0) {
+        fail(92, "openat(dirfd, sample.txt) failed");
+    }
+    (void)sys1(NR_CLOSE, via_dirfd);
+    (void)sys1(NR_CLOSE, dir_ro);
+
+    /* mremap grow (4096 -> 8192 with MREMAP_MAYMOVE) and shrink (8192 -> 4096) */
+    long mr0 = sys6(NR_MMAP, 0, 4096, 0x3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (mr0 < 0) {
+        fail(69, "mmap for mremap failed");
+    }
+    *(volatile uint64_t *)(uintptr_t)mr0 = 0xAABBCCDDEEFF0011ULL;
+    long mr1 = sys5(NR_MREMAP, mr0, 4096, 8192, 1 /* MREMAP_MAYMOVE */, 0);
+    if (mr1 < 0) {
+        fail(70, "mremap grow failed");
+    }
+    if (*(volatile uint64_t *)(uintptr_t)mr1 != 0xAABBCCDDEEFF0011ULL) {
+        fail(71, "mremap did not preserve page contents");
+    }
+    volatile uint64_t *mr1_hi = (volatile uint64_t *)(uintptr_t)(mr1 + 4096);
+    if (*mr1_hi != 0) {
+        fail(72, "mremap grown page not zeroed");
+    }
+    *mr1_hi = 0x123456789ABCDEF0ULL;
+    long mr2 = sys5(NR_MREMAP, mr1, 8192, 4096, 0, 0);
+    if (mr2 != mr1 || *(volatile uint64_t *)(uintptr_t)mr2 != 0xAABBCCDDEEFF0011ULL) {
+        fail(73, "mremap shrink failed");
+    }
+    if (sys2(NR_MUNMAP, mr2, 4096) != 0) {
+        fail(74, "munmap after mremap failed");
+    }
+
+    /* ftruncate + fsync */
+    if (sys2(NR_FTRUNCATE, ffd, 5) != 0) {
+        fail(75, "ftruncate failed");
+    }
+    if (sys2(NR_FSTAT, ffd, (long)&fst) != 0 || fst.st_size != 5) {
+        fail(76, "fstat after ftruncate mismatch");
+    }
+    if (sys1(NR_FSYNC, ffd) != 0) {
+        fail(77, "fsync failed");
+    }
+    (void)sys1(NR_CLOSE, ffd);
+
+    /* getdents64 on "." must find "sample.txt" */
+    long dfd = sys4(NR_OPENAT, -100, (long)".", LINUX_O_DIRECTORY | 02000000, 0);
+    if (dfd < 0) {
+        fail(78, "openat . failed");
+    }
+    uint8_t dbuf[1024];
+    int saw_sample = 0;
+    for (;;) {
+        long dn = sys3(NR_GETDENTS64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        if (dn < 0) {
+            fail(79, "getdents64 failed");
+        }
+        if (dn == 0) {
+            break;
+        }
+        size_t pos = 0;
+        while (pos < (size_t)dn) {
+            uint16_t reclen = (uint16_t)dbuf[pos + 16] | ((uint16_t)dbuf[pos + 17] << 8);
+            if (reclen < 20 || (reclen & 7U) != 0 || pos + reclen > (size_t)dn) {
+                fail(80, "getdents64 malformed reclen");
+            }
+            const char *name = (const char *)&dbuf[pos + 19];
+            if (cstreq(name, "sample.txt")) {
+                saw_sample = 1;
+            }
+            pos += reclen;
+        }
+    }
+    if (!saw_sample) {
+        fail(81, "getdents64 did not list sample.txt");
+    }
+    (void)sys1(NR_CLOSE, dfd);
+
+    /* renameat2(RENAME_NOREPLACE) + fchdir("/") + unlinkat file & dir */
+    if (sys5(NR_RENAMEAT2, -100, (long)"sample.txt", -100, (long)"renamed.txt", 1 /* RENAME_NOREPLACE */) != 0) {
+        fail(82, "renameat2 failed");
+    }
+    if (sys3(NR_FACCESSAT, -100, (long)"sample.txt", 0) != -2 /* -ENOENT */ ||
+        sys3(NR_FACCESSAT, -100, (long)"renamed.txt", 0) != 0) {
+        fail(83, "renameat2 post-check failed");
+    }
+    if (sys1(NR_FCHDIR, root_fd) != 0) {
+        fail(84, "fchdir(root_fd) failed");
+    }
+    (void)sys1(NR_CLOSE, root_fd);
+    cwd_len = sys2(NR_GETCWD, (long)cwd_buf, (long)sizeof(cwd_buf));
+    if (cwd_len <= 0 || !cstreq(cwd_buf, "/")) {
+        fail(85, "getcwd after fchdir(/) mismatch");
+    }
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b/renamed.txt", 0) != 0) {
+        fail(86, "unlinkat renamed.txt failed");
+    }
+    if (sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-linux-l2b", 0x200 /* AT_REMOVEDIR */) != 0) {
+        fail(87, "unlinkat AT_REMOVEDIR failed");
     }
 
     /* Unknown syscall must return -ENOSYS (-38) */

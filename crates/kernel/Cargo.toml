@@ -25,7 +25,7 @@ ferric-heap = { path = "../heap" }
 ferric-hwrand = { path = "../hwrand", optional = true }
 ferric-iommu = { path = "../iommu", features = ["alloc"] }
 ferric-irq = { path = "../irq", optional = true }
-ferric-linux-abi = { path = "../linux-abi", optional = true }
+ferric-linux-abi = { path = "../linux-abi", features = ["alloc"], optional = true }
 ferric-nospec = { path = "../nospec" }
 ferric-pcache = { path = "../pcache", features = ["alloc"], optional = true }
 ferric-procinfo = { path = "../procinfo", features = ["alloc"], optional = true }
