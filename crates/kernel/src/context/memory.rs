@@ -16,7 +16,7 @@ use core::{
     mem::ManuallyDrop,
     num::NonZeroUsize,
     ops::{Bound, Deref},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::Ordering,
 };
 use rmm::{Arch as _, FrameAllocator, FrameCount, PageFlush, PhysicalAddress, Unmapped};
 use smallvec::SmallVec;
@@ -72,76 +72,156 @@ pub fn map_flags(page_flags: PageFlags<RmmA>) -> MapFlags {
     flags
 }
 
-/// Per-page reference lease shared across `fork` (`try_clone`) and partial
-/// `munmap` splits of a single scheme `MmapPrep` reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaseSegment {
+    start_page: usize,
+    end_page: usize,
+    refs: usize,
+}
+
+fn push_coalesced_lease(dst: &mut SmallVec<[LeaseSegment; 4]>, seg: LeaseSegment) {
+    if seg.start_page >= seg.end_page || seg.refs == 0 {
+        return;
+    }
+    if let Some(last) = dst.last_mut()
+        && last.end_page == seg.start_page
+        && last.refs == seg.refs
+    {
+        last.end_page = seg.end_page;
+    } else {
+        dst.push(seg);
+    }
+}
+
+/// Interval-coalesced per-page reference lease shared across `fork`
+/// (`try_clone`) and partial `munmap` splits of a single scheme `MmapPrep`
+/// reservation.
+///
+/// Storing coalesced page intervals instead of one counter per page keeps
+/// lease creation O(1) memory even for very large mappings, avoiding kernel
+/// heap growth panics under memory pressure.
 ///
 /// Ensures the backing scheme receives `kfunmap` for each page range exactly
-/// once — when the last address space holding that page unmaps it.
+/// once — when the last address space holding that page unmaps it — while
+/// preserving whether the original reservation was shared-writable even if a
+/// surviving view was later downgraded via `mprotect(PROT_READ)`.
 #[derive(Debug)]
 pub struct FmapLease {
-    start_page: usize,
-    page_refs: Vec<AtomicUsize>,
+    segments: spin::Mutex<SmallVec<[LeaseSegment; 4]>>,
+    orig_writable: bool,
 }
 
 impl FmapLease {
     /// Creates a new lease covering `page_count` pages starting at byte `base_offset`.
-    pub fn new(base_offset: usize, page_count: usize) -> Self {
-        let mut page_refs = Vec::with_capacity(page_count);
-        for _ in 0..page_count {
-            page_refs.push(AtomicUsize::new(1));
+    pub fn new(base_offset: usize, page_count: usize, orig_writable: bool) -> Self {
+        let start_page = base_offset / PAGE_SIZE;
+        let end_page = start_page.saturating_add(page_count);
+        let mut segments = SmallVec::new();
+        if page_count > 0 {
+            segments.push(LeaseSegment {
+                start_page,
+                end_page,
+                refs: 1,
+            });
         }
         Self {
-            start_page: base_offset / PAGE_SIZE,
-            page_refs,
+            segments: spin::Mutex::new(segments),
+            orig_writable,
         }
+    }
+
+    /// Returns whether the original mapping reservation was shared-writable.
+    pub fn orig_writable(&self) -> bool {
+        self.orig_writable
     }
 
     /// Increments the per-page lease count for `page_count` pages starting at
     /// file page `first_page`.
     pub fn acquire_range(&self, first_page: usize, page_count: usize) {
-        let rel_start = first_page.saturating_sub(self.start_page);
-        for i in 0..page_count {
-            if let Some(slot) = self.page_refs.get(rel_start.saturating_add(i)) {
-                slot.fetch_add(1, Ordering::AcqRel);
-            }
-        }
+        let _ = self.adjust_range(first_page, page_count, true);
     }
 
     /// Decrements the per-page lease count for `page_count` pages starting at
     /// file page `first_page` and returns every contiguous `(byte_offset, byte_len)`
     /// slice whose count just dropped to zero.
     pub fn release_range(&self, first_page: usize, page_count: usize) -> Vec<(usize, usize)> {
-        let rel_start = first_page.saturating_sub(self.start_page);
-        let mut out = Vec::new();
-        let mut run_start: Option<usize> = None;
-        let mut run_pages: usize = 0;
-
-        for i in 0..page_count {
-            let page = first_page.saturating_add(i);
-            let released = self
-                .page_refs
-                .get(rel_start.saturating_add(i))
-                .is_some_and(|slot| slot.fetch_sub(1, Ordering::AcqRel) == 1);
-            if released {
-                if run_start.is_none() {
-                    run_start = Some(page);
-                }
-                run_pages = run_pages.saturating_add(1);
-            } else if let Some(start) = run_start.take() {
-                out.push((
+        self.adjust_range(first_page, page_count, false)
+            .into_iter()
+            .map(|(start, end)| {
+                (
                     start.saturating_mul(PAGE_SIZE),
-                    run_pages.saturating_mul(PAGE_SIZE),
-                ));
-                run_pages = 0;
+                    end.saturating_sub(start).saturating_mul(PAGE_SIZE),
+                )
+            })
+            .collect()
+    }
+
+    fn adjust_range(
+        &self,
+        first_page: usize,
+        page_count: usize,
+        acquire: bool,
+    ) -> SmallVec<[(usize, usize); 2]> {
+        let req_start = first_page;
+        let req_end = first_page.saturating_add(page_count);
+        if req_start >= req_end {
+            return SmallVec::new();
+        }
+        let mut guard = self.segments.lock();
+        let mut next: SmallVec<[LeaseSegment; 4]> = SmallVec::new();
+        let mut released: SmallVec<[(usize, usize); 2]> = SmallVec::new();
+
+        for seg in guard.iter().copied() {
+            if seg.end_page <= req_start || seg.start_page >= req_end {
+                push_coalesced_lease(&mut next, seg);
+                continue;
+            }
+            if seg.start_page < req_start {
+                push_coalesced_lease(
+                    &mut next,
+                    LeaseSegment {
+                        start_page: seg.start_page,
+                        end_page: req_start,
+                        refs: seg.refs,
+                    },
+                );
+            }
+            let ov_start = seg.start_page.max(req_start);
+            let ov_end = seg.end_page.min(req_end);
+            let new_refs = if acquire {
+                seg.refs.saturating_add(1)
+            } else {
+                seg.refs.saturating_sub(1)
+            };
+            if new_refs > 0 {
+                push_coalesced_lease(
+                    &mut next,
+                    LeaseSegment {
+                        start_page: ov_start,
+                        end_page: ov_end,
+                        refs: new_refs,
+                    },
+                );
+            } else if let Some(last) = released.last_mut()
+                && last.1 == ov_start
+            {
+                last.1 = ov_end;
+            } else {
+                released.push((ov_start, ov_end));
+            }
+            if seg.end_page > req_end {
+                push_coalesced_lease(
+                    &mut next,
+                    LeaseSegment {
+                        start_page: req_end,
+                        end_page: seg.end_page,
+                        refs: seg.refs,
+                    },
+                );
             }
         }
-        if let Some(start) = run_start {
-            out.push((
-                start.saturating_mul(PAGE_SIZE),
-                run_pages.saturating_mul(PAGE_SIZE),
-            ));
-        }
-        out
+        *guard = next;
+        released
     }
 }
 
@@ -2298,7 +2378,11 @@ impl Grant {
                         return Err(Error::new(EOPNOTSUPP));
                     }
                 }
-                let cow_lease = Some(Arc::new(FmapLease::new(file_ref.base_offset, span.count)));
+                let cow_lease = Some(Arc::new(FmapLease::new(
+                    file_ref.base_offset,
+                    span.count,
+                    false,
+                )));
                 let mut src_flusher = Flusher::with_cpu_set(&src.addr_space_lock.used_by);
                 return Self::copy_mappings(
                     src.src_base,
@@ -2463,7 +2547,11 @@ impl Grant {
             drop(src_flusher);
         }
 
-        let lease = Some(Arc::new(FmapLease::new(file_ref.base_offset, span.count)));
+        let lease = Some(Arc::new(FmapLease::new(
+            file_ref.base_offset,
+            span.count,
+            new_flags.has_write(),
+        )));
         Ok(Self {
             base: span.base,
             info: GrantInfo {
@@ -2690,10 +2778,16 @@ impl Grant {
                                 break 'pages Err(page_idx);
                             };
                             // SAFETY: caller holds the source address space lock and `src_page`
-                            // is unmapped; the new mapping is queued on `src_flusher`.
+                            // is unmapped; any intermediate tables unlinked on failure are freed
+                            // after shootdown via `queue_undone_borrow(src_flusher)`.
                             let mapped = unsafe {
                                 src_mapper
-                                    .map_phys(src_page.start_address(), new_frame.base(), flags, 0)
+                                    .map_phys_or_unlink(
+                                        src_page.start_address(),
+                                        new_frame.base(),
+                                        flags,
+                                        &mut queue_undone_borrow(src_flusher),
+                                    )
                                     .map(|flush| flush.ignore())
                             };
                             if mapped.is_none() {
@@ -3143,7 +3237,11 @@ impl Grant {
                               lease: Option<Arc<FmapLease>>,
                               page_count: usize|
          -> UnmapResult {
+            let mut flags = munmap_flags;
             if let Some(lease) = lease {
+                if lease.orig_writable() {
+                    flags.insert(MunmapFlags::NEEDS_SYNC);
+                }
                 let mut released =
                     lease.release_range(file_ref.base_offset / PAGE_SIZE, page_count);
                 if let Some((first_off, first_sz)) = released.first().copied() {
@@ -3152,7 +3250,7 @@ impl Grant {
                     UnmapResult {
                         size: first_sz,
                         file_desc: Some(file_ref),
-                        flags: munmap_flags,
+                        flags,
                         extra_ranges,
                     }
                 } else {
@@ -3161,7 +3259,7 @@ impl Grant {
                     UnmapResult {
                         size: 0,
                         file_desc: Some(file_ref),
-                        flags: munmap_flags,
+                        flags,
                         extra_ranges: Vec::new(),
                     }
                 }
@@ -3169,7 +3267,7 @@ impl Grant {
                 UnmapResult {
                     size: page_count.saturating_mul(PAGE_SIZE),
                     file_desc: Some(file_ref),
-                    flags: munmap_flags,
+                    flags,
                     extra_ranges: Vec::new(),
                 }
             }
