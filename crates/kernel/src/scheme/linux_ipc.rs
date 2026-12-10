@@ -81,10 +81,12 @@ static IPC_WAIT: WaitCondition = WaitCondition::new();
 /// (even from `event::trigger_locked` holding an `L1` token) serialize with
 /// waiters entering `IPC_WAIT.wait_inner`, eliminating lost wakeups.
 static WAIT_GATE: Mutex<L2, u64> = Mutex::new(0);
-/// Per-descriptor directional `(in_epoch, out_epoch)` counters for non-`LinuxIpc`
-/// descriptions (pipes and userspace schemes), updated by [`notify_scheme_event`]
-/// and cleaned up on close via [`clear_scheme_event_epoch`].
-static SCHEME_EVENT_EPOCHS: Mutex<L2, BTreeMap<(SchemeId, usize), (u64, u64)>> =
+/// Per-descriptor directional `(in_epoch, out_epoch, watch_count)` counters for
+/// non-`LinuxIpc` descriptions currently watched by at least one `epoll`
+/// instance. Entries exist only while `watch_count > 0`, so unwatched pipes
+/// never allocate entries and closing a separately reopened handle never resets
+/// a live watch's epoch.
+static SCHEME_EVENT_EPOCHS: Mutex<L2, BTreeMap<(SchemeId, usize), (u64, u64, usize)>> =
     Mutex::new(BTreeMap::new());
 /// Monotonic counter bumped only when a Linux signal is queued (for `signalfd` `EPOLLET`).
 static SIGNAL_EVENT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -95,8 +97,8 @@ pub fn wait_generation(token: &mut CleanLockToken) -> u64 {
     *WAIT_GATE.lock(token.token())
 }
 
-/// Reads the per-descriptor `(in_epoch, out_epoch)` counters for a non-`LinuxIpc`
-/// file description `(scheme, number)`.
+/// Reads the per-descriptor `(in_epoch, out_epoch)` counters for a watched
+/// non-`LinuxIpc` file description `(scheme, number)`.
 pub fn scheme_event_epochs(
     scheme: SchemeId,
     number: usize,
@@ -105,21 +107,35 @@ pub fn scheme_event_epochs(
     SCHEME_EVENT_EPOCHS
         .lock(token.token())
         .get(&(scheme, number))
-        .copied()
-        .unwrap_or((0, 0))
+        .map_or((0, 0), |&(in_ep, out_ep, _)| (in_ep, out_ep))
 }
 
-/// Removes the per-descriptor epoch entry when a file description closes.
-pub fn clear_scheme_event_epoch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
+/// Registers an active `epoll` watch on non-`LinuxIpc` `(scheme, number)`.
+pub fn register_scheme_watch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
     if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
-        SCHEME_EVENT_EPOCHS
-            .lock(token.token())
-            .remove(&(scheme, number));
+        let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
+        let entry = map.entry((scheme, number)).or_insert((0, 0, 0));
+        entry.2 = entry.2.saturating_add(1);
     }
 }
 
-/// Records directional readiness activity on `(scheme, number)` and wakes any
-/// waiters blocked on `LinuxIpc` (invoked from `event::trigger_locked`).
+/// Unregisters an `epoll` watch on non-`LinuxIpc` `(scheme, number)`, removing
+/// the epoch entry when no watches remain.
+pub fn unregister_scheme_watch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
+    if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
+        let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
+        if let Some(entry) = map.get_mut(&(scheme, number)) {
+            entry.2 = entry.2.saturating_sub(1);
+            if entry.2 == 0 {
+                map.remove(&(scheme, number));
+            }
+        }
+    }
+}
+
+/// Records directional readiness activity on `(scheme, number)` for any
+/// actively watched `epoll` entry and wakes waiters blocked on `LinuxIpc`
+/// (invoked from `event::trigger_locked`).
 pub fn notify_scheme_event(
     scheme: SchemeId,
     number: usize,
@@ -128,12 +144,13 @@ pub fn notify_scheme_event(
 ) {
     if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
         let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
-        let entry = map.entry((scheme, number)).or_insert((0, 0));
-        if flags.contains(EVENT_READ) {
-            entry.0 = entry.0.saturating_add(1);
-        }
-        if flags.contains(EVENT_WRITE) {
-            entry.1 = entry.1.saturating_add(1);
+        if let Some(entry) = map.get_mut(&(scheme, number)) {
+            if flags.contains(EVENT_READ) {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            if flags.contains(EVENT_WRITE) {
+                entry.1 = entry.1.saturating_add(1);
+            }
         }
         drop(map);
     }
@@ -290,6 +307,8 @@ pub struct MemFdState {
 pub struct EpollInterest {
     /// Weak handle to the watched file description (auto-pruned on final close).
     pub desc: Weak<LockedFileDescription>,
+    /// Non-`LinuxIpc` `(scheme_id, number)` registered in `SCHEME_EVENT_EPOCHS`.
+    pub scheme_key: Option<(SchemeId, usize)>,
     /// Requested `EPOLL*` event bits (including `EPOLLET` / `EPOLLONESHOT`).
     pub events: u32,
     /// Opaque 64-bit user data (`epoll_data_t`).
@@ -1286,9 +1305,7 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
             let mut pst = peer.state.lock(token.token());
             pst.peer_closed = true;
             pst.in_epoch = pst.in_epoch.saturating_add(1);
-            if how == sock::SHUT_RDWR {
-                pst.out_epoch = pst.out_epoch.saturating_add(1);
-            }
+            pst.out_epoch = pst.out_epoch.saturating_add(1);
         }
         notify_object(peer.id, EVENT_READ, token);
     }
@@ -2005,6 +2022,21 @@ impl KernelScheme for LinuxIpcScheme {
         let Some(obj) = removed else {
             return Ok(());
         };
+        if let IpcObject::Epoll(ref ep_m) = *obj {
+            let watched: Vec<(SchemeId, usize)> = {
+                let mut st = ep_m.lock(token.token());
+                let keys = st
+                    .interests
+                    .values()
+                    .filter_map(|i| i.scheme_key)
+                    .collect();
+                st.interests.clear();
+                keys
+            };
+            for (s, n) in watched {
+                unregister_scheme_watch(s, n, token);
+            }
+        }
         if let IpcObject::UnixSocket(ref sock_arc) = *obj {
             let (bound_key, bound_vfs_desc, peer_opt, queued_fds, accepted_ids) = {
                 let mut st = sock_arc.state.lock(token.token());

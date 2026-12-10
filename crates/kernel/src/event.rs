@@ -259,9 +259,6 @@ pub fn sync(reg_key: RegKey, token: &mut CleanLockToken) -> Result<EventFlags> {
 pub fn unregister_file(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
     let mut registry = REGISTRY.write(token.token());
     registry.remove(&RegKey { scheme, number });
-    drop(registry);
-    #[cfg(feature = "linux_abi")]
-    crate::scheme::linux_ipc::clear_scheme_event_epoch(scheme, number, token);
 }
 
 pub fn get_event_stat(token: &mut CleanLockToken) -> (usize, usize) {

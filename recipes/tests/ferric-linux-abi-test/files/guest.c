@@ -2639,6 +2639,57 @@ void guest_main(uintptr_t *sp) {
             if (n2 != 0) {
                 fail(267, "unrelated pipe B or eventfd write produced spurious EPOLLET edge");
             }
+            /* Reopening pipe A via /proc/self/fd and closing the reopened fd must
+             * not reset pipe A's EPOLLET epoch on a subsequent drain+refill cycle. */
+            char rp_path[64];
+            {
+                const char *pfx = "/proc/self/fd/";
+                size_t p = 0;
+                while (pfx[p]) { rp_path[p] = pfx[p]; p++; }
+                int v = pa[0];
+                char d[16];
+                size_t dl = 0;
+                if (v == 0) { d[dl++] = '0'; }
+                else { while (v > 0 && dl < sizeof(d)) { d[dl++] = (char)('0' + (v % 10)); v /= 10; } }
+                while (dl > 0) { rp_path[p++] = d[--dl]; }
+                rp_path[p] = '\0';
+            }
+            long pa_reopen = sys4(NR_OPENAT, -100, (long)rp_path, 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+            if (pa_reopen < 0) {
+                fail(267, "reopen pipe A via /proc/self/fd failed");
+            }
+            (void)sys1(NR_CLOSE, pa_reopen);
+            char drain_ch = 0;
+            if (sys3(NR_READ, pa[0], (long)&drain_ch, 1) != 1 || drain_ch != 'A' ||
+                sys3(NR_WRITE, pa[1], (long)"C", 1) != 1) {
+                fail(267, "pipe A drain+refill after /proc/self/fd reopen failed");
+            }
+            long n3 = sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8);
+            if (n3 != 1 || iso_out[0].data != 0xaaaaULL) {
+                fail(267, "pipe A missed EPOLLET refill edge after closing reopened fd");
+            }
+            /* AF_UNIX shutdown(SHUT_WR) must deliver an EPOLLOUT|EPOLLET edge on peer */
+            int hsp[2] = {-1, -1};
+            if (sys4(NR_SOCKETPAIR, 1, 1 | 02000000, 0, (long)hsp) != 0) {
+                fail(267, "socketpair for shutdown(SHUT_WR) EPOLLET test failed");
+            }
+            struct linux_epoll_event ev_h;
+            ev_h.events = 0x004u | 0x80000000u; /* EPOLLOUT | EPOLLET */
+            ev_h.data = 0xccccULL;
+            if (sys4(NR_EPOLL_CTL, ep_iso, 1, hsp[0], (long)&ev_h) != 0 ||
+                sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8) != 1 ||
+                iso_out[0].data != 0xccccULL) {
+                fail(267, "initial EPOLLOUT|EPOLLET on socketpair failed");
+            }
+            if (sys2(NR_SHUTDOWN, hsp[1], 1 /* SHUT_WR */) != 0) {
+                fail(267, "shutdown(SHUT_WR) failed");
+            }
+            if (sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8) != 1 ||
+                iso_out[0].data != 0xccccULL) {
+                fail(267, "shutdown(SHUT_WR) did not deliver EPOLLOUT|EPOLLET edge to peer");
+            }
+            (void)sys1(NR_CLOSE, hsp[0]);
+            (void)sys1(NR_CLOSE, hsp[1]);
             (void)sys1(NR_CLOSE, pa[0]);
             (void)sys1(NR_CLOSE, pa[1]);
             (void)sys1(NR_CLOSE, pb[0]);

@@ -490,6 +490,17 @@ pub(super) fn linux_epoll_ctl(
         EpollEvent::from_wire(arch, slice)
     };
 
+    let target_scheme_key = {
+        let d = target_desc.read(token.token());
+        if matches!(d.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::LinuxIpc)) {
+            None
+        } else {
+            d.scheme_ref.upgrade().ok().map(|s| (s.scheme_id(), d.number))
+        }
+    };
+
+    let mut added_watch = None;
+    let mut removed_watch = None;
     let res = linux_ipc::get_object(ep_id, token).map_err(map_err).and_then(|obj| {
         let IpcObject::Epoll(ref ep_m) = *obj else {
             return Err(LinuxErrno::EINVAL);
@@ -505,6 +516,7 @@ pub(super) fn linux_epoll_ctl(
                     key,
                     EpollInterest {
                         desc: Arc::downgrade(&target_desc),
+                        scheme_key: target_scheme_key,
                         events: ev.events | ep::EPOLLERR | ep::EPOLLHUP,
                         data: ev.data,
                         last_ready: 0,
@@ -513,6 +525,7 @@ pub(super) fn linux_epoll_ctl(
                         disarmed: false,
                     },
                 );
+                added_watch = target_scheme_key;
                 Ok(0)
             }
             ep::EPOLL_CTL_MOD => {
@@ -527,14 +540,20 @@ pub(super) fn linux_epoll_ctl(
                 Ok(0)
             }
             ep::EPOLL_CTL_DEL => {
-                if st.interests.remove(&key).is_none() {
-                    return Err(LinuxErrno::ENOENT);
-                }
+                let removed = st.interests.remove(&key).ok_or(LinuxErrno::ENOENT)?;
+                removed_watch = removed.scheme_key;
                 Ok(0)
             }
             _ => Err(LinuxErrno::EINVAL),
         }
     });
+
+    if let Some((s, n)) = added_watch {
+        linux_ipc::register_scheme_watch(s, n, token);
+    }
+    if let Some((s, n)) = removed_watch {
+        linux_ipc::unregister_scheme_watch(s, n, token);
+    }
 
     release_description(target_desc, token);
     release_description(ep_desc, token);
@@ -595,6 +614,7 @@ pub(super) fn linux_epoll_pwait(
     let result = loop {
         let obs_gen = linux_ipc::wait_generation(token);
         // Snapshot live interests without holding `ep_m` while polling fds.
+        let mut dead_watches = Vec::new();
         let snapshot: Vec<(
             (usize, usize),
             Arc<LockedFileDescription>,
@@ -625,10 +645,17 @@ pub(super) fn linux_epoll_pwait(
                 }
             }
             for k in dead_keys {
-                st.interests.remove(&k);
+                if let Some(removed) = st.interests.remove(&k)
+                    && let Some(sk) = removed.scheme_key
+                {
+                    dead_watches.push(sk);
+                }
             }
             list
         };
+        for (s, n) in dead_watches {
+            linux_ipc::unregister_scheme_watch(s, n, token);
+        }
 
         let mut ready_out: Vec<EpollEvent> = Vec::new();
         let mut updates: Vec<((usize, usize), u32, u64, u64, bool)> = Vec::new();
