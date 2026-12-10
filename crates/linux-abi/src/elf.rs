@@ -1,0 +1,825 @@
+//! ELF64 ABI classification (Linux vs Redox) and Linux initial process stack /
+//! auxiliary vector (`auxv`) definitions.
+//!
+//! Reference: ELF-64 Object File Format, System V AMD64 ABI §3.4 (Process
+//! Initialization), and AAPCS64 Linux ABI.
+
+use core::mem::{offset_of, size_of};
+
+use simple_endian::{Endianize, FromSlice, LittleEndian};
+use thiserror::Error;
+
+use crate::Abi;
+use crate::arch::Arch;
+
+/// ELF magic bytes (`\x7fELF`).
+pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+/// 64-bit ELF class (`ELFCLASS64`).
+pub const ELFCLASS64: u8 = 2;
+/// Little-endian ELF data encoding (`ELFDATA2LSB`).
+pub const ELFDATA2LSB: u8 = 1;
+/// `EI_OSABI` value for System V / generic UNIX (`ELFOSABI_NONE`).
+pub const ELFOSABI_NONE: u8 = 0;
+/// `EI_OSABI` value for GNU/Linux (`ELFOSABI_LINUX`).
+pub const ELFOSABI_LINUX: u8 = 3;
+
+/// Program header type for dynamic interpreter path (`PT_INTERP`).
+pub const PT_INTERP: u32 = 3;
+/// Program header type for auxiliary note section (`PT_NOTE`).
+pub const PT_NOTE: u32 = 4;
+
+/// GNU ABI tag note type (`NT_GNU_ABI_TAG`).
+pub const NT_GNU_ABI_TAG: u32 = 1;
+/// GNU ABI tag OS descriptor meaning Linux (`ELF_NOTE_OS_LINUX`).
+pub const GNU_ABI_OS_LINUX: u32 = 0;
+
+trait WireField: Sized {
+    fn read(bytes: &[u8]) -> Option<Self>;
+}
+
+impl WireField for u8 {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.first().copied()
+    }
+}
+
+impl<T: simple_endian::SpecificEndian<T>> WireField for LittleEndian<T>
+where
+    Self: FromSlice,
+{
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Self::read_from_slice(bytes).ok()
+    }
+}
+
+impl<T: WireField + Copy + Default, const N: usize> WireField for [T; N] {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut out = [T::default(); N];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let offset = i.checked_mul(size_of::<T>())?;
+            *slot = T::read(bytes.get(offset..)?)?;
+        }
+        Some(out)
+    }
+}
+
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct Elf64Header {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+const _: () = assert!(size_of::<Elf64HeaderWire>() == 64);
+
+impl Elf64Header {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<Elf64HeaderWire>())?;
+        let wire = Elf64HeaderWire {
+            e_ident: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_ident)..)?)?,
+            e_type: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_type)..)?)?,
+            e_machine: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_machine)..)?)?,
+            e_version: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_version)..)?)?,
+            e_entry: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_entry)..)?)?,
+            e_phoff: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phoff)..)?)?,
+            e_shoff: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shoff)..)?)?,
+            e_flags: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_flags)..)?)?,
+            e_ehsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_ehsize)..)?)?,
+            e_phentsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phentsize)..)?)?,
+            e_phnum: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phnum)..)?)?,
+            e_shentsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shentsize)..)?)?,
+            e_shnum: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shnum)..)?)?,
+            e_shstrndx: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shstrndx)..)?)?,
+        };
+        Some(wire.into())
+    }
+}
+
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+const _: () = assert!(size_of::<Elf64PhdrWire>() == 56);
+
+impl Elf64Phdr {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<Elf64PhdrWire>())?;
+        let wire = Elf64PhdrWire {
+            p_type: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_type)..)?)?,
+            p_flags: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_flags)..)?)?,
+            p_offset: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_offset)..)?)?,
+            p_vaddr: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_vaddr)..)?)?,
+            p_paddr: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_paddr)..)?)?,
+            p_filesz: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_filesz)..)?)?,
+            p_memsz: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_memsz)..)?)?,
+            p_align: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_align)..)?)?,
+        };
+        Some(wire.into())
+    }
+}
+
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct Elf64Nhdr {
+    n_namesz: u32,
+    n_descsz: u32,
+    n_type: u32,
+}
+
+const _: () = assert!(size_of::<Elf64NhdrWire>() == 12);
+
+impl Elf64Nhdr {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<Elf64NhdrWire>())?;
+        let wire = Elf64NhdrWire {
+            n_namesz: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_namesz)..)?)?,
+            n_descsz: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_descsz)..)?)?,
+            n_type: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_type)..)?)?,
+        };
+        Some(wire.into())
+    }
+}
+
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct GnuAbiTagDesc {
+    os: u32,
+    major: u32,
+    minor: u32,
+    subminor: u32,
+}
+
+const _: () = assert!(size_of::<GnuAbiTagDescWire>() == 16);
+
+impl GnuAbiTagDesc {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<GnuAbiTagDescWire>())?;
+        let wire = GnuAbiTagDescWire {
+            os: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, os)..)?)?,
+            major: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, major)..)?)?,
+            minor: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, minor)..)?)?,
+            subminor: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, subminor)..)?)?,
+        };
+        Some(wire.into())
+    }
+}
+
+/// Reason why [`classify_elf64`] selected [`ElfClassification::abi`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiEvidence {
+    /// `EI_OSABI` was `ELFOSABI_LINUX` (3).
+    OsAbiHeader,
+    /// `PT_INTERP` named a known Linux dynamic linker (`ld-linux*` or `ld-musl*`).
+    LinuxInterpreter,
+    /// `PT_NOTE` contained a `GNU` `NT_GNU_ABI_TAG` note with OS tag `0` (Linux).
+    GnuLinuxNote,
+    /// `PT_INTERP` named Redox's dynamic linker (`ld64.so.1` or `ld.so.1`).
+    RedoxInterpreter,
+    /// No Linux-specific markers were present; falls back to native [`Abi::Redox`].
+    DefaultRedox,
+}
+
+/// Result of inspecting an ELF64 image for execution ABI auto-detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfClassification<'a> {
+    /// Target CPU architecture decoded from `e_machine`.
+    pub arch: Arch,
+    /// Selected execution ABI personality.
+    pub abi: Abi,
+    /// Evidence that determined [`Self::abi`].
+    pub evidence: AbiEvidence,
+    /// Optional `PT_INTERP` dynamic linker path (without trailing NUL).
+    pub interpreter: Option<&'a str>,
+    /// ELF entry virtual address (`e_entry`).
+    pub entry: u64,
+    /// Program header count (`e_phnum`).
+    pub phnum: u16,
+}
+
+/// Errors returned while classifying an ELF64 executable image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ElfClassifyError {
+    /// Buffer is too short or does not start with `\x7fELF`.
+    #[error("not a valid ELF64 little-endian header")]
+    InvalidHeader,
+    /// ELF `e_machine` is neither `EM_X86_64` nor `EM_AARCH64`.
+    #[error("unsupported ELF machine {machine}")]
+    UnsupportedMachine {
+        /// The raw `e_machine` field.
+        machine: u16,
+    },
+    /// Program header table extends past the provided image slice.
+    #[error("ELF program header table is truncated or out of bounds")]
+    TruncatedProgramHeaders,
+}
+
+/// Inspects an ELF64 little-endian binary image and determines whether it
+/// targets Ferric's Linux ABI or native Redox ABI.
+///
+/// Detection precedence:
+/// 1. `PT_INTERP` path: `/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1`,
+///    or any `ld-linux*` / `ld-musl*` basename selects [`Abi::Linux`];
+///    Redox's `/usr/lib/ld64.so.1` or `ld.so.1` selects [`Abi::Redox`].
+/// 2. `EI_OSABI == ELFOSABI_LINUX` selects [`Abi::Linux`].
+/// 3. `PT_NOTE` `GNU\0` `NT_GNU_ABI_TAG` with `os == 0` (Linux) selects
+///    [`Abi::Linux`].
+/// 4. Otherwise defaults to [`Abi::Redox`].
+///
+/// # Errors
+///
+/// Returns [`ElfClassifyError`] if the ELF64 header is malformed, not 64-bit
+/// little-endian, targets an unsupported machine, or has out-of-bounds program
+/// headers.
+pub fn classify_elf64(image: &[u8]) -> Result<ElfClassification<'_>, ElfClassifyError> {
+    let hdr = Elf64Header::read(image).ok_or(ElfClassifyError::InvalidHeader)?;
+    if hdr.e_ident.get(..4) != Some(&ELF_MAGIC)
+        || hdr.e_ident.get(4) != Some(&ELFCLASS64)
+        || hdr.e_ident.get(5) != Some(&ELFDATA2LSB)
+    {
+        return Err(ElfClassifyError::InvalidHeader);
+    }
+
+    let arch = match hdr.e_machine {
+        62 => Arch::X86_64,
+        183 => Arch::Aarch64,
+        machine => return Err(ElfClassifyError::UnsupportedMachine { machine }),
+    };
+
+    let osabi = hdr.e_ident.get(7).copied().unwrap_or(ELFOSABI_NONE);
+    let mut interpreter: Option<&str> = None;
+    let mut has_gnu_linux_note = false;
+
+    if hdr.e_phnum > 0 {
+        let phoff =
+            usize::try_from(hdr.e_phoff).map_err(|_| ElfClassifyError::TruncatedProgramHeaders)?;
+        let phentsize = usize::from(hdr.e_phentsize);
+        if phentsize < size_of::<Elf64PhdrWire>() {
+            return Err(ElfClassifyError::TruncatedProgramHeaders);
+        }
+        let phnum = usize::from(hdr.e_phnum);
+        let table_len = phentsize
+            .checked_mul(phnum)
+            .ok_or(ElfClassifyError::TruncatedProgramHeaders)?;
+        let table_end = phoff
+            .checked_add(table_len)
+            .ok_or(ElfClassifyError::TruncatedProgramHeaders)?;
+        if table_end > image.len() {
+            return Err(ElfClassifyError::TruncatedProgramHeaders);
+        }
+
+        for idx in 0..phnum {
+            let entry_off = phoff
+                .checked_add(
+                    idx.checked_mul(phentsize)
+                        .ok_or(ElfClassifyError::TruncatedProgramHeaders)?,
+                )
+                .ok_or(ElfClassifyError::TruncatedProgramHeaders)?;
+            let ph = Elf64Phdr::read(
+                image
+                    .get(entry_off..)
+                    .ok_or(ElfClassifyError::TruncatedProgramHeaders)?,
+            )
+            .ok_or(ElfClassifyError::TruncatedProgramHeaders)?;
+
+            if ph.p_type == PT_INTERP {
+                if let Some(seg) = segment_slice(image, ph.p_offset, ph.p_filesz) {
+                    let trimmed = seg.split(|&b| b == 0).next().unwrap_or(seg);
+                    if let Ok(path) = core::str::from_utf8(trimmed) {
+                        interpreter = Some(path);
+                    }
+                }
+            } else if ph.p_type == PT_NOTE
+                && let Some(seg) = segment_slice(image, ph.p_offset, ph.p_filesz)
+                && note_segment_has_gnu_linux_tag(seg)
+            {
+                has_gnu_linux_note = true;
+            }
+        }
+    }
+
+    let (abi, evidence) = if let Some(interp) = interpreter {
+        if is_linux_interpreter(interp) {
+            (Abi::Linux, AbiEvidence::LinuxInterpreter)
+        } else if is_redox_interpreter(interp) {
+            (Abi::Redox, AbiEvidence::RedoxInterpreter)
+        } else if osabi == ELFOSABI_LINUX {
+            (Abi::Linux, AbiEvidence::OsAbiHeader)
+        } else if has_gnu_linux_note {
+            (Abi::Linux, AbiEvidence::GnuLinuxNote)
+        } else {
+            (Abi::Redox, AbiEvidence::DefaultRedox)
+        }
+    } else if osabi == ELFOSABI_LINUX {
+        (Abi::Linux, AbiEvidence::OsAbiHeader)
+    } else if has_gnu_linux_note {
+        (Abi::Linux, AbiEvidence::GnuLinuxNote)
+    } else {
+        (Abi::Redox, AbiEvidence::DefaultRedox)
+    };
+
+    Ok(ElfClassification {
+        arch,
+        abi,
+        evidence,
+        interpreter,
+        entry: hdr.e_entry,
+        phnum: hdr.e_phnum,
+    })
+}
+
+fn segment_slice(image: &[u8], offset: u64, filesz: u64) -> Option<&[u8]> {
+    let off = usize::try_from(offset).ok()?;
+    let len = usize::try_from(filesz).ok()?;
+    let end = off.checked_add(len)?;
+    image.get(off..end)
+}
+
+fn align_up_4(v: usize) -> Option<usize> {
+    v.checked_add(3).map(|n| n & !3)
+}
+
+fn note_segment_has_gnu_linux_tag(mut seg: &[u8]) -> bool {
+    while let Some(nhdr) = Elf64Nhdr::read(seg) {
+        let Some(rest) = seg.get(size_of::<Elf64NhdrWire>()..) else {
+            break;
+        };
+        let namesz = nhdr.n_namesz as usize;
+        let descsz = nhdr.n_descsz as usize;
+        let Some(aligned_name) = align_up_4(namesz) else {
+            break;
+        };
+        let Some(aligned_desc) = align_up_4(descsz) else {
+            break;
+        };
+        let Some(name_bytes) = rest.get(..namesz) else {
+            break;
+        };
+        let Some(after_name) = rest.get(aligned_name..) else {
+            break;
+        };
+        let Some(desc_bytes) = after_name.get(..descsz) else {
+            break;
+        };
+        if nhdr.n_type == NT_GNU_ABI_TAG
+            && name_bytes == b"GNU\0"
+            && let Some(tag) = GnuAbiTagDesc::read(desc_bytes)
+            && tag.os == GNU_ABI_OS_LINUX
+        {
+            return true;
+        }
+        let Some(next) = after_name.get(aligned_desc..) else {
+            break;
+        };
+        seg = next;
+    }
+    false
+}
+
+fn is_linux_interpreter(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.starts_with("ld-linux") || base.starts_with("ld-musl")
+}
+
+fn is_redox_interpreter(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base == "ld64.so.1" || base == "ld.so.1"
+}
+
+/// Standard Linux ELF auxiliary vector (`auxv`) keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u64)]
+pub enum AuxvType {
+    /// End of auxiliary vector (`AT_NULL`).
+    Null = 0,
+    /// Program headers for program (`AT_PHDR`).
+    Phdr = 3,
+    /// Size of program header entry (`AT_PHENT`).
+    Phent = 4,
+    /// Number of program headers (`AT_PHNUM`).
+    Phnum = 5,
+    /// System page size (`AT_PAGESZ`).
+    Pagesz = 6,
+    /// Base address of interpreter (`AT_BASE`).
+    Base = 7,
+    /// Flags (`AT_FLAGS`).
+    Flags = 8,
+    /// Entry point of program (`AT_ENTRY`).
+    Entry = 9,
+    /// Real UID (`AT_UID`).
+    Uid = 11,
+    /// Effective UID (`AT_EUID`).
+    Euid = 12,
+    /// Real GID (`AT_GID`).
+    Gid = 13,
+    /// Effective GID (`AT_EGID`).
+    Egid = 14,
+    /// Hardware capability bitmask (`AT_HWCAP`).
+    Hwcap = 16,
+    /// Clock ticks per second (`AT_CLKTCK`).
+    Clktck = 17,
+    /// Secure mode boolean (`AT_SECURE`).
+    Secure = 23,
+    /// Address of 16 random bytes (`AT_RANDOM`).
+    Random = 25,
+    /// Pathname of executed file (`AT_EXECFN`).
+    Execfn = 31,
+}
+
+/// One `(type, value)` pair in a Linux ELF auxiliary vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct AuxvEntry {
+    /// Auxiliary vector key (`AT_*`).
+    pub kind: u64,
+    /// Associated value or user-space pointer.
+    pub value: u64,
+}
+
+impl AuxvEntry {
+    /// Constructs an auxiliary vector entry from a typed [`AuxvType`].
+    pub const fn new(kind: AuxvType, value: u64) -> Self {
+        Self {
+            kind: kind as u64,
+            value,
+        }
+    }
+}
+
+/// Inputs used to construct a 16-byte-aligned Linux initial user stack.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct InitialStackSpec<'a> {
+    /// Top (highest) address of the user stack mapping (must be 16-byte aligned).
+    pub stack_top: u64,
+    /// Program arguments (`argv`).
+    pub argv: &'a [&'a str],
+    /// Environment variables (`envp`).
+    pub envp: &'a [&'a str],
+    /// Auxiliary vector entries excluding `AT_RANDOM` and `AT_NULL`, which are
+    /// appended automatically.
+    pub auxv: &'a [AuxvEntry],
+    /// 16 random bytes exposed via `AT_RANDOM`.
+    pub random_bytes: [u8; 16],
+}
+
+/// Serialized Linux initial stack image ready to be copied to `[sp..stack_top]`.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltInitialStack {
+    /// Initial user stack pointer (`rsp` / `sp`), guaranteed 16-byte aligned.
+    pub sp: u64,
+    /// Contiguous bytes covering `[sp..stack_top]`.
+    pub bytes: alloc::vec::Vec<u8>,
+}
+
+/// Error returned when [`build_initial_stack`] receives an unaligned or
+/// overflowing stack layout.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum StackBuildError {
+    /// `stack_top` was not 16-byte aligned.
+    #[error("stack_top {stack_top:#x} is not 16-byte aligned")]
+    UnalignedStackTop {
+        /// The supplied stack top address.
+        stack_top: u64,
+    },
+    /// Computing stack addresses underflowed or overflowed.
+    #[error("initial stack size exceeds stack_top address space")]
+    AddressUnderflow,
+}
+
+/// Builds a System V AMD64 / AAPCS64 Linux initial process stack containing
+/// `argc`, `argv`, `envp`, `auxv` (with `AT_RANDOM` and terminating `AT_NULL`),
+/// and the referenced NUL-terminated string/random payloads.
+///
+/// The returned `sp` is guaranteed 16-byte aligned as required by both the
+/// System V AMD64 ABI and AAPCS64.
+///
+/// # Errors
+///
+/// Returns [`StackBuildError`] if `stack_top` is not 16-byte aligned or the
+/// serialized payload exceeds `stack_top`.
+#[cfg(feature = "alloc")]
+pub fn build_initial_stack(
+    spec: &InitialStackSpec<'_>,
+) -> Result<BuiltInitialStack, StackBuildError> {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    if spec.stack_top & 0xf != 0 {
+        return Err(StackBuildError::UnalignedStackTop {
+            stack_top: spec.stack_top,
+        });
+    }
+
+    // 1. Lay out high-address payload (AT_RANDOM + argv strings + envp strings)
+    //    growing downward from stack_top.
+    let mut payload: Vec<(u64, &[u8])> = Vec::new();
+    let mut cursor = spec.stack_top;
+
+    fn push_down<'b>(
+        cursor: &mut u64,
+        payload: &mut Vec<(u64, &'b [u8])>,
+        data: &'b [u8],
+    ) -> Result<u64, StackBuildError> {
+        let len = u64::try_from(data.len()).map_err(|_| StackBuildError::AddressUnderflow)?;
+        *cursor = cursor
+            .checked_sub(len)
+            .ok_or(StackBuildError::AddressUnderflow)?;
+        payload.push((*cursor, data));
+        Ok(*cursor)
+    }
+
+    let random_va = push_down(&mut cursor, &mut payload, &spec.random_bytes)?;
+
+    let mut envp_vas = Vec::with_capacity(spec.envp.len());
+    for s in spec.envp.iter().rev() {
+        let _nul = push_down(&mut cursor, &mut payload, &[0])?;
+        let va = push_down(&mut cursor, &mut payload, s.as_bytes())?;
+        envp_vas.push(va);
+    }
+    envp_vas.reverse();
+
+    let mut argv_vas = Vec::with_capacity(spec.argv.len());
+    for s in spec.argv.iter().rev() {
+        let _nul = push_down(&mut cursor, &mut payload, &[0])?;
+        let va = push_down(&mut cursor, &mut payload, s.as_bytes())?;
+        argv_vas.push(va);
+    }
+    argv_vas.reverse();
+
+    // 2. Count the 64-bit words below the string payload:
+    //    argc (1) + argv (N + 1) + envp (M + 1) + auxv ((K + 2) * 2).
+    let aux_count = spec
+        .auxv
+        .len()
+        .checked_add(2)
+        .ok_or(StackBuildError::AddressUnderflow)?;
+    let word_count = 1usize
+        .checked_add(argv_vas.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(envp_vas.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(aux_count.checked_mul(2)?))
+        .ok_or(StackBuildError::AddressUnderflow)?;
+
+    let table_bytes = u64::try_from(
+        word_count
+            .checked_mul(8)
+            .ok_or(StackBuildError::AddressUnderflow)?,
+    )
+    .map_err(|_| StackBuildError::AddressUnderflow)?;
+
+    // Align `sp` downward to 16 bytes so `sp` points directly to `argc`.
+    let raw_sp = (cursor & !0xf)
+        .checked_sub(table_bytes)
+        .ok_or(StackBuildError::AddressUnderflow)?;
+    let sp = raw_sp & !0xf;
+
+    let total_len = usize::try_from(
+        spec.stack_top
+            .checked_sub(sp)
+            .ok_or(StackBuildError::AddressUnderflow)?,
+    )
+    .map_err(|_| StackBuildError::AddressUnderflow)?;
+
+    let mut bytes = vec![0u8; total_len];
+
+    // Write the pointer/auxv words starting at offset 0 (which maps to `sp`).
+    let mut off = 0usize;
+    let mut write_u64 = |val: u64| -> Result<(), StackBuildError> {
+        let end = off
+            .checked_add(8)
+            .ok_or(StackBuildError::AddressUnderflow)?;
+        let dst = bytes
+            .get_mut(off..end)
+            .ok_or(StackBuildError::AddressUnderflow)?;
+        dst.copy_from_slice(&val.to_ne_bytes());
+        off = end;
+        Ok(())
+    };
+
+    let argc = u64::try_from(argv_vas.len()).map_err(|_| StackBuildError::AddressUnderflow)?;
+    write_u64(argc)?;
+    for va in &argv_vas {
+        write_u64(*va)?;
+    }
+    write_u64(0)?;
+    for va in &envp_vas {
+        write_u64(*va)?;
+    }
+    write_u64(0)?;
+    for entry in spec.auxv {
+        write_u64(entry.kind)?;
+        write_u64(entry.value)?;
+    }
+    write_u64(AuxvType::Random as u64)?;
+    write_u64(random_va)?;
+    write_u64(AuxvType::Null as u64)?;
+    write_u64(0)?;
+
+    // Copy string & AT_RANDOM bytes at their exact offsets from `sp`.
+    for (va, data) in payload {
+        let rel = usize::try_from(
+            va.checked_sub(sp)
+                .ok_or(StackBuildError::AddressUnderflow)?,
+        )
+        .map_err(|_| StackBuildError::AddressUnderflow)?;
+        let end = rel
+            .checked_add(data.len())
+            .ok_or(StackBuildError::AddressUnderflow)?;
+        let dst = bytes
+            .get_mut(rel..end)
+            .ok_or(StackBuildError::AddressUnderflow)?;
+        dst.copy_from_slice(data);
+    }
+
+    Ok(BuiltInitialStack { sp, bytes })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::unwrap_used
+)]
+mod tests {
+    extern crate alloc;
+
+    use super::*;
+
+    fn make_elf64(machine: u16, osabi: u8, phdrs: &[(u32, &[u8])]) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec![0u8; 64];
+        out[0..4].copy_from_slice(&ELF_MAGIC);
+        out[4] = ELFCLASS64;
+        out[5] = ELFDATA2LSB;
+        out[6] = 1; // EV_CURRENT
+        out[7] = osabi;
+        out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        out[18..20].copy_from_slice(&machine.to_le_bytes());
+        out[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
+        if !phdrs.is_empty() {
+            out[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            out[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            out[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        }
+
+        let ph_table_end = 64 + phdrs.len() * 56;
+        out.resize(ph_table_end, 0);
+        for (i, (ptype, payload)) in phdrs.iter().enumerate() {
+            let payload_off = out.len() as u64;
+            out.extend_from_slice(payload);
+            let off = 64 + i * 56;
+            out[off..off + 4].copy_from_slice(&ptype.to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&payload_off.to_le_bytes());
+            out[off + 32..off + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            out[off + 40..off + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn classifies_linux_dynamic_interpreters_for_x86_64_and_aarch64() {
+        let x_elf = make_elf64(
+            62,
+            ELFOSABI_NONE,
+            &[(PT_INTERP, b"/lib64/ld-linux-x86-64.so.2\0")],
+        );
+        let cls = classify_elf64(&x_elf).unwrap();
+        assert_eq!(cls.arch, Arch::X86_64);
+        assert_eq!(cls.abi, Abi::Linux);
+        assert_eq!(cls.evidence, AbiEvidence::LinuxInterpreter);
+        assert_eq!(cls.interpreter, Some("/lib64/ld-linux-x86-64.so.2"));
+
+        let a_elf = make_elf64(
+            183,
+            ELFOSABI_NONE,
+            &[(PT_INTERP, b"/lib/ld-linux-aarch64.so.1\0")],
+        );
+        let cls = classify_elf64(&a_elf).unwrap();
+        assert_eq!(cls.arch, Arch::Aarch64);
+        assert_eq!(cls.abi, Abi::Linux);
+        assert_eq!(cls.evidence, AbiEvidence::LinuxInterpreter);
+
+        let musl_elf = make_elf64(
+            62,
+            ELFOSABI_NONE,
+            &[(PT_INTERP, b"/lib/ld-musl-x86_64.so.1\0")],
+        );
+        let cls = classify_elf64(&musl_elf).unwrap();
+        assert_eq!(cls.abi, Abi::Linux);
+        assert_eq!(cls.evidence, AbiEvidence::LinuxInterpreter);
+    }
+
+    #[test]
+    fn classifies_static_linux_via_osabi_and_gnu_abi_note() {
+        let osabi_elf = make_elf64(62, ELFOSABI_LINUX, &[]);
+        let cls = classify_elf64(&osabi_elf).unwrap();
+        assert_eq!(cls.abi, Abi::Linux);
+        assert_eq!(cls.evidence, AbiEvidence::OsAbiHeader);
+
+        // GNU ABI note: namesz=4, descsz=16, type=1, name="GNU\0", desc=[0, 6, 12, 0]
+        let mut note = alloc::vec::Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes());
+        note.extend_from_slice(&16u32.to_le_bytes());
+        note.extend_from_slice(&NT_GNU_ABI_TAG.to_le_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&GNU_ABI_OS_LINUX.to_le_bytes());
+        note.extend_from_slice(&6u32.to_le_bytes());
+        note.extend_from_slice(&12u32.to_le_bytes());
+        note.extend_from_slice(&0u32.to_le_bytes());
+        let note_elf = make_elf64(183, ELFOSABI_NONE, &[(PT_NOTE, &note)]);
+        let cls = classify_elf64(&note_elf).unwrap();
+        assert_eq!(cls.arch, Arch::Aarch64);
+        assert_eq!(cls.abi, Abi::Linux);
+        assert_eq!(cls.evidence, AbiEvidence::GnuLinuxNote);
+    }
+
+    #[test]
+    fn classifies_redox_dynamic_and_default_binaries_as_redox() {
+        let redox_dyn = make_elf64(62, ELFOSABI_NONE, &[(PT_INTERP, b"/usr/lib/ld64.so.1\0")]);
+        let cls = classify_elf64(&redox_dyn).unwrap();
+        assert_eq!(cls.abi, Abi::Redox);
+        assert_eq!(cls.evidence, AbiEvidence::RedoxInterpreter);
+
+        let plain = make_elf64(62, ELFOSABI_NONE, &[]);
+        let cls = classify_elf64(&plain).unwrap();
+        assert_eq!(cls.abi, Abi::Redox);
+        assert_eq!(cls.evidence, AbiEvidence::DefaultRedox);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn initial_stack_is_16_byte_aligned_and_readable() {
+        let stack_top = 0x7fff_ffff_f000_u64;
+        let built = build_initial_stack(&InitialStackSpec {
+            stack_top,
+            argv: &["/bin/hello", "--flag"],
+            envp: &["PATH=/usr/bin", "HOME=/root"],
+            auxv: &[
+                AuxvEntry::new(AuxvType::Pagesz, 4096),
+                AuxvEntry::new(AuxvType::Entry, 0x401000),
+            ],
+            random_bytes: [0x5a; 16],
+        })
+        .unwrap();
+
+        assert_eq!(built.sp & 0xf, 0);
+        assert_eq!(built.sp + built.bytes.len() as u64, stack_top);
+
+        let read_word = |idx: usize| -> u64 {
+            let off = idx * 8;
+            u64::from_ne_bytes(built.bytes[off..off + 8].try_into().unwrap())
+        };
+        assert_eq!(read_word(0), 2); // argc
+        let argv0_va = read_word(1);
+        let argv1_va = read_word(2);
+        assert_eq!(read_word(3), 0); // argv terminator
+        let env0_va = read_word(4);
+        assert_eq!(read_word(6), 0); // envp terminator
+        assert_eq!(read_word(7), AuxvType::Pagesz as u64);
+        assert_eq!(read_word(8), 4096);
+        assert_eq!(read_word(9), AuxvType::Entry as u64);
+        assert_eq!(read_word(10), 0x401000);
+        assert_eq!(read_word(11), AuxvType::Random as u64);
+        let rand_va = read_word(12);
+        assert_eq!(read_word(13), AuxvType::Null as u64);
+        assert_eq!(read_word(14), 0);
+
+        let read_cstr = |va: u64| -> &str {
+            let rel = (va - built.sp) as usize;
+            let end = built.bytes[rel..].iter().position(|&b| b == 0).unwrap();
+            core::str::from_utf8(&built.bytes[rel..rel + end]).unwrap()
+        };
+        assert_eq!(read_cstr(argv0_va), "/bin/hello");
+        assert_eq!(read_cstr(argv1_va), "--flag");
+        assert_eq!(read_cstr(env0_va), "PATH=/usr/bin");
+        let rand_rel = (rand_va - built.sp) as usize;
+        assert_eq!(&built.bytes[rand_rel..rand_rel + 16], &[0x5a; 16]);
+    }
+}

@@ -202,6 +202,15 @@ pub struct Context {
     pub egid: u32,
     pub pid: usize,
 
+    /// Execution ABI personality (`Abi::Redox` by default, or `Abi::Linux` for
+    /// Linux ELF contexts configured via `proc:<id>/abi`).
+    #[cfg(feature = "linux_abi")]
+    pub abi: ferric_linux_abi::Abi,
+
+    /// Per-context Linux ABI state (program break, `clear_child_tid`, `umask`).
+    #[cfg(feature = "linux_abi")]
+    pub linux: LinuxContextState,
+
     // See [`PreemptGuard`]
     //
     // When > 0, preemption is disabled.
@@ -209,6 +218,36 @@ pub struct Context {
     // the kernel except kmain. It was added to fix a userspace hang, and should be removed once a
     // proper fix is found.
     pub(super) preempt_locks: usize,
+}
+
+/// Per-context state maintained for [`ferric_linux_abi::Abi::Linux`] threads.
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxContextState {
+    /// Start address of the process's `brk(2)` data segment (`0` until initialized).
+    pub brk_base: usize,
+    /// Current `brk(2)` program break (`0` until initialized).
+    pub brk_current: usize,
+    /// User-space address registered by `set_tid_address(2)` to clear on exit.
+    pub clear_child_tid: usize,
+    /// File mode creation mask (`umask(2)`).
+    pub umask: u32,
+    /// Low 8-bit exit status recorded by `exit(2)` / `exit_group(2)`.
+    pub exit_status: Option<i32>,
+}
+
+#[cfg(feature = "linux_abi")]
+impl LinuxContextState {
+    /// Initial Linux context state with default `umask` (`0o022`) and unset break.
+    pub const fn new() -> Self {
+        Self {
+            brk_base: 0,
+            brk_current: 0,
+            clear_child_tid: 0,
+            umask: 0o022,
+            exit_status: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -270,6 +309,11 @@ impl Context {
             euid: 0,
             egid: 0,
             pid: 0,
+
+            #[cfg(feature = "linux_abi")]
+            abi: ferric_linux_abi::Abi::Redox,
+            #[cfg(feature = "linux_abi")]
+            linux: LinuxContextState::new(),
 
             #[cfg(feature = "syscall_debug")]
             syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
@@ -741,6 +785,9 @@ pub struct FdTbl {
     pub lower_fdtbl: RadixFdTbl,
     pub upper_fdtbl: RadixFdTbl,
     active_count: usize,
+    /// Per-descriptor `FD_CLOEXEC` flags tracked for `Abi::Linux` contexts.
+    #[cfg(feature = "linux_abi")]
+    cloexec_fds: BTreeSet<usize>,
 }
 
 pub type LockedFdTbl = RwLock<L5, FdTbl>;
@@ -751,6 +798,8 @@ impl FdTbl {
             lower_fdtbl: RadixFdTbl::new(),
             upper_fdtbl: RadixFdTbl::new(),
             active_count: 0,
+            #[cfg(feature = "linux_abi")]
+            cloexec_fds: BTreeSet::new(),
         }
     }
 
@@ -759,6 +808,8 @@ impl FdTbl {
             lower_fdtbl: self.lower_fdtbl.try_clone()?,
             upper_fdtbl: self.upper_fdtbl.try_clone()?,
             active_count: self.active_count,
+            #[cfg(feature = "linux_abi")]
+            cloexec_fds: self.cloexec_fds.clone(),
         })
     }
 
@@ -838,11 +889,74 @@ impl FdTbl {
         let (fdtbl, real_index) = self.select_fdtbl_mut(index);
         let old = fdtbl.insert(real_index, file)?;
 
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.remove(&index);
+
         if old.is_none() {
             self.active_count += 1;
         }
 
         Some(i)
+    }
+
+    /// Allocates the lowest unused descriptor at or above `min_fd` and installs
+    /// `file` with the requested `cloexec` flag atomically under the table lock.
+    ///
+    /// Returns the uninserted `FileDescriptor` on failure so callers can close
+    /// it outside the table lock instead of dropping it silently.
+    #[cfg(feature = "linux_abi")]
+    pub fn insert_file_at_least(
+        &mut self,
+        min_fd: usize,
+        file: FileDescriptor,
+        cloexec: bool,
+    ) -> core::result::Result<FileHandle, (Error, FileDescriptor)> {
+        if min_fd >= super::CONTEXT_MAX_FILES || self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err((Error::new(EMFILE), file));
+        }
+        let mut slot = min_fd;
+        while slot < super::CONTEXT_MAX_FILES {
+            if !self.lower_fdtbl.is_occupied(slot) {
+                if slot >= self.lower_fdtbl.allocated_size {
+                    let Some(target) = slot.checked_add(1) else {
+                        return Err((Error::new(EMFILE), file));
+                    };
+                    if let Err(err) = self.lower_fdtbl.resize(target) {
+                        return Err((err, file));
+                    }
+                }
+                let handle = FileHandle::from(slot);
+                let inserted = self
+                    .insert_file(handle, file)
+                    .expect("lower_fdtbl resize guaranteed free slot");
+                if cloexec {
+                    self.cloexec_fds.insert(slot);
+                }
+                return Ok(inserted);
+            }
+            let Some(next) = slot.checked_add(1) else {
+                return Err((Error::new(EMFILE), file));
+            };
+            slot = next;
+        }
+        Err((Error::new(EMFILE), file))
+    }
+
+    /// Returns whether `FD_CLOEXEC` is set on descriptor `i`.
+    #[cfg(feature = "linux_abi")]
+    pub fn get_cloexec(&self, i: FileHandle) -> bool {
+        self.cloexec_fds.contains(&i.get())
+    }
+
+    /// Sets or clears `FD_CLOEXEC` on descriptor `i`.
+    #[cfg(feature = "linux_abi")]
+    pub fn set_cloexec(&mut self, i: FileHandle, cloexec: bool) {
+        let index = i.get();
+        if cloexec {
+            self.cloexec_fds.insert(index);
+        } else {
+            self.cloexec_fds.remove(&index);
+        }
     }
 
     fn bulk_insert_files(
@@ -929,6 +1043,8 @@ impl FdTbl {
         let (fdtbl, real_index) = self.select_fdtbl_mut(index);
 
         let removed_file_opt = fdtbl.remove(real_index);
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.remove(&index);
         if removed_file_opt.is_some() {
             self.active_count -= 1;
         }
@@ -971,6 +1087,8 @@ impl FdTbl {
             }
         });
         self.active_count = 0;
+        #[cfg(feature = "linux_abi")]
+        self.cloexec_fds.clear();
     }
 }
 
@@ -1271,12 +1389,15 @@ impl RadixFdTbl {
         }
 
         while max_index >= self.capacity() {
-            let old_root = self.root.take().unwrap();
-            let mut new_branch = Node::empty_branch();
-            if let Node::Branch(ref mut children) = new_branch {
+            // Allocate the replacement branch before taking `self.root` so an
+            // allocation failure leaves all existing descriptors intact.
+            let mut new_root =
+                FrameAllocated::try_new(Node::empty_branch()).ok_or(Error::new(ENOMEM))?;
+            let old_root = self.root.take().expect("root initialized above");
+            if let Node::Branch(ref mut children) = *new_root {
                 children[0] = Some(old_root);
             }
-            self.root = Some(FrameAllocated::try_new(new_branch).ok_or(Error::new(ENOMEM))?);
+            self.root = Some(new_root);
             self.levels += 1;
         }
 

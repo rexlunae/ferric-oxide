@@ -3199,6 +3199,7 @@ name = "zerod"
 version = "0.1.0"
 dependencies = [
  "daemon",
+ "ferric-abi",
  "libredox",
  "redox-scheme",
  "redox_syscall 0.9.4",

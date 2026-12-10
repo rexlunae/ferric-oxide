@@ -211,7 +211,7 @@ pub fn close(fd: FileHandle, token: &mut CleanLockToken) -> Result<()> {
     file.close(token)
 }
 
-fn duplicate_file(
+pub(crate) fn duplicate_file(
     fd: FileHandle,
     user_buf: UserSliceRo,
     token: &mut CleanLockToken,
@@ -806,7 +806,7 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
     result
 }
 /// [`lseek`] on a description.
-fn lseek_description(
+pub(crate) fn lseek_description(
     description: &Arc<LockedFileDescription>,
     pos: i64,
     whence: usize,

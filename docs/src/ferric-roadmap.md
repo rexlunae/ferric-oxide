@@ -107,11 +107,12 @@ baseline protocol ([#179], [#185]) whose numbers decide rollout.
 
 ### Completion priority and order
 
-**Complete the started Phase S migration as the next platform priority.**
-New Linux ABI implementation in Phase L follows this work; the graphics and
-compatibility designs remain recorded, and fixes needed to keep current builds
-and boots working can continue. A timer selftest or portable executor alone
-does not finish this phase.
+**Phase L (Tier 1 Linux ABI for `x86_64` and `aarch64`) is now an active top
+priority alongside finishing Phase S.** Elevating the Linux ABI to Tier 1 lets
+unmodified Linux userspace — including the Wayland/COSMIC desktop stack and
+Mesa — run on Ferric without maintaining manual Redox forks of every desktop
+component. Phase S remains required for M2 and continues in parallel in the
+order below:
 
 1. Refresh S1 baseline measurements using the corrected accounting and declare
    the reference profile and budgets before candidate tuning. Preserve the
@@ -197,45 +198,50 @@ The aim is driver-in-kernel performance (no address-space switch, no IPC) withou
 
 ## Phase L: Linux userspace compatibility
 
-**Direction agreed 31 October 2026:** run unmodified, same-architecture Linux
-programs as Ferric-managed processes, through Linux syscall handling and
-Linux-compatible filesystem and device interfaces where supported. Start with
-an explicit x86_64 profile. This is planned work: there is no Linux binary
-runtime or compatibility configuration option today.
+**Tier 1 objective (`x86_64` and `aarch64` from day one):** run unmodified
+Linux binaries as first-class Ferric-managed processes alongside native Redox
+processes, implementing the Linux binary format, Linux system-call ABI, and
+Linux ABI virtual filesystems (`/proc`, `/sys`, `/dev`, `/tmp`, `/run`).
 
-**Architecture:** the Linux ABI adapter must use Ferric's Rust base services
-and share runtime/platform mechanisms with relibc. Keep Linux-specific layouts,
-flags, errors and behavior at the ABI boundary, with explicit target-process
-context for memory, descriptors, credentials and signals. Provide consistent
-Linux-facing `/proc`, selected `/sys` and `/dev` views over real native and
-compatibility state. The [Linux compatibility chapter](./ferric-linux-compat.md)
-defines the scope, reuse boundaries, clean-room references and validation.
-Replacing glibc or musl with relibc is not a prerequisite for this path.
+**Architecture:** a **hybrid microkernel model** defined in
+[the Linux ABI specification](./ferric-linux-compat.md):
+- **Shared `no_std` ABI crate (`crates/linux-abi`):** single source of truth
+  for `x86_64` and `aarch64` syscall numbers, ABI structs, Linux↔Redox errno
+  conversions, ELF64 ABI detection, initial stack/`auxv` layout, and ABI
+  filesystem contracts.
+- **Kernel `Abi::Linux` personality (`kernel.linux_abi`):** fast in-kernel
+  dispatch for hot/kernel-native syscalls (`mm`/`brk`, `futex`, clocks, fd I/O,
+  TLS/`arch_prctl`, identity, signals, exit) over Ferric's existing kernel
+  primitives, configured per context via `proc:<id>/abi`.
+- **Rust userspace ABI filesystem and process daemons:** `/proc` (`procfsd`),
+  `/sys` (`sysfsd`), `/dev` (`devfsd`), and `/tmp`/`/run` (`ramfs`) serving
+  live Ferric state, with **both** seamless ELF auto-detection on a unified
+  root and optional per-namespace Linux sysroot / ext4 rootfs overlays.
+- **Libc-agnostic ABI:** `relibc`'s Linux backend can power first-party MIT
+  Linux-ABI binaries and CI test suites, while unmodified static (`musl`/Rust/Go)
+  and dynamic (`glibc`/`musl`) Linux binaries run directly with their own
+  runtime/interpreter.
 
-**Dependencies:** begin the ABI definitions and shared-runtime work after
-Phase 0, alongside Phases 1–4. Execution needs kernel syscall routing and
-process/address-space mechanisms, relibc/runtime integration and native
-services; authority and sharing must follow Phases 2 and 4. Phase T supplies
-observability. Graphical compatibility also depends on the relevant Phase 6
-interfaces. Phase V is a complementary execution option, not a dependency of
-the native Linux ABI.
+**Dependencies:** builds directly on Ferric's existing kernel primitives,
+schemes, `ext4d`, `ramfs`, and `kernel.trace` observability. Desktop bring-up
+shares Phase 6's DRM/KMS and input device interfaces and replaces manual Redox
+ports of COSMIC/Wayland components. Phase V remains a complementary execution
+option, not a dependency.
 
 | Step | Delivers |
 | --- | --- |
-| **L1 Contract and shared Rust foundation** | A named compatibility profile, initial reference applications and performance budgets; published ABI references, host-tested layouts/conversions and reusable relibc/runtime mechanisms with explicit process context |
-| **L2 Executable and syscall support** | Linux ELF startup and syscall routing, process/thread lifecycle, memory, signals, futexes, polling and sockets; unmodified static and dynamically linked CLI programs with their required interpreters and libraries |
-| **L3 Filesystem and device views** | Profile-defined `/proc`, `/sys` and `/dev` behavior, namespace and permission enforcement, and consistent process IDs, descriptors and mappings across syscalls and filesystem views |
-| **L4 Desktop integration** | Linux Wayland and X11 clients sharing the native desktop through the compositor and Xwayland, including descriptor/shared-memory transport and the device interfaces required for accelerated clients |
-| **L5 Compatibility evidence** | Cross-tested behavior against Linux, application results, failure/teardown and authority tests, and measured syscall, I/O and graphics overhead against native paths |
+| **L1 ABI contract and kernel personality foundation** | `crates/linux-abi` (`x86_64` + `aarch64` syscall tables, layouts, errno mapping, ELF64 detection, `auxv`, FS contracts), `kernel.linux_abi` toggle, per-context `Abi::Linux`, `proc:<id>/abi`, and initial kernel syscall dispatcher |
+| **L2 Executable launch and core Linux syscalls** | Linux ELF64 loader (`PT_INTERP`, `auxv`, TLS), `procmgr` ELF auto-detection, process/thread lifecycle (`clone`, `execve`, `wait4`), signals (`rt_sig*`), `epoll`/`eventfd`/`signalfd`/`timerfd`/`memfd`, and Unix sockets (`SCM_RIGHTS`); runs static (`relibc-linux`/musl) and dynamic (`glibc`/`musl`) CLI binaries on `x86_64` and `aarch64` |
+| **L3 Linux ABI filesystems and sysroot namespaces** | `procfsd` (`/proc`), `sysfsd` (`/sys`), `devfsd` (`/dev`), `/tmp`/`/run` (`tmpfs`), and optional Linux sysroot / ext4 rootfs namespace binding with consistent PIDs, descriptors, mappings, and capability enforcement |
+| **L4 Linux Wayland and COSMIC desktop** | `/dev/dri` (DRM/KMS + DMA-BUF) and `/dev/input` (`evdev`) backends enabling unmodified Linux Wayland compositors (`cosmic-comp`), COSMIC shell/apps, Mesa, and `Xwayland` |
+| **L5 Compatibility evidence and Tier 1 graduation** | Cross-tested behavioral suites against Linux on `x86_64` and `aarch64`, full COSMIC desktop boot validation, failure/authority tests, overhead measurements vs native Redox paths, and promoting `kernel.linux_abi` to default-on |
 
-**Exit:** the declared profile runs unmodified static and dynamically linked
-CLI programs plus Wayland and X11 applications as Ferric-managed processes,
-using the shared Rust implementation. Publish its supported interfaces,
-libraries, limitations and comparative test/performance results. The desktop
-profile is part of M2; first reference applications and numeric budgets are
-chosen in L1. Unsupported functionality must return the appropriate error,
-and a VM run does not count as a native ABI test. Kernel-driver source
-compatibility remains a separate Phase 5/6 decision.
+**Exit:** both `x86_64` and `aarch64` run unmodified static and dynamically
+linked Linux CLI programs and the Linux COSMIC Wayland desktop stack as
+Ferric-managed processes with `/proc`, `/sys`, and `/dev` consistency verified
+against Linux. Unsupported syscalls and `ioctl`s return the proper Linux error
+codes (`-ENOSYS`, `-EINVAL`, `-ENOTTY`), and VM runs do not count as native
+Linux ABI evidence.
 
 ## Phase V: Hardware virtualization and enclaves
 

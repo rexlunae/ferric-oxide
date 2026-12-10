@@ -1,0 +1,346 @@
+//! Linux ABI virtual filesystem contracts (`/proc`, `/sys`, `/dev`) and
+//! unified-vs-sysroot namespace path routing.
+//!
+//! Reference: Linux `proc(5)` and `sysfs(5)` manual pages.
+
+/// Parsed path inside the Linux `/proc` ABI virtual filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcPath<'a> {
+    /// `/proc` root directory.
+    Root,
+    /// `/proc/self` symlink pointing to the caller's PID.
+    SelfLink,
+    /// `/proc/thread-self` symlink pointing to `<pid>/task/<tid>`.
+    ThreadSelfLink,
+    /// `/proc/cpuinfo`.
+    CpuInfo,
+    /// `/proc/meminfo`.
+    MemInfo,
+    /// `/proc/uptime`.
+    Uptime,
+    /// `/proc/mounts` (or `/proc/self/mounts`).
+    Mounts,
+    /// `/proc/version`.
+    Version,
+    /// A per-process directory or entry under `/proc/<pid>` (or `/proc/self/...`).
+    Process {
+        /// Numeric PID, or `None` when addressed via `/proc/self/...`.
+        pid: Option<u32>,
+        /// Entry inside the process directory.
+        entry: ProcPidEntry<'a>,
+    },
+}
+
+/// Entry inside `/proc/<pid>/` (or `/proc/self/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcPidEntry<'a> {
+    /// `/proc/<pid>` directory itself.
+    Dir,
+    /// `/proc/<pid>/status`.
+    Status,
+    /// `/proc/<pid>/cmdline`.
+    Cmdline,
+    /// `/proc/<pid>/maps`.
+    Maps,
+    /// `/proc/<pid>/exe` symlink.
+    Exe,
+    /// `/proc/<pid>/cwd` symlink.
+    Cwd,
+    /// `/proc/<pid>/fd` directory.
+    FdDir,
+    /// `/proc/<pid>/fd/<n>` descriptor symlink.
+    Fd(u32),
+    /// `/proc/<pid>/mounts`.
+    Mounts,
+    /// `/proc/<pid>/stat`.
+    Stat,
+    /// Unrecognized path inside `/proc/<pid>/` (returns `ENOENT`).
+    Unknown(&'a str),
+}
+
+/// Parses a path relative to `/proc` (leading and trailing slashes tolerated).
+///
+/// Returns `None` if the path does not name a supported `/proc` entry.
+pub fn parse_proc_path(path: &str) -> Option<ProcPath<'_>> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Some(ProcPath::Root);
+    }
+    let (head, rest) = match trimmed.split_once('/') {
+        Some((h, r)) => (h, Some(r.trim_matches('/'))),
+        None => (trimmed, None),
+    };
+
+    match (head, rest) {
+        ("self", None | Some("")) => Some(ProcPath::SelfLink),
+        ("thread-self", None | Some("")) => Some(ProcPath::ThreadSelfLink),
+        ("cpuinfo", None | Some("")) => Some(ProcPath::CpuInfo),
+        ("meminfo", None | Some("")) => Some(ProcPath::MemInfo),
+        ("uptime", None | Some("")) => Some(ProcPath::Uptime),
+        ("mounts", None | Some("")) => Some(ProcPath::Mounts),
+        ("version", None | Some("")) => Some(ProcPath::Version),
+        ("self", Some(sub)) => Some(ProcPath::Process {
+            pid: None,
+            entry: parse_pid_entry(sub),
+        }),
+        (digits, sub) => {
+            let pid = digits.parse::<u32>().ok()?;
+            let entry = match sub {
+                None | Some("") => ProcPidEntry::Dir,
+                Some(s) => parse_pid_entry(s),
+            };
+            Some(ProcPath::Process {
+                pid: Some(pid),
+                entry,
+            })
+        }
+    }
+}
+
+fn parse_pid_entry(sub: &str) -> ProcPidEntry<'_> {
+    match sub {
+        "status" => ProcPidEntry::Status,
+        "cmdline" => ProcPidEntry::Cmdline,
+        "maps" => ProcPidEntry::Maps,
+        "exe" => ProcPidEntry::Exe,
+        "cwd" => ProcPidEntry::Cwd,
+        "fd" => ProcPidEntry::FdDir,
+        "mounts" => ProcPidEntry::Mounts,
+        "stat" => ProcPidEntry::Stat,
+        other => {
+            if let Some(fd_str) = other.strip_prefix("fd/")
+                && let Ok(fd) = fd_str.parse::<u32>()
+            {
+                return ProcPidEntry::Fd(fd);
+            }
+            ProcPidEntry::Unknown(other)
+        }
+    }
+}
+
+/// Top-level Linux `/sys` hierarchy domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysDomain {
+    /// `/sys/bus/...` (e.g. PCI devices).
+    Bus,
+    /// `/sys/class/...` (e.g. `drm`, `input`, `block`).
+    Class,
+    /// `/sys/devices/...`.
+    Devices,
+    /// `/sys/dev/...` (`char` and `block` major:minor links).
+    Dev,
+}
+
+/// Classifies a path relative to `/sys` into its top-level [`SysDomain`].
+pub fn classify_sys_path(path: &str) -> Option<SysDomain> {
+    let head = path.trim_matches('/').split('/').next()?;
+    match head {
+        "bus" => Some(SysDomain::Bus),
+        "class" => Some(SysDomain::Class),
+        "devices" => Some(SysDomain::Devices),
+        "dev" => Some(SysDomain::Dev),
+        _ => None,
+    }
+}
+
+/// Standard Linux `/dev` ABI device nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevNode<'a> {
+    /// `/dev/null` (maps to Ferric `null:`).
+    Null,
+    /// `/dev/zero` (maps to Ferric `zero:`).
+    Zero,
+    /// `/dev/full`.
+    Full,
+    /// `/dev/random` or `/dev/urandom` (maps to Ferric `rand:`).
+    Random,
+    /// `/dev/tty`.
+    Tty,
+    /// `/dev/ptmx`.
+    Ptmx,
+    /// `/dev/shm` or a path beneath it (shared memory `tmpfs`).
+    Shm(&'a str),
+    /// `/dev/dri/<name>` (DRM/KMS `card*` or `renderD*` node).
+    Dri(&'a str),
+    /// `/dev/input/<name>` (`evdev` `event*` node).
+    Input(&'a str),
+}
+
+/// Classifies a path relative to `/dev` into a known Linux ABI [`DevNode`].
+pub fn classify_dev_path(path: &str) -> Option<DevNode<'_>> {
+    let trimmed = path.trim_matches('/');
+    match trimmed {
+        "null" => Some(DevNode::Null),
+        "zero" => Some(DevNode::Zero),
+        "full" => Some(DevNode::Full),
+        "random" | "urandom" => Some(DevNode::Random),
+        "tty" => Some(DevNode::Tty),
+        "ptmx" => Some(DevNode::Ptmx),
+        "shm" => Some(DevNode::Shm("")),
+        other => {
+            if let Some(rest) = other.strip_prefix("shm/") {
+                Some(DevNode::Shm(rest))
+            } else if let Some(rest) = other.strip_prefix("dri/") {
+                if !rest.is_empty() {
+                    Some(DevNode::Dri(rest))
+                } else {
+                    None
+                }
+            } else if let Some(rest) = other.strip_prefix("input/") {
+                if !rest.is_empty() {
+                    Some(DevNode::Input(rest))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Destination selected by [`route_linux_path`] for an absolute Linux path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxMountTarget<'a> {
+    /// Route to `procfsd` (`/proc`).
+    Proc(&'a str),
+    /// Route to `sysfsd` (`/sys`).
+    Sys(&'a str),
+    /// Route to `devfsd` (`/dev`).
+    Dev(&'a str),
+    /// Route to shared `tmpfs` (`/tmp` or `/run`).
+    Tmpfs {
+        /// Mount root (`"tmp"` or `"run"`).
+        mount: &'static str,
+        /// Path relative to the mount root.
+        relative: &'a str,
+    },
+    /// Route to the active root filesystem (unified `/` or optional Linux
+    /// sysroot/ext4 rootfs prefix).
+    RootFs(&'a str),
+}
+
+/// Routes a normalized absolute Linux path to either one of the shared Linux
+/// ABI virtual filesystems (`/proc`, `/sys`, `/dev`, `/tmp`, `/run`) or the
+/// process's root filesystem (unified `/` or optional Linux sysroot).
+///
+/// Shared ABI mounts are always resolved from Ferric's host services even when
+/// a Linux process runs inside an isolated sysroot/ext4 rootfs, ensuring PIDs,
+/// descriptors, devices, and Wayland sockets match across both namespaces.
+pub fn route_linux_path(abs_path: &str) -> LinuxMountTarget<'_> {
+    let trimmed = abs_path.trim_start_matches('/');
+    if let Some(rest) = strip_mount(trimmed, "proc") {
+        LinuxMountTarget::Proc(rest)
+    } else if let Some(rest) = strip_mount(trimmed, "sys") {
+        LinuxMountTarget::Sys(rest)
+    } else if let Some(rest) = strip_mount(trimmed, "dev") {
+        LinuxMountTarget::Dev(rest)
+    } else if let Some(rest) = strip_mount(trimmed, "tmp") {
+        LinuxMountTarget::Tmpfs {
+            mount: "tmp",
+            relative: rest,
+        }
+    } else if let Some(rest) = strip_mount(trimmed, "run") {
+        LinuxMountTarget::Tmpfs {
+            mount: "run",
+            relative: rest,
+        }
+    } else {
+        LinuxMountTarget::RootFs(trimmed)
+    }
+}
+
+fn strip_mount<'a>(trimmed: &'a str, mount: &str) -> Option<&'a str> {
+    if trimmed == mount {
+        Some("")
+    } else {
+        trimmed
+            .strip_prefix(mount)
+            .and_then(|rest| rest.strip_prefix('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_path_parser_handles_global_self_and_pid_entries() {
+        assert_eq!(parse_proc_path("/"), Some(ProcPath::Root));
+        assert_eq!(parse_proc_path("self"), Some(ProcPath::SelfLink));
+        assert_eq!(
+            parse_proc_path("thread-self"),
+            Some(ProcPath::ThreadSelfLink)
+        );
+        assert_eq!(parse_proc_path("meminfo"), Some(ProcPath::MemInfo));
+        assert_eq!(parse_proc_path("cpuinfo"), Some(ProcPath::CpuInfo));
+        assert_eq!(
+            parse_proc_path("self/maps"),
+            Some(ProcPath::Process {
+                pid: None,
+                entry: ProcPidEntry::Maps,
+            })
+        );
+        assert_eq!(
+            parse_proc_path("42/fd/3"),
+            Some(ProcPath::Process {
+                pid: Some(42),
+                entry: ProcPidEntry::Fd(3),
+            })
+        );
+        assert_eq!(parse_proc_path("notapid/status"), None);
+    }
+
+    #[test]
+    fn dev_and_sys_classifiers_cover_wayland_and_core_nodes() {
+        assert_eq!(classify_dev_path("/null"), Some(DevNode::Null));
+        assert_eq!(classify_dev_path("urandom"), Some(DevNode::Random));
+        assert_eq!(
+            classify_dev_path("dri/renderD128"),
+            Some(DevNode::Dri("renderD128"))
+        );
+        assert_eq!(
+            classify_dev_path("input/event0"),
+            Some(DevNode::Input("event0"))
+        );
+        assert_eq!(
+            classify_dev_path("shm/wl_shm-1"),
+            Some(DevNode::Shm("wl_shm-1"))
+        );
+        assert_eq!(classify_sys_path("class/drm/card0"), Some(SysDomain::Class));
+        assert_eq!(classify_sys_path("bus/pci/devices"), Some(SysDomain::Bus));
+        assert_eq!(classify_sys_path("unknown"), None);
+    }
+
+    #[test]
+    fn mount_router_separates_abi_filesystems_from_rootfs() {
+        assert_eq!(
+            route_linux_path("/proc/self/status"),
+            LinuxMountTarget::Proc("self/status")
+        );
+        assert_eq!(
+            route_linux_path("/sys/class/drm"),
+            LinuxMountTarget::Sys("class/drm")
+        );
+        assert_eq!(
+            route_linux_path("/dev/dri/card0"),
+            LinuxMountTarget::Dev("dri/card0")
+        );
+        assert_eq!(
+            route_linux_path("/run/user/1000/wayland-0"),
+            LinuxMountTarget::Tmpfs {
+                mount: "run",
+                relative: "user/1000/wayland-0",
+            }
+        );
+        assert_eq!(
+            route_linux_path("/lib64/ld-linux-x86-64.so.2"),
+            LinuxMountTarget::RootFs("lib64/ld-linux-x86-64.so.2")
+        );
+        // Must not misroute paths merely sharing a prefix like "/procmail".
+        assert_eq!(
+            route_linux_path("/procmail/rc"),
+            LinuxMountTarget::RootFs("procmail/rc")
+        );
+    }
+}

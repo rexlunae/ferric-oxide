@@ -20,7 +20,10 @@ diagnostics are disabled by default because they add substantial startup I/O;
 set `COSMIC_DEBUG=1` in the launch environment to enable them while debugging.
 
 See [Phase 6 of the roadmap](./ferric-roadmap.md#phase-6-graphics-and-desktop)
-for the remaining DRM/KMS, Mesa acceleration, and input bring-up milestones.
+for the remaining DRM/KMS, Mesa acceleration, and input bring-up milestones,
+and [Linux ABI Compatibility (Tier 1)](./ferric-linux-compat.md) for the
+Tier 1 Linux ABI strategy enabling unmodified Linux Wayland, Mesa, and COSMIC
+binaries without maintaining manual Redox ports.
 
 ## Drivers
 

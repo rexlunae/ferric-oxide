@@ -1177,6 +1177,20 @@ the memory comes from, protection). Only root may read it, since it shows
 addresses. The format is the ferric-procinfo crate's."""
 
 [[option]]
+id = "kernel.linux_abi"
+menu = "kernel"
+type = "bool"
+title = "Linux ABI syscall personality (x86_64 and aarch64)"
+default = false
+kernel_feature = "linux_abi"
+rebuild = ["kernel"]
+help = """
+Compile the kernel's Tier 1 Linux ABI personality (Phase L): per-context
+Abi::Linux selection through proc:<id>/abi and in-kernel Linux syscall dispatch
+for x86_64 and aarch64 over Ferric's memory, futex, time, and descriptor
+primitives."""
+
+[[option]]
 id = "kernel.tlb_stats"
 menu = "kernel"
 type = "bool"

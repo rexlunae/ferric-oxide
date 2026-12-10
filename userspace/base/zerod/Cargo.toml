@@ -6,6 +6,7 @@ authors = ["Alex Lyon <arcterus@mail.com>"]
 edition = "2021"
 
 [dependencies]
+ferric-abi.workspace = true
 redox_syscall.workspace = true
 redox-scheme.workspace = true
 scheme-utils = { path = "../scheme-utils" }

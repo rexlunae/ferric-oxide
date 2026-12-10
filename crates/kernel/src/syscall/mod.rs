@@ -43,6 +43,10 @@ pub mod fs;
 /// Fast userspace mutex
 pub mod futex;
 
+/// Tier 1 Linux ABI syscall personality (`kernel.linux_abi`)
+#[cfg(feature = "linux_abi")]
+pub mod linux;
+
 /// Process syscalls
 pub mod process;
 
@@ -279,6 +283,21 @@ pub fn syscall(
     }
 
     PercpuBlock::current().inside_syscall.set(true);
+
+    #[cfg(feature = "linux_abi")]
+    let is_linux = crate::context::current().read(token.token()).abi == ferric_linux_abi::Abi::Linux;
+
+    #[cfg(feature = "linux_abi")]
+    if is_linux {
+        let raw_ret = linux::dispatch(a, b, c, d, e, f, g, token);
+        let percpu = PercpuBlock::current();
+        #[cfg(not(target_arch = "aarch64"))]
+        percpu.inside_syscall.set(false);
+        if percpu.switch_internals.being_sigkilled.get() {
+            exit_this_context(None, token);
+        }
+        return raw_ret;
+    }
 
     debug_start([a, b, c, d, e, f, g], token);
 

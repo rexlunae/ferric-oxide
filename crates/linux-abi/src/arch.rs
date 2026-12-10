@@ -1,0 +1,981 @@
+//! Architecture-specific Linux syscall tables and ABI layouts for `x86_64` and
+//! `aarch64`.
+//!
+//! Reference: Linux `syscall(2)` and `syscalls(2)` manual pages, System V AMD64
+//! ABI, and AAPCS64 (asm-generic syscall numbering).
+
+use core::mem::{offset_of, size_of};
+
+/// Supported Linux target architectures for Ferric Oxide's Tier 1 Linux ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Arch {
+    /// 64-bit x86 (`x86_64-unknown-linux-*`).
+    X86_64,
+    /// 64-bit ARM (`aarch64-unknown-linux-*`).
+    Aarch64,
+}
+
+impl Arch {
+    /// The architecture currently being compiled, when it is a Tier 1 Linux ABI
+    /// target.
+    #[cfg(target_arch = "x86_64")]
+    pub const CURRENT: Option<Self> = Some(Self::X86_64);
+    /// The architecture currently being compiled, when it is a Tier 1 Linux ABI
+    /// target.
+    #[cfg(target_arch = "aarch64")]
+    pub const CURRENT: Option<Self> = Some(Self::Aarch64);
+    /// The architecture currently being compiled, when it is not a Tier 1 Linux
+    /// ABI target.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub const CURRENT: Option<Self> = None;
+
+    /// The `uname(2)` `machine` string for this architecture.
+    pub const fn uname_machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    /// ELF64 `e_machine` constant for this architecture.
+    pub const fn elf_machine(self) -> u16 {
+        match self {
+            Self::X86_64 => 62,   // EM_X86_64
+            Self::Aarch64 => 183, // EM_AARCH64
+        }
+    }
+}
+
+/// Linux `x86_64` ABI definitions.
+pub mod x86_64 {
+    use super::{offset_of, size_of};
+
+    /// Linux `x86_64` syscall numbers (`rax`).
+    pub mod nr {
+        /// `read(2)`.
+        pub const READ: usize = 0;
+        /// `write(2)`.
+        pub const WRITE: usize = 1;
+        /// `open(2)`.
+        pub const OPEN: usize = 2;
+        /// `close(2)`.
+        pub const CLOSE: usize = 3;
+        /// `stat(2)`.
+        pub const STAT: usize = 4;
+        /// `fstat(2)`.
+        pub const FSTAT: usize = 5;
+        /// `lstat(2)`.
+        pub const LSTAT: usize = 6;
+        /// `poll(2)`.
+        pub const POLL: usize = 7;
+        /// `lseek(2)`.
+        pub const LSEEK: usize = 8;
+        /// `mmap(2)`.
+        pub const MMAP: usize = 9;
+        /// `mprotect(2)`.
+        pub const MPROTECT: usize = 10;
+        /// `munmap(2)`.
+        pub const MUNMAP: usize = 11;
+        /// `brk(2)`.
+        pub const BRK: usize = 12;
+        /// `rt_sigaction(2)`.
+        pub const RT_SIGACTION: usize = 13;
+        /// `rt_sigprocmask(2)`.
+        pub const RT_SIGPROCMASK: usize = 14;
+        /// `rt_sigreturn(2)`.
+        pub const RT_SIGRETURN: usize = 15;
+        /// `ioctl(2)`.
+        pub const IOCTL: usize = 16;
+        /// `pread64(2)`.
+        pub const PREAD64: usize = 17;
+        /// `pwrite64(2)`.
+        pub const PWRITE64: usize = 18;
+        /// `readv(2)`.
+        pub const READV: usize = 19;
+        /// `writev(2)`.
+        pub const WRITEV: usize = 20;
+        /// `access(2)`.
+        pub const ACCESS: usize = 21;
+        /// `pipe(2)`.
+        pub const PIPE: usize = 22;
+        /// `sched_yield(2)`.
+        pub const SCHED_YIELD: usize = 24;
+        /// `mremap(2)`.
+        pub const MREMAP: usize = 25;
+        /// `madvise(2)`.
+        pub const MADVISE: usize = 28;
+        /// `dup(2)`.
+        pub const DUP: usize = 32;
+        /// `dup2(2)`.
+        pub const DUP2: usize = 33;
+        /// `nanosleep(2)`.
+        pub const NANOSLEEP: usize = 35;
+        /// `getpid(2)`.
+        pub const GETPID: usize = 39;
+        /// `socket(2)`.
+        pub const SOCKET: usize = 41;
+        /// `connect(2)`.
+        pub const CONNECT: usize = 42;
+        /// `accept(2)`.
+        pub const ACCEPT: usize = 43;
+        /// `sendto(2)`.
+        pub const SENDTO: usize = 44;
+        /// `recvfrom(2)`.
+        pub const RECVFROM: usize = 45;
+        /// `sendmsg(2)`.
+        pub const SENDMSG: usize = 46;
+        /// `recvmsg(2)`.
+        pub const RECVMSG: usize = 47;
+        /// `shutdown(2)`.
+        pub const SHUTDOWN: usize = 48;
+        /// `bind(2)`.
+        pub const BIND: usize = 49;
+        /// `listen(2)`.
+        pub const LISTEN: usize = 50;
+        /// `clone(2)`.
+        pub const CLONE: usize = 56;
+        /// `fork(2)`.
+        pub const FORK: usize = 57;
+        /// `vfork(2)`.
+        pub const VFORK: usize = 58;
+        /// `execve(2)`.
+        pub const EXECVE: usize = 59;
+        /// `_exit(2)`.
+        pub const EXIT: usize = 60;
+        /// `wait4(2)`.
+        pub const WAIT4: usize = 61;
+        /// `kill(2)`.
+        pub const KILL: usize = 62;
+        /// `uname(2)`.
+        pub const UNAME: usize = 63;
+        /// `fcntl(2)`.
+        pub const FCNTL: usize = 72;
+        /// `fsync(2)`.
+        pub const FSYNC: usize = 74;
+        /// `fdatasync(2)`.
+        pub const FDATASYNC: usize = 75;
+        /// `ftruncate(2)`.
+        pub const FTRUNCATE: usize = 77;
+        /// `getcwd(2)`.
+        pub const GETCWD: usize = 79;
+        /// `chdir(2)`.
+        pub const CHDIR: usize = 80;
+        /// `mkdir(2)`.
+        pub const MKDIR: usize = 83;
+        /// `rmdir(2)`.
+        pub const RMDIR: usize = 84;
+        /// `unlink(2)`.
+        pub const UNLINK: usize = 87;
+        /// `readlink(2)`.
+        pub const READLINK: usize = 89;
+        /// `umask(2)`.
+        pub const UMASK: usize = 95;
+        /// `getuid(2)`.
+        pub const GETUID: usize = 102;
+        /// `getgid(2)`.
+        pub const GETGID: usize = 104;
+        /// `geteuid(2)`.
+        pub const GETEUID: usize = 107;
+        /// `getegid(2)`.
+        pub const GETEGID: usize = 108;
+        /// `getppid(2)`.
+        pub const GETPPID: usize = 110;
+        /// `arch_prctl(2)`.
+        pub const ARCH_PRCTL: usize = 158;
+        /// `gettid(2)`.
+        pub const GETTID: usize = 186;
+        /// `futex(2)`.
+        pub const FUTEX: usize = 202;
+        /// `getdents64(2)`.
+        pub const GETDENTS64: usize = 217;
+        /// `set_tid_address(2)`.
+        pub const SET_TID_ADDRESS: usize = 218;
+        /// `clock_gettime(2)`.
+        pub const CLOCK_GETTIME: usize = 228;
+        /// `clock_getres(2)`.
+        pub const CLOCK_GETRES: usize = 229;
+        /// `exit_group(2)`.
+        pub const EXIT_GROUP: usize = 231;
+        /// `epoll_wait(2)`.
+        pub const EPOLL_WAIT: usize = 232;
+        /// `epoll_ctl(2)`.
+        pub const EPOLL_CTL: usize = 233;
+        /// `tgkill(2)`.
+        pub const TGKILL: usize = 234;
+        /// `openat(2)`.
+        pub const OPENAT: usize = 257;
+        /// `mkdirat(2)`.
+        pub const MKDIRAT: usize = 258;
+        /// `newfstatat(2)`.
+        pub const NEWFSTATAT: usize = 262;
+        /// `unlinkat(2)`.
+        pub const UNLINKAT: usize = 263;
+        /// `readlinkat(2)`.
+        pub const READLINKAT: usize = 267;
+        /// `faccessat(2)`.
+        pub const FACCESSAT: usize = 269;
+        /// `ppoll(2)`.
+        pub const PPOLL: usize = 271;
+        /// `epoll_pwait(2)`.
+        pub const EPOLL_PWAIT: usize = 281;
+        /// `eventfd2(2)`.
+        pub const EVENTFD2: usize = 290;
+        /// `epoll_create1(2)`.
+        pub const EPOLL_CREATE1: usize = 291;
+        /// `dup3(2)`.
+        pub const DUP3: usize = 292;
+        /// `pipe2(2)`.
+        pub const PIPE2: usize = 293;
+        /// `prlimit64(2)`.
+        pub const PRLIMIT64: usize = 302;
+        /// `getrandom(2)`.
+        pub const GETRANDOM: usize = 318;
+        /// `memfd_create(2)`.
+        pub const MEMFD_CREATE: usize = 319;
+        /// `statx(2)`.
+        pub const STATX: usize = 332;
+        /// `clone3(2)`.
+        pub const CLONE3: usize = 435;
+    }
+
+    /// `arch_prctl(2)` sub-operation codes on `x86_64`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[repr(usize)]
+    pub enum ArchPrctlOp {
+        /// Set the 64-bit base for the `GS` register (`ARCH_SET_GS`).
+        SetGs = 0x1001,
+        /// Set the 64-bit base for the `FS` register (`ARCH_SET_FS`).
+        SetFs = 0x1002,
+        /// Read the 64-bit base for the `FS` register (`ARCH_GET_FS`).
+        GetFs = 0x1003,
+        /// Read the 64-bit base for the `GS` register (`ARCH_GET_GS`).
+        GetGs = 0x1004,
+    }
+
+    impl ArchPrctlOp {
+        /// Decodes a raw `arch_prctl(2)` code.
+        pub const fn from_raw(raw: usize) -> Option<Self> {
+            match raw {
+                0x1001 => Some(Self::SetGs),
+                0x1002 => Some(Self::SetFs),
+                0x1003 => Some(Self::GetFs),
+                0x1004 => Some(Self::GetGs),
+                _ => None,
+            }
+        }
+    }
+
+    /// Linux `x86_64` `struct stat` (144 bytes).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(C)]
+    pub struct Stat {
+        /// ID of device containing file.
+        pub st_dev: u64,
+        /// Inode number.
+        pub st_ino: u64,
+        /// Number of hard links.
+        pub st_nlink: u64,
+        /// File type and mode.
+        pub st_mode: u32,
+        /// User ID of owner.
+        pub st_uid: u32,
+        /// Group ID of owner.
+        pub st_gid: u32,
+        /// ABI padding.
+        pub _pad0: u32,
+        /// Device ID (if special file).
+        pub st_rdev: u64,
+        /// Total size in bytes.
+        pub st_size: i64,
+        /// Preferred I/O block size.
+        pub st_blksize: i64,
+        /// Number of 512-byte blocks allocated.
+        pub st_blocks: i64,
+        /// Time of last access (seconds).
+        pub st_atime: i64,
+        /// Time of last access (nanoseconds).
+        pub st_atime_nsec: i64,
+        /// Time of last modification (seconds).
+        pub st_mtime: i64,
+        /// Time of last modification (nanoseconds).
+        pub st_mtime_nsec: i64,
+        /// Time of last status change (seconds).
+        pub st_ctime: i64,
+        /// Time of last status change (nanoseconds).
+        pub st_ctime_nsec: i64,
+        /// Reserved ABI padding.
+        pub _unused: [i64; 3],
+    }
+
+    const _: () = assert!(size_of::<Stat>() == 144);
+    const _: () = assert!(offset_of!(Stat, st_nlink) == 16);
+    const _: () = assert!(offset_of!(Stat, st_mode) == 24);
+    const _: () = assert!(offset_of!(Stat, st_rdev) == 40);
+    const _: () = assert!(offset_of!(Stat, st_size) == 48);
+    const _: () = assert!(offset_of!(Stat, st_atime) == 72);
+}
+
+/// Linux `aarch64` (asm-generic) ABI definitions.
+pub mod aarch64 {
+    use super::{offset_of, size_of};
+
+    /// Linux `aarch64` syscall numbers (`x8`).
+    pub mod nr {
+        /// `getcwd(2)`.
+        pub const GETCWD: usize = 17;
+        /// `eventfd2(2)`.
+        pub const EVENTFD2: usize = 19;
+        /// `epoll_create1(2)`.
+        pub const EPOLL_CREATE1: usize = 20;
+        /// `epoll_ctl(2)`.
+        pub const EPOLL_CTL: usize = 21;
+        /// `epoll_pwait(2)`.
+        pub const EPOLL_PWAIT: usize = 22;
+        /// `dup(2)`.
+        pub const DUP: usize = 23;
+        /// `dup3(2)`.
+        pub const DUP3: usize = 24;
+        /// `fcntl(2)`.
+        pub const FCNTL: usize = 25;
+        /// `ioctl(2)`.
+        pub const IOCTL: usize = 29;
+        /// `mkdirat(2)`.
+        pub const MKDIRAT: usize = 34;
+        /// `unlinkat(2)`.
+        pub const UNLINKAT: usize = 35;
+        /// `ftruncate(2)`.
+        pub const FTRUNCATE: usize = 46;
+        /// `faccessat(2)`.
+        pub const FACCESSAT: usize = 48;
+        /// `chdir(2)`.
+        pub const CHDIR: usize = 49;
+        /// `openat(2)`.
+        pub const OPENAT: usize = 56;
+        /// `close(2)`.
+        pub const CLOSE: usize = 57;
+        /// `pipe2(2)`.
+        pub const PIPE2: usize = 59;
+        /// `getdents64(2)`.
+        pub const GETDENTS64: usize = 61;
+        /// `lseek(2)`.
+        pub const LSEEK: usize = 62;
+        /// `read(2)`.
+        pub const READ: usize = 63;
+        /// `write(2)`.
+        pub const WRITE: usize = 64;
+        /// `readv(2)`.
+        pub const READV: usize = 65;
+        /// `writev(2)`.
+        pub const WRITEV: usize = 66;
+        /// `pread64(2)`.
+        pub const PREAD64: usize = 67;
+        /// `pwrite64(2)`.
+        pub const PWRITE64: usize = 68;
+        /// `ppoll(2)`.
+        pub const PPOLL: usize = 73;
+        /// `readlinkat(2)`.
+        pub const READLINKAT: usize = 78;
+        /// `newfstatat(2)`.
+        pub const NEWFSTATAT: usize = 79;
+        /// `fstat(2)`.
+        pub const FSTAT: usize = 80;
+        /// `fsync(2)`.
+        pub const FSYNC: usize = 82;
+        /// `fdatasync(2)`.
+        pub const FDATASYNC: usize = 83;
+        /// `_exit(2)`.
+        pub const EXIT: usize = 93;
+        /// `exit_group(2)`.
+        pub const EXIT_GROUP: usize = 94;
+        /// `set_tid_address(2)`.
+        pub const SET_TID_ADDRESS: usize = 96;
+        /// `futex(2)`.
+        pub const FUTEX: usize = 98;
+        /// `nanosleep(2)`.
+        pub const NANOSLEEP: usize = 101;
+        /// `clock_gettime(2)`.
+        pub const CLOCK_GETTIME: usize = 113;
+        /// `clock_getres(2)`.
+        pub const CLOCK_GETRES: usize = 114;
+        /// `sched_yield(2)`.
+        pub const SCHED_YIELD: usize = 124;
+        /// `kill(2)`.
+        pub const KILL: usize = 129;
+        /// `tgkill(2)`.
+        pub const TGKILL: usize = 131;
+        /// `rt_sigaction(2)`.
+        pub const RT_SIGACTION: usize = 134;
+        /// `rt_sigprocmask(2)`.
+        pub const RT_SIGPROCMASK: usize = 135;
+        /// `rt_sigreturn(2)`.
+        pub const RT_SIGRETURN: usize = 139;
+        /// `uname(2)`.
+        pub const UNAME: usize = 160;
+        /// `umask(2)`.
+        pub const UMASK: usize = 166;
+        /// `getpid(2)`.
+        pub const GETPID: usize = 172;
+        /// `getppid(2)`.
+        pub const GETPPID: usize = 173;
+        /// `getuid(2)`.
+        pub const GETUID: usize = 174;
+        /// `geteuid(2)`.
+        pub const GETEUID: usize = 175;
+        /// `getgid(2)`.
+        pub const GETGID: usize = 176;
+        /// `getegid(2)`.
+        pub const GETEGID: usize = 177;
+        /// `gettid(2)`.
+        pub const GETTID: usize = 178;
+        /// `socket(2)`.
+        pub const SOCKET: usize = 198;
+        /// `bind(2)`.
+        pub const BIND: usize = 200;
+        /// `listen(2)`.
+        pub const LISTEN: usize = 201;
+        /// `accept(2)`.
+        pub const ACCEPT: usize = 202;
+        /// `connect(2)`.
+        pub const CONNECT: usize = 203;
+        /// `sendto(2)`.
+        pub const SENDTO: usize = 206;
+        /// `recvfrom(2)`.
+        pub const RECVFROM: usize = 207;
+        /// `shutdown(2)`.
+        pub const SHUTDOWN: usize = 210;
+        /// `sendmsg(2)`.
+        pub const SENDMSG: usize = 211;
+        /// `recvmsg(2)`.
+        pub const RECVMSG: usize = 212;
+        /// `brk(2)`.
+        pub const BRK: usize = 214;
+        /// `munmap(2)`.
+        pub const MUNMAP: usize = 215;
+        /// `mremap(2)`.
+        pub const MREMAP: usize = 216;
+        /// `clone(2)`.
+        pub const CLONE: usize = 220;
+        /// `execve(2)`.
+        pub const EXECVE: usize = 221;
+        /// `mmap(2)`.
+        pub const MMAP: usize = 222;
+        /// `mprotect(2)`.
+        pub const MPROTECT: usize = 226;
+        /// `madvise(2)`.
+        pub const MADVISE: usize = 233;
+        /// `wait4(2)`.
+        pub const WAIT4: usize = 260;
+        /// `prlimit64(2)`.
+        pub const PRLIMIT64: usize = 261;
+        /// `getrandom(2)`.
+        pub const GETRANDOM: usize = 278;
+        /// `memfd_create(2)`.
+        pub const MEMFD_CREATE: usize = 279;
+        /// `statx(2)`.
+        pub const STATX: usize = 291;
+        /// `clone3(2)`.
+        pub const CLONE3: usize = 435;
+    }
+
+    /// Linux `aarch64` (asm-generic 64-bit) `struct stat` (128 bytes).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(C)]
+    pub struct Stat {
+        /// ID of device containing file.
+        pub st_dev: u64,
+        /// Inode number.
+        pub st_ino: u64,
+        /// File type and mode.
+        pub st_mode: u32,
+        /// Number of hard links.
+        pub st_nlink: u32,
+        /// User ID of owner.
+        pub st_uid: u32,
+        /// Group ID of owner.
+        pub st_gid: u32,
+        /// Device ID (if special file).
+        pub st_rdev: u64,
+        /// ABI padding.
+        pub _pad1: u64,
+        /// Total size in bytes.
+        pub st_size: i64,
+        /// Preferred I/O block size.
+        pub st_blksize: i32,
+        /// ABI padding.
+        pub _pad2: i32,
+        /// Number of 512-byte blocks allocated.
+        pub st_blocks: i64,
+        /// Time of last access (seconds).
+        pub st_atime: i64,
+        /// Time of last access (nanoseconds).
+        pub st_atime_nsec: i64,
+        /// Time of last modification (seconds).
+        pub st_mtime: i64,
+        /// Time of last modification (nanoseconds).
+        pub st_mtime_nsec: i64,
+        /// Time of last status change (seconds).
+        pub st_ctime: i64,
+        /// Time of last status change (nanoseconds).
+        pub st_ctime_nsec: i64,
+        /// Reserved ABI padding.
+        pub _unused: [i32; 2],
+    }
+
+    const _: () = assert!(size_of::<Stat>() == 128);
+    const _: () = assert!(offset_of!(Stat, st_mode) == 16);
+    const _: () = assert!(offset_of!(Stat, st_nlink) == 20);
+    const _: () = assert!(offset_of!(Stat, st_rdev) == 32);
+    const _: () = assert!(offset_of!(Stat, st_size) == 48);
+    const _: () = assert!(offset_of!(Stat, st_atime) == 72);
+}
+
+/// Architecture-independent representation of a decoded Linux system call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinuxSyscall {
+    /// `read(2)`.
+    Read,
+    /// `write(2)`.
+    Write,
+    /// `open(2)` (`x86_64` legacy).
+    Open,
+    /// `openat(2)`.
+    OpenAt,
+    /// `close(2)`.
+    Close,
+    /// `stat(2)` (`x86_64` legacy).
+    Stat,
+    /// `fstat(2)`.
+    Fstat,
+    /// `lstat(2)` (`x86_64` legacy).
+    Lstat,
+    /// `newfstatat(2)`.
+    NewFstatAt,
+    /// `statx(2)`.
+    Statx,
+    /// `poll(2)` (`x86_64` legacy).
+    Poll,
+    /// `ppoll(2)`.
+    Ppoll,
+    /// `lseek(2)`.
+    Lseek,
+    /// `mmap(2)`.
+    Mmap,
+    /// `mprotect(2)`.
+    Mprotect,
+    /// `munmap(2)`.
+    Munmap,
+    /// `brk(2)`.
+    Brk,
+    /// `mremap(2)`.
+    Mremap,
+    /// `madvise(2)`.
+    Madvise,
+    /// `rt_sigaction(2)`.
+    RtSigaction,
+    /// `rt_sigprocmask(2)`.
+    RtSigprocmask,
+    /// `rt_sigreturn(2)`.
+    RtSigreturn,
+    /// `ioctl(2)`.
+    Ioctl,
+    /// `pread64(2)`.
+    Pread64,
+    /// `pwrite64(2)`.
+    Pwrite64,
+    /// `readv(2)`.
+    Readv,
+    /// `writev(2)`.
+    Writev,
+    /// `access(2)` (`x86_64` legacy).
+    Access,
+    /// `faccessat(2)`.
+    FaccessAt,
+    /// `pipe(2)` (`x86_64` legacy).
+    Pipe,
+    /// `pipe2(2)`.
+    Pipe2,
+    /// `sched_yield(2)`.
+    SchedYield,
+    /// `dup(2)`.
+    Dup,
+    /// `dup2(2)` (`x86_64` legacy).
+    Dup2,
+    /// `dup3(2)`.
+    Dup3,
+    /// `nanosleep(2)`.
+    Nanosleep,
+    /// `getpid(2)`.
+    Getpid,
+    /// `getppid(2)`.
+    Getppid,
+    /// `gettid(2)`.
+    Gettid,
+    /// `getuid(2)`.
+    Getuid,
+    /// `geteuid(2)`.
+    Geteuid,
+    /// `getgid(2)`.
+    Getgid,
+    /// `getegid(2)`.
+    Getegid,
+    /// `umask(2)`.
+    Umask,
+    /// `socket(2)`.
+    Socket,
+    /// `connect(2)`.
+    Connect,
+    /// `accept(2)`.
+    Accept,
+    /// `sendto(2)`.
+    Sendto,
+    /// `recvfrom(2)`.
+    Recvfrom,
+    /// `sendmsg(2)`.
+    Sendmsg,
+    /// `recvmsg(2)`.
+    Recvmsg,
+    /// `shutdown(2)`.
+    Shutdown,
+    /// `bind(2)`.
+    Bind,
+    /// `listen(2)`.
+    Listen,
+    /// `clone(2)`.
+    Clone,
+    /// `clone3(2)`.
+    Clone3,
+    /// `fork(2)` (`x86_64` legacy).
+    Fork,
+    /// `vfork(2)` (`x86_64` legacy).
+    Vfork,
+    /// `execve(2)`.
+    Execve,
+    /// `_exit(2)`.
+    Exit,
+    /// `exit_group(2)`.
+    ExitGroup,
+    /// `wait4(2)`.
+    Wait4,
+    /// `kill(2)`.
+    Kill,
+    /// `tgkill(2)`.
+    Tgkill,
+    /// `uname(2)`.
+    Uname,
+    /// `fcntl(2)`.
+    Fcntl,
+    /// `fsync(2)`.
+    Fsync,
+    /// `fdatasync(2)`.
+    Fdatasync,
+    /// `ftruncate(2)`.
+    Ftruncate,
+    /// `getcwd(2)`.
+    Getcwd,
+    /// `chdir(2)`.
+    Chdir,
+    /// `mkdir(2)` (`x86_64` legacy).
+    Mkdir,
+    /// `mkdirat(2)`.
+    MkdirAt,
+    /// `rmdir(2)` (`x86_64` legacy).
+    Rmdir,
+    /// `unlink(2)` (`x86_64` legacy).
+    Unlink,
+    /// `unlinkat(2)`.
+    UnlinkAt,
+    /// `readlink(2)` (`x86_64` legacy).
+    Readlink,
+    /// `readlinkat(2)`.
+    ReadlinkAt,
+    /// `getdents64(2)`.
+    Getdents64,
+    /// `arch_prctl(2)` (`x86_64`).
+    ArchPrctl,
+    /// `futex(2)`.
+    Futex,
+    /// `set_tid_address(2)`.
+    SetTidAddress,
+    /// `clock_gettime(2)`.
+    ClockGettime,
+    /// `clock_getres(2)`.
+    ClockGetres,
+    /// `epoll_create1(2)`.
+    EpollCreate1,
+    /// `epoll_ctl(2)`.
+    EpollCtl,
+    /// `epoll_wait(2)` (`x86_64` legacy).
+    EpollWait,
+    /// `epoll_pwait(2)`.
+    EpollPwait,
+    /// `eventfd2(2)`.
+    Eventfd2,
+    /// `prlimit64(2)`.
+    Prlimit64,
+    /// `getrandom(2)`.
+    Getrandom,
+    /// `memfd_create(2)`.
+    MemfdCreate,
+}
+
+impl LinuxSyscall {
+    /// Decodes a raw syscall number `nr` for `arch`.
+    ///
+    /// Returns `None` for unrecognized syscall numbers (which the dispatcher
+    /// must report to userspace as `-ENOSYS`).
+    pub const fn decode(arch: Arch, nr: usize) -> Option<Self> {
+        match arch {
+            Arch::X86_64 => Self::decode_x86_64(nr),
+            Arch::Aarch64 => Self::decode_aarch64(nr),
+        }
+    }
+
+    const fn decode_x86_64(nr: usize) -> Option<Self> {
+        use x86_64::nr as n;
+        match nr {
+            n::READ => Some(Self::Read),
+            n::WRITE => Some(Self::Write),
+            n::OPEN => Some(Self::Open),
+            n::CLOSE => Some(Self::Close),
+            n::STAT => Some(Self::Stat),
+            n::FSTAT => Some(Self::Fstat),
+            n::LSTAT => Some(Self::Lstat),
+            n::POLL => Some(Self::Poll),
+            n::LSEEK => Some(Self::Lseek),
+            n::MMAP => Some(Self::Mmap),
+            n::MPROTECT => Some(Self::Mprotect),
+            n::MUNMAP => Some(Self::Munmap),
+            n::BRK => Some(Self::Brk),
+            n::RT_SIGACTION => Some(Self::RtSigaction),
+            n::RT_SIGPROCMASK => Some(Self::RtSigprocmask),
+            n::RT_SIGRETURN => Some(Self::RtSigreturn),
+            n::IOCTL => Some(Self::Ioctl),
+            n::PREAD64 => Some(Self::Pread64),
+            n::PWRITE64 => Some(Self::Pwrite64),
+            n::READV => Some(Self::Readv),
+            n::WRITEV => Some(Self::Writev),
+            n::ACCESS => Some(Self::Access),
+            n::PIPE => Some(Self::Pipe),
+            n::SCHED_YIELD => Some(Self::SchedYield),
+            n::MREMAP => Some(Self::Mremap),
+            n::MADVISE => Some(Self::Madvise),
+            n::DUP => Some(Self::Dup),
+            n::DUP2 => Some(Self::Dup2),
+            n::NANOSLEEP => Some(Self::Nanosleep),
+            n::GETPID => Some(Self::Getpid),
+            n::SOCKET => Some(Self::Socket),
+            n::CONNECT => Some(Self::Connect),
+            n::ACCEPT => Some(Self::Accept),
+            n::SENDTO => Some(Self::Sendto),
+            n::RECVFROM => Some(Self::Recvfrom),
+            n::SENDMSG => Some(Self::Sendmsg),
+            n::RECVMSG => Some(Self::Recvmsg),
+            n::SHUTDOWN => Some(Self::Shutdown),
+            n::BIND => Some(Self::Bind),
+            n::LISTEN => Some(Self::Listen),
+            n::CLONE => Some(Self::Clone),
+            n::FORK => Some(Self::Fork),
+            n::VFORK => Some(Self::Vfork),
+            n::EXECVE => Some(Self::Execve),
+            n::EXIT => Some(Self::Exit),
+            n::WAIT4 => Some(Self::Wait4),
+            n::KILL => Some(Self::Kill),
+            n::UNAME => Some(Self::Uname),
+            n::FCNTL => Some(Self::Fcntl),
+            n::FSYNC => Some(Self::Fsync),
+            n::FDATASYNC => Some(Self::Fdatasync),
+            n::FTRUNCATE => Some(Self::Ftruncate),
+            n::GETCWD => Some(Self::Getcwd),
+            n::CHDIR => Some(Self::Chdir),
+            n::MKDIR => Some(Self::Mkdir),
+            n::RMDIR => Some(Self::Rmdir),
+            n::UNLINK => Some(Self::Unlink),
+            n::READLINK => Some(Self::Readlink),
+            n::UMASK => Some(Self::Umask),
+            n::GETUID => Some(Self::Getuid),
+            n::GETGID => Some(Self::Getgid),
+            n::GETEUID => Some(Self::Geteuid),
+            n::GETEGID => Some(Self::Getegid),
+            n::GETPPID => Some(Self::Getppid),
+            n::ARCH_PRCTL => Some(Self::ArchPrctl),
+            n::GETTID => Some(Self::Gettid),
+            n::FUTEX => Some(Self::Futex),
+            n::GETDENTS64 => Some(Self::Getdents64),
+            n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
+            n::CLOCK_GETTIME => Some(Self::ClockGettime),
+            n::CLOCK_GETRES => Some(Self::ClockGetres),
+            n::EXIT_GROUP => Some(Self::ExitGroup),
+            n::EPOLL_WAIT => Some(Self::EpollWait),
+            n::EPOLL_CTL => Some(Self::EpollCtl),
+            n::TGKILL => Some(Self::Tgkill),
+            n::OPENAT => Some(Self::OpenAt),
+            n::MKDIRAT => Some(Self::MkdirAt),
+            n::NEWFSTATAT => Some(Self::NewFstatAt),
+            n::UNLINKAT => Some(Self::UnlinkAt),
+            n::READLINKAT => Some(Self::ReadlinkAt),
+            n::FACCESSAT => Some(Self::FaccessAt),
+            n::PPOLL => Some(Self::Ppoll),
+            n::EPOLL_PWAIT => Some(Self::EpollPwait),
+            n::EVENTFD2 => Some(Self::Eventfd2),
+            n::EPOLL_CREATE1 => Some(Self::EpollCreate1),
+            n::DUP3 => Some(Self::Dup3),
+            n::PIPE2 => Some(Self::Pipe2),
+            n::PRLIMIT64 => Some(Self::Prlimit64),
+            n::GETRANDOM => Some(Self::Getrandom),
+            n::MEMFD_CREATE => Some(Self::MemfdCreate),
+            n::STATX => Some(Self::Statx),
+            n::CLONE3 => Some(Self::Clone3),
+            _ => None,
+        }
+    }
+
+    const fn decode_aarch64(nr: usize) -> Option<Self> {
+        use aarch64::nr as n;
+        match nr {
+            n::GETCWD => Some(Self::Getcwd),
+            n::EVENTFD2 => Some(Self::Eventfd2),
+            n::EPOLL_CREATE1 => Some(Self::EpollCreate1),
+            n::EPOLL_CTL => Some(Self::EpollCtl),
+            n::EPOLL_PWAIT => Some(Self::EpollPwait),
+            n::DUP => Some(Self::Dup),
+            n::DUP3 => Some(Self::Dup3),
+            n::FCNTL => Some(Self::Fcntl),
+            n::IOCTL => Some(Self::Ioctl),
+            n::MKDIRAT => Some(Self::MkdirAt),
+            n::UNLINKAT => Some(Self::UnlinkAt),
+            n::FTRUNCATE => Some(Self::Ftruncate),
+            n::FACCESSAT => Some(Self::FaccessAt),
+            n::CHDIR => Some(Self::Chdir),
+            n::OPENAT => Some(Self::OpenAt),
+            n::CLOSE => Some(Self::Close),
+            n::PIPE2 => Some(Self::Pipe2),
+            n::GETDENTS64 => Some(Self::Getdents64),
+            n::LSEEK => Some(Self::Lseek),
+            n::READ => Some(Self::Read),
+            n::WRITE => Some(Self::Write),
+            n::READV => Some(Self::Readv),
+            n::WRITEV => Some(Self::Writev),
+            n::PREAD64 => Some(Self::Pread64),
+            n::PWRITE64 => Some(Self::Pwrite64),
+            n::PPOLL => Some(Self::Ppoll),
+            n::READLINKAT => Some(Self::ReadlinkAt),
+            n::NEWFSTATAT => Some(Self::NewFstatAt),
+            n::FSTAT => Some(Self::Fstat),
+            n::FSYNC => Some(Self::Fsync),
+            n::FDATASYNC => Some(Self::Fdatasync),
+            n::EXIT => Some(Self::Exit),
+            n::EXIT_GROUP => Some(Self::ExitGroup),
+            n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
+            n::FUTEX => Some(Self::Futex),
+            n::NANOSLEEP => Some(Self::Nanosleep),
+            n::CLOCK_GETTIME => Some(Self::ClockGettime),
+            n::CLOCK_GETRES => Some(Self::ClockGetres),
+            n::SCHED_YIELD => Some(Self::SchedYield),
+            n::KILL => Some(Self::Kill),
+            n::TGKILL => Some(Self::Tgkill),
+            n::RT_SIGACTION => Some(Self::RtSigaction),
+            n::RT_SIGPROCMASK => Some(Self::RtSigprocmask),
+            n::RT_SIGRETURN => Some(Self::RtSigreturn),
+            n::UNAME => Some(Self::Uname),
+            n::UMASK => Some(Self::Umask),
+            n::GETPID => Some(Self::Getpid),
+            n::GETPPID => Some(Self::Getppid),
+            n::GETUID => Some(Self::Getuid),
+            n::GETEUID => Some(Self::Geteuid),
+            n::GETGID => Some(Self::Getgid),
+            n::GETEGID => Some(Self::Getegid),
+            n::GETTID => Some(Self::Gettid),
+            n::SOCKET => Some(Self::Socket),
+            n::BIND => Some(Self::Bind),
+            n::LISTEN => Some(Self::Listen),
+            n::ACCEPT => Some(Self::Accept),
+            n::CONNECT => Some(Self::Connect),
+            n::SENDTO => Some(Self::Sendto),
+            n::RECVFROM => Some(Self::Recvfrom),
+            n::SHUTDOWN => Some(Self::Shutdown),
+            n::SENDMSG => Some(Self::Sendmsg),
+            n::RECVMSG => Some(Self::Recvmsg),
+            n::BRK => Some(Self::Brk),
+            n::MUNMAP => Some(Self::Munmap),
+            n::MREMAP => Some(Self::Mremap),
+            n::CLONE => Some(Self::Clone),
+            n::EXECVE => Some(Self::Execve),
+            n::MMAP => Some(Self::Mmap),
+            n::MPROTECT => Some(Self::Mprotect),
+            n::MADVISE => Some(Self::Madvise),
+            n::WAIT4 => Some(Self::Wait4),
+            n::PRLIMIT64 => Some(Self::Prlimit64),
+            n::GETRANDOM => Some(Self::Getrandom),
+            n::MEMFD_CREATE => Some(Self::MemfdCreate),
+            n::STATX => Some(Self::Statx),
+            n::CLONE3 => Some(Self::Clone3),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_syscalls_decode_identically_on_x86_64_and_aarch64() {
+        let pairs = [
+            (x86_64::nr::READ, aarch64::nr::READ, LinuxSyscall::Read),
+            (x86_64::nr::WRITE, aarch64::nr::WRITE, LinuxSyscall::Write),
+            (x86_64::nr::CLOSE, aarch64::nr::CLOSE, LinuxSyscall::Close),
+            (x86_64::nr::MMAP, aarch64::nr::MMAP, LinuxSyscall::Mmap),
+            (
+                x86_64::nr::MUNMAP,
+                aarch64::nr::MUNMAP,
+                LinuxSyscall::Munmap,
+            ),
+            (x86_64::nr::BRK, aarch64::nr::BRK, LinuxSyscall::Brk),
+            (x86_64::nr::FUTEX, aarch64::nr::FUTEX, LinuxSyscall::Futex),
+            (
+                x86_64::nr::CLOCK_GETTIME,
+                aarch64::nr::CLOCK_GETTIME,
+                LinuxSyscall::ClockGettime,
+            ),
+            (x86_64::nr::UNAME, aarch64::nr::UNAME, LinuxSyscall::Uname),
+            (x86_64::nr::EXIT, aarch64::nr::EXIT, LinuxSyscall::Exit),
+            (
+                x86_64::nr::EXIT_GROUP,
+                aarch64::nr::EXIT_GROUP,
+                LinuxSyscall::ExitGroup,
+            ),
+            (
+                x86_64::nr::GETRANDOM,
+                aarch64::nr::GETRANDOM,
+                LinuxSyscall::Getrandom,
+            ),
+            (
+                x86_64::nr::CLONE3,
+                aarch64::nr::CLONE3,
+                LinuxSyscall::Clone3,
+            ),
+        ];
+
+        for (x_nr, a_nr, expected) in pairs {
+            assert_eq!(LinuxSyscall::decode(Arch::X86_64, x_nr), Some(expected));
+            assert_eq!(LinuxSyscall::decode(Arch::Aarch64, a_nr), Some(expected));
+        }
+
+        assert_eq!(
+            LinuxSyscall::decode(Arch::X86_64, x86_64::nr::ARCH_PRCTL),
+            Some(LinuxSyscall::ArchPrctl)
+        );
+        assert_eq!(LinuxSyscall::decode(Arch::Aarch64, 9999), None);
+        assert_eq!(LinuxSyscall::decode(Arch::X86_64, 9999), None);
+    }
+
+    #[test]
+    fn arch_prctl_codes_round_trip() {
+        use x86_64::ArchPrctlOp;
+        assert_eq!(ArchPrctlOp::from_raw(0x1001), Some(ArchPrctlOp::SetGs));
+        assert_eq!(ArchPrctlOp::from_raw(0x1002), Some(ArchPrctlOp::SetFs));
+        assert_eq!(ArchPrctlOp::from_raw(0x1003), Some(ArchPrctlOp::GetFs));
+        assert_eq!(ArchPrctlOp::from_raw(0x1004), Some(ArchPrctlOp::GetGs));
+        assert_eq!(ArchPrctlOp::from_raw(0x1005), None);
+    }
+}

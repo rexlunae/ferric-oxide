@@ -1447,6 +1447,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferric-linux-abi"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "simple_endian",
+ "thiserror 2.0.17",
+]
+
+[[package]]
 name = "ferric-luks"
 version = "0.1.0"
 dependencies = [
