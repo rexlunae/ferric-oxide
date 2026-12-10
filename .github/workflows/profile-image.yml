@@ -55,11 +55,12 @@ jobs:
         - /usr/share/swift:/ferric-host-sdks/swift
         - /opt/hostedtoolcache:/ferric-host-sdks/toolcache
     env:
-      PREFIX_TOOLCHAIN: "recipe"
+      PREFIX_TOOLCHAIN: "llvm"
       SKIP_CHECK_TOOLS: "1"
-      REPO_BINARY: "1"
+      REPO_BINARY: "0"
       FSTOOLS_NO_MOUNT: "1"
       COOKBOOK_VERBOSE: "false"
+      CARGO_NET_RETRY: "10"
       CI: "1"
     steps:
       - uses: actions/checkout@v4
@@ -68,11 +69,11 @@ jobs:
 
       - uses: ./.github/actions/prepare-submodules
 
-      - uses: ./.github/actions/interim-prebuilts
-
-      - name: Install Rust
+      - name: Install Clang and Rust
         run: |
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          command -v clang >/dev/null || (apt-get update && apt-get install -y --no-install-recommends clang)
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          "$HOME/.cargo/bin/rustup" show active-toolchain
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install cbindgen
@@ -84,8 +85,8 @@ jobs:
             prefix
             build/fstools
             target
-          key: redox-host-${{ hashFiles('Cargo.lock', 'tools/installer/**', 'mk/prefix.mk', 'mk/fstools.mk', 'rust-toolchain.toml') }}
-          restore-keys: redox-host-
+          key: redox-host-llvm-${{ hashFiles('Cargo.lock', 'tools/installer/**', 'mk/llvm.mk', 'mk/fstools.mk', 'scripts/native-toolchain.sh', 'rust-toolchain.toml') }}
+          restore-keys: redox-host-llvm-
 
       # Everything else stays at the catalog defaults, including kpti = "auto",
       # which is off on CPUs that are not Meltdown-affected (Tiger Lake and later,
