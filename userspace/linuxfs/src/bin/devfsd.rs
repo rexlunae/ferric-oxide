@@ -43,20 +43,6 @@ fn redox_main() -> ExitCode {
                 .filter(|name| name != "ptmx")
                 .collect()
         }
-
-        fn list_dri_schemes(&mut self) -> Vec<String> {
-            list_dir_names("/scheme")
-                .into_iter()
-                .filter(|s| s == "display" || s.starts_with("display."))
-                .collect()
-        }
-
-        fn list_input_schemes(&mut self) -> Vec<String> {
-            list_dir_names("/scheme")
-                .into_iter()
-                .filter(|s| s == "input" || s.starts_with("input."))
-                .collect()
-        }
     }
 
     let scheme_name = std::env::args()

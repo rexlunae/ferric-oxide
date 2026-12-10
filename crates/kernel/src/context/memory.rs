@@ -2160,6 +2160,31 @@ impl Grant {
         })
     }
 
+    /// Maps `frames` as a shared grant backed by `file_ref` with a shared
+    /// per-page [`FmapLease`], so `fork` retains the mapping and `kfunmap` is
+    /// delivered once when the last mapping of each page ends.
+    #[cfg(feature = "linux_abi")]
+    pub fn allocated_shared_with_file_ref(
+        frames: &[Frame],
+        base: Page,
+        flags: PageFlags<RmmA>,
+        file_ref: GrantFileRef,
+        mapper: &mut PageMapper,
+        flusher: &mut Flusher,
+    ) -> Result<Grant> {
+        let mut grant = Self::allocated_shared(frames, base, flags, mapper, flusher, false)?;
+        let lease = Some(Arc::new(FmapLease::new(
+            file_ref.base_offset,
+            grant.info.page_count,
+        )));
+        grant.info.provider = Provider::FmapBorrowed {
+            file_ref,
+            lease,
+            pin_refcount: 0,
+        };
+        Ok(grant)
+    }
+
     pub fn physmap(
         phys: Frame,
         span: PageSpan,

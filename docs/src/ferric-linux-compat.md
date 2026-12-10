@@ -215,10 +215,11 @@ rules.
       (`/sys/class/{drm,input,block,net,tty,misc}`), `/sys/dev/{char,block}`,
       `/sys/fs`, and `/sys/kernel`.
     - `devfsd` (`/scheme/dev` → `/dev`): `/dev/{null,zero,full,random,urandom,
-      tty,ptmx,pts/*,shm/*,fd,stdin,stdout,stderr,dri/*,input/*}` with an
-      in-memory sticky-bit `/dev/shm` tmpfs store, `-ENOSPC` write enforcement
-      on `/dev/full`, and live `/dev/dri/{cardN,renderD<128+N>}` and
-      `/dev/input/eventN` discovery backed by active display and input schemes.
+      tty,ptmx,pts/*,shm/*,fd,stdin,stdout,stderr,dri,input}` with an
+      in-memory sticky-bit `/dev/shm` tmpfs store supporting `MAP_SHARED` and
+      `O_APPEND`, and `-ENOSPC` write enforcement on `/dev/full`. `/dev/dri`
+      and `/dev/input` remain empty until DRM/KMS and evdev bridge endpoints
+      are wired in Phase L5.
   - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
     `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control/status
     handle (with extended v2 config carrying `initial_brk`, inherited `umask`,

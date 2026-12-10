@@ -305,9 +305,15 @@ pub mod memfd {
     pub const F_SEAL_WRITE: u32 = 0x0008;
     /// Prevent future writable mappings (`F_SEAL_FUTURE_WRITE`).
     pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+    /// Prevent execute permission changes (`F_SEAL_EXEC`).
+    pub const F_SEAL_EXEC: u32 = 0x0020;
     /// Mask of all supported seal bits.
-    pub const F_SEAL_ALL: u32 =
-        F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    pub const F_SEAL_ALL: u32 = F_SEAL_SEAL
+        | F_SEAL_SHRINK
+        | F_SEAL_GROW
+        | F_SEAL_WRITE
+        | F_SEAL_FUTURE_WRITE
+        | F_SEAL_EXEC;
 }
 
 /// `socket(2)`, `AF_UNIX`, `sendmsg(2)`, and `SCM_RIGHTS` constants and codecs.

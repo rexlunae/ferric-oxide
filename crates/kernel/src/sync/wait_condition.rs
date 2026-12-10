@@ -39,7 +39,12 @@ impl WaitCondition {
     }
 
     /// Wakes and removes registrations while lower-level locks may be held.
-    pub fn notify_locked(&self, token: LockToken<'_, L1>) -> usize {
+    pub fn notify_locked(&self, mut token: LockToken<'_, L1>) -> usize {
+        self.notify_locked_l2(token.downgrade())
+    }
+
+    /// Wakes and removes registrations while a level-two lock is held.
+    pub fn notify_locked_l2(&self, token: LockToken<'_, L2>) -> usize {
         let mut contexts = self.contexts.lock(token);
         let (contexts, mut token) = contexts.token_split();
         let len = contexts.len();

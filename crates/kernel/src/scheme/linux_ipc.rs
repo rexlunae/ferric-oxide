@@ -17,7 +17,7 @@ use alloc::{
 };
 use core::{
     num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use ferric_linux_abi::{
@@ -33,19 +33,21 @@ use ferric_linux_abi::{
 use syscall::{
     data::{GlobalSchemes, Map, Stat},
     error::{
-        Error, Result, EAGAIN, EBADF, ECONNREFUSED, EINTR, EINVAL, EIO, ENOBUFS, ENOENT, ENOMEM,
+        Error, Result, EAGAIN, EBADF, ECONNREFUSED, EINTR, EINVAL, EIO, ENOBUFS, ENOMEM,
         ENOTCONN, EOPNOTSUPP, EPERM, EPIPE,
     },
     flag::{
-        EventFlags, MapFlags, EVENT_READ, EVENT_WRITE, MODE_FILE, MODE_FIFO, MODE_SOCK, O_NONBLOCK,
+        EventFlags, MapFlags, EVENT_READ, EVENT_WRITE, MODE_FILE, MODE_FIFO, MODE_SOCK, O_APPEND,
+        O_NONBLOCK,
     },
+    MunmapFlags,
 };
 
 use crate::{
     context::{
         self,
         file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
-        memory::{handle_notify_files, AddrSpaceWrapper, Grant, PageSpan},
+        memory::{handle_notify_files, AddrSpaceWrapper, Grant, GrantFileRef, PageSpan},
     },
     event,
     memory::{Frame, Page, RaiiFrame, VirtualAddress, PAGE_SIZE},
@@ -69,26 +71,46 @@ const UNIX_MSG_LIMIT: usize = 256;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 /// Global table of live kernel Linux IPC objects.
 static OBJECTS: RwLock<L1, BTreeMap<usize, Arc<IpcObject>>> = RwLock::new(BTreeMap::new());
-/// Global registry of bound `AF_UNIX` sockets (filesystem paths and abstract names).
-static UNIX_BINDINGS: RwLock<L1, BTreeMap<UnixAddrKey, Weak<UnixSocketInner>>> =
+/// Global registry of bound `AF_UNIX` sockets (filesystem inodes and abstract names).
+static UNIX_BINDINGS: RwLock<L1, BTreeMap<UnixBindKey, Weak<UnixSocketInner>>> =
     RwLock::new(BTreeMap::new());
 /// Static wait condition shared by blocking Linux IPC operations and `epoll`/`poll`.
 /// Static lifetime guarantees it is never dropped under `kernel.drop_panic`.
 static IPC_WAIT: WaitCondition = WaitCondition::new();
-/// Lightweight gate lock used when sleeping in `poll`/`epoll_wait` without
-/// holding a specific object lock.
-static WAIT_GATE: Mutex<L1, ()> = Mutex::new(());
+/// Level-2 gate protecting the monotonic wait generation counter so notifiers
+/// (even from `event::trigger_locked` holding an `L1` token) serialize with
+/// waiters entering `IPC_WAIT.wait_inner`, eliminating lost wakeups.
+static WAIT_GATE: Mutex<L2, u64> = Mutex::new(0);
+/// Global monotonic event epoch bumped whenever non-`LinuxIpc` descriptors
+/// (pipes/schemes) or signals publish new readiness, for `EPOLLET` drain+refill
+/// tracking between waits.
+static GLOBAL_EVENT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Reads the current wait generation counter (capture BEFORE scanning readiness
+/// and pass into [`sleep_ipc_wait`]).
+pub fn wait_generation(token: &mut CleanLockToken) -> u64 {
+    *WAIT_GATE.lock(token.token())
+}
+
+/// Reads the current global event epoch for non-`LinuxIpc` descriptors.
+pub fn global_event_epoch() -> u64 {
+    GLOBAL_EVENT_EPOCH.load(Ordering::Acquire)
+}
 
 /// Wakes any waiters blocked on `LinuxIpc` (invoked from `event::trigger_locked`
 /// so pipes and userspace schemes also wake Linux `epoll_wait`/`poll` waiters).
 pub fn notify_any_event(token: LockToken<'_, L1>) {
-    let _ = IPC_WAIT.notify_locked(token);
+    GLOBAL_EVENT_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let mut gen_guard = WAIT_GATE.lock(token);
+    *gen_guard = gen_guard.wrapping_add(1);
+    let (_g, mut subtoken) = gen_guard.into_split();
+    let _ = IPC_WAIT.notify_locked_l2(subtoken.token());
 }
 
 /// Clean-token variant of [`notify_any_event`] for Linux signal delivery and
 /// internal state changes.
 pub fn notify_any_event_clean(token: &mut CleanLockToken) {
-    let _ = IPC_WAIT.notify(token);
+    notify_any_event(token.token().downgrade());
 }
 
 fn next_id() -> usize {
@@ -97,7 +119,7 @@ fn next_id() -> usize {
 
 fn notify_object(id: usize, flags: EventFlags, token: &mut CleanLockToken) {
     event::trigger(GlobalSchemes::LinuxIpc.scheme_id(), id, flags, token);
-    let _ = IPC_WAIT.notify(token);
+    notify_any_event_clean(token);
 }
 
 /// Checks whether the current Linux thread has an unblocked pending signal
@@ -120,9 +142,11 @@ pub fn current_has_pending_linux_signal(
     (pending & !mask) != 0
 }
 
-/// Sleeps on `IPC_WAIT` until notified, until `deadline_ns` expires, or until
-/// an unblocked Linux signal arrives. Returns `Err(EINTR)` on signal.
+/// Sleeps on `IPC_WAIT` only if `WAIT_GATE` still equals `observed_gen`,
+/// waking on notification, `deadline_ns`, or an unblocked Linux signal.
+/// Returns `Err(EINTR)` on signal.
 pub fn sleep_ipc_wait(
+    observed_gen: u64,
     deadline_ns: Option<u128>,
     reason: &'static str,
     override_sigmask: Option<u64>,
@@ -139,8 +163,12 @@ pub fn sleep_ipc_wait(
     }
     let waited = {
         let guard = WAIT_GATE.lock(token.token());
-        let (inner, mut subtoken) = guard.into_split();
-        IPC_WAIT.wait(inner, reason, &mut subtoken)
+        if *guard != observed_gen {
+            false
+        } else {
+            let (inner, mut subtoken) = guard.into_split();
+            IPC_WAIT.wait_inner(inner, reason, &mut subtoken)
+        }
     };
     if deadline_ns.is_some() {
         let _ = context::current().write(token.token()).wake.take();
@@ -171,6 +199,8 @@ pub enum IpcObject {
 pub struct EventFdState {
     counter: u64,
     semaphore: bool,
+    /// Monotonic epoch bumped whenever new events are written (for `EPOLLET`).
+    event_epoch: u64,
 }
 
 /// State of a `timerfd_create(2)` object.
@@ -180,6 +210,8 @@ pub struct TimerFdState {
     expiry_mono_ns: Option<u128>,
     /// Periodic reload interval in nanoseconds (`0` = one-shot).
     interval_ns: u128,
+    /// Monotonic epoch bumped whenever the timer is re-armed (for `EPOLLET`).
+    event_epoch: u64,
 }
 
 /// State of a `signalfd4(2)` object.
@@ -193,9 +225,16 @@ pub struct SignalFdState {
 pub struct MemFdState {
     name: String,
     frames: Vec<Arc<Mutex<L2, RaiiFrame>>>,
+    /// Active shared mapping count per page (keeps truncated pages pinned/zeroed
+    /// in place so existing `MAP_SHARED` mappings stay coherent across regrow).
+    all_map_pages: Vec<usize>,
+    /// Active writable shared mapping count per page (blocks `F_SEAL_WRITE`
+    /// with `EBUSY` while any writable shared mapping exists).
+    writable_map_pages: Vec<usize>,
     size: u64,
     seals: u32,
     allow_sealing: bool,
+    noexec: bool,
 }
 
 /// One registered descriptor inside an `epoll` instance.
@@ -208,6 +247,8 @@ pub struct EpollInterest {
     pub data: u64,
     /// Last reported readiness mask (for `EPOLLET` edge detection).
     pub last_ready: u32,
+    /// Last observed producer event epoch (for `EPOLLET` drain+refill detection).
+    pub last_epoch: u64,
     /// Disarmed by `EPOLLONESHOT` until re-armed via `EPOLL_CTL_MOD`.
     pub disarmed: bool,
 }
@@ -218,12 +259,23 @@ pub struct EpollState {
     pub interests: BTreeMap<(usize, usize), EpollInterest>,
 }
 
-/// Key for a bound `AF_UNIX` socket address.
+/// Key for a bound `AF_UNIX` socket address reported by `getsockname`/`getpeername`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnixAddrKey {
     /// Filesystem path socket (normalized POSIX path such as `"/run/wayland-0"`).
     Path(String),
     /// Linux abstract namespace socket (`sun_path[0] == 0`, remaining bytes).
+    Abstract(Vec<u8>),
+}
+
+/// Binding identity stored in `UNIX_BINDINGS`: filesystem sockets are keyed by
+/// their verified `(st_dev, st_ino)` after VFS directory/file permission checks,
+/// while abstract sockets live in the kernel abstract namespace.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnixBindKey {
+    /// Verified filesystem inode `(st_dev, st_ino)`.
+    Inode(u64, u64),
+    /// Linux abstract namespace key (`sun_path[0] == 0`, remaining bytes).
     Abstract(Vec<u8>),
 }
 
@@ -243,6 +295,8 @@ pub struct UnixSockState {
     pub sock_type: u32,
     /// Bound local address, if any.
     pub bound_addr: Option<UnixAddrKey>,
+    /// Registry binding key (`Inode` or `Abstract`), if bound.
+    pub bound_key: Option<UnixBindKey>,
     /// Listening state (`listen(2)` called).
     pub listening: bool,
     /// Listen backlog cap.
@@ -265,6 +319,8 @@ pub struct UnixSockState {
     pub peer_cred: UCred,
     /// Local credentials captured at socket creation.
     pub self_cred: UCred,
+    /// Monotonic epoch bumped whenever incoming data/connections/close arrive.
+    pub event_epoch: u64,
 }
 
 /// Shared handle to one `AF_UNIX` socket endpoint.
@@ -302,7 +358,7 @@ pub fn install_ipc_fd(
 ) -> core::result::Result<usize, LinuxErrno> {
     let flags = syscall::flag::O_RDWR | if nonblock { O_NONBLOCK } else { 0 };
     let internal_flags = if positioned {
-        InternalFlags::POSITIONED
+        InternalFlags::POSITIONED | InternalFlags::APPENDS
     } else {
         InternalFlags::empty()
     };
@@ -338,6 +394,7 @@ pub fn create_eventfd(initval: u64, semaphore: bool, token: &mut CleanLockToken)
         IpcObject::EventFd(Mutex::new(EventFdState {
             counter: initval,
             semaphore,
+            event_epoch: if initval > 0 { 1 } else { 0 },
         })),
         token,
     )
@@ -350,6 +407,7 @@ pub fn create_timerfd(clock_id: ClockId, token: &mut CleanLockToken) -> usize {
             clock_id,
             expiry_mono_ns: None,
             interval_ns: 0,
+            event_epoch: 0,
         })),
         token,
     )
@@ -368,15 +426,27 @@ pub fn create_signalfd(mask: u64, token: &mut CleanLockToken) -> usize {
 }
 
 /// Creates a new `memfd_create` object and returns its handle ID.
-pub fn create_memfd(name: String, allow_sealing: bool, token: &mut CleanLockToken) -> usize {
-    let seals = if allow_sealing { 0 } else { mf::F_SEAL_SEAL };
+pub fn create_memfd(
+    name: String,
+    allow_sealing: bool,
+    noexec_seal: bool,
+    token: &mut CleanLockToken,
+) -> usize {
+    let eff_sealing = allow_sealing || noexec_seal;
+    let mut seals = if eff_sealing { 0 } else { mf::F_SEAL_SEAL };
+    if noexec_seal {
+        seals |= mf::F_SEAL_EXEC;
+    }
     insert_object(
         IpcObject::MemFd(Mutex::new(MemFdState {
             name,
             frames: Vec::new(),
+            all_map_pages: Vec::new(),
+            writable_map_pages: Vec::new(),
             size: 0,
             seals,
-            allow_sealing,
+            allow_sealing: eff_sealing,
+            noexec: noexec_seal,
         })),
         token,
     )
@@ -401,6 +471,7 @@ pub fn create_unix_socket(sock_type: u32, token: &mut CleanLockToken) -> usize {
         state: Mutex::new(UnixSockState {
             sock_type,
             bound_addr: None,
+            bound_key: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -412,6 +483,7 @@ pub fn create_unix_socket(sock_type: u32, token: &mut CleanLockToken) -> usize {
             peer_closed: false,
             peer_cred: UCred::default(),
             self_cred: cred,
+            event_epoch: 0,
         }),
     });
     OBJECTS
@@ -431,6 +503,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
         state: Mutex::new(UnixSockState {
             sock_type,
             bound_addr: None,
+            bound_key: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -442,6 +515,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             peer_closed: false,
             peer_cred: cred,
             self_cred: cred,
+            event_epoch: 0,
         }),
     });
     let s1 = Arc::new(UnixSocketInner {
@@ -449,6 +523,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
         state: Mutex::new(UnixSockState {
             sock_type,
             bound_addr: None,
+            bound_key: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -460,6 +535,7 @@ pub fn create_unix_socketpair(sock_type: u32, token: &mut CleanLockToken) -> (us
             peer_closed: false,
             peer_cred: cred,
             self_cred: cred,
+            event_epoch: 0,
         }),
     });
     s0.state.lock(token.token()).peer = Some(Arc::clone(&s1));
@@ -528,6 +604,7 @@ pub fn timerfd_settime(
             };
             st.expiry_mono_ns = Some(deadline);
             st.interval_ns = int_ns;
+            st.event_epoch = st.event_epoch.saturating_add(1);
         }
         prev
     };
@@ -571,7 +648,13 @@ pub fn memfd_add_seals(id: usize, seals: u32, token: &mut CleanLockToken) -> Res
     if !st.allow_sealing || (st.seals & mf::F_SEAL_SEAL) != 0 {
         return Err(Error::new(EPERM));
     }
+    if (seals & mf::F_SEAL_WRITE) != 0 && st.writable_map_pages.iter().any(|&c| c > 0) {
+        return Err(Error::new(syscall::error::EBUSY));
+    }
     st.seals |= seals;
+    if (seals & mf::F_SEAL_EXEC) != 0 {
+        st.noexec = true;
+    }
     Ok(())
 }
 
@@ -584,11 +667,12 @@ pub fn memfd_get_seals(id: usize, token: &mut CleanLockToken) -> Result<u32> {
     Ok(mfd.lock(token.token()).seals)
 }
 
-/// Computes the current Linux `EPOLL*` readiness bitmask (and optional next
-/// timer deadline in monotonic ns) for a `LinuxIpc` handle.
-pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u128>) {
+/// Computes the current Linux `EPOLL*` readiness bitmask, optional next timer
+/// deadline in monotonic ns, and producer event epoch (for `EPOLLET`) for a
+/// `LinuxIpc` handle.
+pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u128>, u64) {
     let Ok(obj) = get_object(id, token) else {
-        return (ep::EPOLLERR, None);
+        return (ep::EPOLLERR, None, 0);
     };
     match *obj {
         IpcObject::EventFd(ref efd) => {
@@ -600,15 +684,15 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
             if st.counter < u64::MAX - 1 {
                 mask |= ep::EPOLLOUT;
             }
-            (mask, None)
+            (mask, None, st.event_epoch)
         }
         IpcObject::TimerFd(ref tfd) => {
             let now = time::monotonic(token);
             let st = tfd.lock(token.token());
             match st.expiry_mono_ns {
-                Some(exp) if now >= exp => (ep::EPOLLIN, None),
-                Some(exp) => (0, Some(exp)),
-                None => (0, None),
+                Some(exp) if now >= exp => (ep::EPOLLIN, None, st.event_epoch),
+                Some(exp) => (0, Some(exp), st.event_epoch),
+                None => (0, None, st.event_epoch),
             }
         }
         IpcObject::SignalFd(ref sfd_m) => {
@@ -624,12 +708,12 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
             } else {
                 0
             };
-            (ready, None)
+            (ready, None, global_event_epoch())
         }
-        IpcObject::MemFd(_) => (ep::EPOLLIN | ep::EPOLLOUT, None),
-        IpcObject::Epoll(_) => (0, None),
+        IpcObject::MemFd(_) => (ep::EPOLLIN | ep::EPOLLOUT, None, 0),
+        IpcObject::Epoll(_) => (0, None, 0),
         IpcObject::UnixSocket(ref sock_arc) => {
-            let (listening, has_accept, has_recv, peer_closed, shut_rd, shut_wr, peer_opt) = {
+            let (listening, has_accept, has_recv, peer_closed, shut_rd, shut_wr, peer_opt, epoch) = {
                 let st = sock_arc.state.lock(token.token());
                 (
                     st.listening,
@@ -639,6 +723,7 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
                     st.shut_rd,
                     st.shut_wr,
                     st.peer.clone(),
+                    st.event_epoch,
                 )
             };
             let mut mask = 0u32;
@@ -646,29 +731,54 @@ pub fn poll_ipc_object(id: usize, token: &mut CleanLockToken) -> (u32, Option<u1
                 if has_accept {
                     mask |= ep::EPOLLIN;
                 }
-                return (mask, None);
+                return (mask, None, epoch);
             }
             if has_recv || peer_closed || shut_rd {
                 mask |= ep::EPOLLIN;
             }
-            if peer_closed {
-                mask |= ep::EPOLLHUP | ep::EPOLLRDHUP;
-            }
-            if let Some(peer) = peer_opt {
+            let peer_shut_rd = if let Some(ref peer) = peer_opt {
                 let pst = peer.state.lock(token.token());
                 if !shut_wr && !pst.shut_rd && pst.recv_bytes < UNIX_BUF_LIMIT {
                     mask |= ep::EPOLLOUT;
                 }
-            } else if !shut_wr && !peer_closed {
-                mask |= ep::EPOLLOUT;
+                pst.shut_rd
+            } else {
+                if !shut_wr && !peer_closed {
+                    mask |= ep::EPOLLOUT;
+                }
+                false
+            };
+            if peer_closed {
+                mask |= ep::EPOLLRDHUP;
             }
-            (mask, None)
+            if peer_closed && peer_shut_rd {
+                mask |= ep::EPOLLHUP;
+            }
+            (mask, None, epoch)
         }
     }
 }
 
-/// Binds an `AF_UNIX` socket to `addr`.
-pub fn unix_bind(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) -> Result<()> {
+/// Checks that `id` is a valid, not-yet-bound `AF_UNIX` socket before creating
+/// a filesystem entry for a pathname `bind(2)`.
+pub fn check_unix_unbound(id: usize, token: &mut CleanLockToken) -> Result<()> {
+    let obj = get_object(id, token)?;
+    let IpcObject::UnixSocket(ref sock_arc) = *obj else {
+        return Err(Error::new(syscall::error::ENOTSOCK));
+    };
+    if sock_arc.state.lock(token.token()).bound_addr.is_some() {
+        return Err(Error::new(EINVAL));
+    }
+    Ok(())
+}
+
+/// Binds an `AF_UNIX` socket to `bind_key` (with display address `addr`).
+pub fn unix_bind(
+    id: usize,
+    addr: UnixAddrKey,
+    bind_key: UnixBindKey,
+    token: &mut CleanLockToken,
+) -> Result<()> {
     let obj = get_object(id, token)?;
     let IpcObject::UnixSocket(ref sock_arc) = *obj else {
         return Err(Error::new(syscall::error::ENOTSOCK));
@@ -681,14 +791,16 @@ pub fn unix_bind(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) -> Re
     }
     {
         let mut table = UNIX_BINDINGS.write(token.token());
-        if let Some(existing) = table.get(&addr)
+        if let Some(existing) = table.get(&bind_key)
             && existing.upgrade().is_some()
         {
             return Err(Error::new(syscall::error::EADDRINUSE));
         }
-        table.insert(addr.clone(), Arc::downgrade(sock_arc));
+        table.insert(bind_key.clone(), Arc::downgrade(sock_arc));
     }
-    sock_arc.state.lock(token.token()).bound_addr = Some(addr);
+    let mut st = sock_arc.state.lock(token.token());
+    st.bound_addr = Some(addr);
+    st.bound_key = Some(bind_key);
     Ok(())
 }
 
@@ -710,8 +822,13 @@ pub fn unix_listen(id: usize, backlog: i32, token: &mut CleanLockToken) -> Resul
     Ok(())
 }
 
-/// Connects an `AF_UNIX` socket to a bound target `addr`.
-pub fn unix_connect(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) -> Result<()> {
+/// Connects an `AF_UNIX` socket to a bound target `bind_key`.
+pub fn unix_connect(
+    id: usize,
+    addr: UnixAddrKey,
+    bind_key: UnixBindKey,
+    token: &mut CleanLockToken,
+) -> Result<()> {
     let obj = get_object(id, token)?;
     let IpcObject::UnixSocket(ref client) = *obj else {
         return Err(Error::new(syscall::error::ENOTSOCK));
@@ -719,9 +836,9 @@ pub fn unix_connect(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) ->
     let target = {
         let table = UNIX_BINDINGS.read(token.token());
         table
-            .get(&addr)
+            .get(&bind_key)
             .and_then(Weak::upgrade)
-            .ok_or(Error::new(ENOENT))?
+            .ok_or(Error::new(ECONNREFUSED))?
     };
     let (client_type, client_cred) = {
         let cst = client.state.lock(token.token());
@@ -763,6 +880,7 @@ pub fn unix_connect(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) ->
         state: Mutex::new(UnixSockState {
             sock_type: client_type,
             bound_addr: Some(addr),
+            bound_key: None,
             listening: false,
             backlog: 0,
             accept_queue: VecDeque::new(),
@@ -774,6 +892,7 @@ pub fn unix_connect(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) ->
             peer_closed: false,
             peer_cred: client_cred,
             self_cred: server_cred,
+            event_epoch: 0,
         }),
     });
     OBJECTS
@@ -786,7 +905,11 @@ pub fn unix_connect(id: usize, addr: UnixAddrKey, token: &mut CleanLockToken) ->
         cst.peer_cred = server_cred;
         cst.peer_closed = false;
     }
-    target.state.lock(token.token()).accept_queue.push_back(server_peer);
+    {
+        let mut lst = target.state.lock(token.token());
+        lst.accept_queue.push_back(server_peer);
+        lst.event_epoch = lst.event_epoch.saturating_add(1);
+    }
     notify_object(listener_id, EVENT_READ, token);
     notify_object(id, EVENT_WRITE, token);
     Ok(())
@@ -833,7 +956,7 @@ pub fn unix_send(
     id: usize,
     data: Vec<u8>,
     fds: Vec<Arc<LockedFileDescription>>,
-    dest_addr: Option<UnixAddrKey>,
+    dest_key: Option<UnixBindKey>,
     nonblock: bool,
     token: &mut CleanLockToken,
 ) -> Result<usize> {
@@ -854,15 +977,15 @@ pub fn unix_send(
     if shut_wr {
         return Err(Error::new(EPIPE));
     }
-    let peer = if let Some(addr) = dest_addr {
+    let peer = if let Some(bind_key) = dest_key {
         if sock_type != sock::SOCK_DGRAM {
             return Err(Error::new(syscall::error::EISCONN));
         }
         UNIX_BINDINGS
             .read(token.token())
-            .get(&addr)
+            .get(&bind_key)
             .and_then(Weak::upgrade)
-            .ok_or(Error::new(ENOENT))?
+            .ok_or(Error::new(ECONNREFUSED))?
     } else if let Some(p) = peer_opt {
         p
     } else if peer_closed {
@@ -895,6 +1018,7 @@ pub fn unix_send(
                     fds: msg_fds,
                     sender: sender_addr,
                 });
+                pst.event_epoch = pst.event_epoch.saturating_add(1);
             }
             let peer_id = peer.id;
             drop(pst);
@@ -1052,7 +1176,11 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
     if matches!(how, sock::SHUT_WR | sock::SHUT_RDWR)
         && let Some(peer) = peer_opt
     {
-        peer.state.lock(token.token()).peer_closed = true;
+        {
+            let mut pst = peer.state.lock(token.token());
+            pst.peer_closed = true;
+            pst.event_epoch = pst.event_epoch.saturating_add(1);
+        }
         notify_object(peer.id, EVENT_READ, token);
     }
     notify_object(id, EVENT_READ | EVENT_WRITE, token);
@@ -1147,6 +1275,7 @@ impl KernelScheme for LinuxIpcScheme {
                     return Err(Error::new(EINVAL));
                 }
                 loop {
+                    let obs_gen = wait_generation(token);
                     let now = time::monotonic(token);
                     let wait_until = {
                         let mut st = tfd.lock(token.token());
@@ -1174,7 +1303,7 @@ impl KernelScheme for LinuxIpcScheme {
                     if nonblock {
                         return Err(Error::new(EAGAIN));
                     }
-                    let _ = sleep_ipc_wait(wait_until, "timerfd_read", None, token)?;
+                    let _ = sleep_ipc_wait(obs_gen, wait_until, "timerfd_read", None, token)?;
                 }
             }
             IpcObject::SignalFd(ref sfd_m) => {
@@ -1184,6 +1313,7 @@ impl KernelScheme for LinuxIpcScheme {
                 let watch_mask = sfd_m.lock(token.token()).mask;
                 let uid = context::current().read(token.token()).euid;
                 loop {
+                    let obs_gen = wait_generation(token);
                     if let Some((signum, sender_pid)) = dequeue_signalfd_signal(watch_mask, token) {
                         let info = sfd::encode_siginfo(signum, sender_pid, uid);
                         buf.copy_common_bytes_from_slice(&info)?;
@@ -1196,6 +1326,7 @@ impl KernelScheme for LinuxIpcScheme {
                     // when testing for EINTR interruption.
                     let cur_mask = context::current().read(token.token()).linux.sigmask;
                     let _ = sleep_ipc_wait(
+                        obs_gen,
                         None,
                         "signalfd_read",
                         Some(cur_mask | watch_mask),
@@ -1258,6 +1389,59 @@ impl KernelScheme for LinuxIpcScheme {
         }
     }
 
+    fn read_kernel(
+        &self,
+        id: usize,
+        buf: &mut [u8],
+        offset: u64,
+        _flags: u32,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let obj = get_object(id, token)?;
+        let IpcObject::MemFd(ref mfd) = *obj else {
+            return Err(Error::new(EINVAL));
+        };
+        let (size, frames) = {
+            let st = mfd.lock(token.token());
+            if offset >= st.size || buf.is_empty() {
+                return Ok(0);
+            }
+            let avail = st.size.saturating_sub(offset);
+            let to_read = (buf.len() as u64).min(avail) as usize;
+            let start_page = (offset as usize) / PAGE_SIZE;
+            let end_page = (offset as usize).saturating_add(to_read).div_ceil(PAGE_SIZE);
+            let slice = st
+                .frames
+                .get(start_page..end_page.min(st.frames.len()))
+                .unwrap_or(&[]);
+            (st.size, slice.to_vec())
+        };
+        let avail = size.saturating_sub(offset);
+        let to_read = (buf.len() as u64).min(avail) as usize;
+        let base_page = (offset as usize) / PAGE_SIZE;
+        let mut done = 0usize;
+        while done < to_read {
+            let pos = (offset as usize).saturating_add(done);
+            let page_idx = (pos / PAGE_SIZE).saturating_sub(base_page);
+            let page_off = pos % PAGE_SIZE;
+            let chunk = (PAGE_SIZE.saturating_sub(page_off)).min(to_read.saturating_sub(done));
+            let Some(frame_arc) = frames.get(page_idx) else {
+                break;
+            };
+            let frame_guard = frame_arc.lock(token.token());
+            let src = frame_guard
+                .bytes()
+                .get(page_off..page_off.saturating_add(chunk))
+                .ok_or(Error::new(EIO))?;
+            let dst = buf
+                .get_mut(done..done.saturating_add(chunk))
+                .ok_or(Error::new(EIO))?;
+            dst.copy_from_slice(src);
+            done = done.saturating_add(chunk);
+        }
+        Ok(done)
+    }
+
     fn kwriteoff(
         &self,
         id: usize,
@@ -1287,6 +1471,9 @@ impl KernelScheme for LinuxIpcScheme {
                         && next < u64::MAX
                     {
                         st.counter = next;
+                        if add > 0 {
+                            st.event_epoch = st.event_epoch.saturating_add(1);
+                        }
                         drop(st);
                         notify_object(id, EVENT_READ, token);
                         return Ok(8);
@@ -1307,7 +1494,12 @@ impl KernelScheme for LinuxIpcScheme {
                 if (st.seals & (mf::F_SEAL_WRITE | mf::F_SEAL_FUTURE_WRITE)) != 0 {
                     return Err(Error::new(EPERM));
                 }
-                let end = offset
+                let eff_offset = if ((flags | stored_flags) as usize & O_APPEND) != 0 {
+                    st.size
+                } else {
+                    offset
+                };
+                let end = eff_offset
                     .checked_add(buf.len() as u64)
                     .ok_or(Error::new(ENOBUFS))?;
                 if end > st.size && (st.seals & mf::F_SEAL_GROW) != 0 {
@@ -1320,10 +1512,12 @@ impl KernelScheme for LinuxIpcScheme {
                 while st.frames.len() < needed_pages {
                     let frame = RaiiFrame::allocate().map_err(|_| Error::new(ENOMEM))?;
                     st.frames.push(Arc::new(Mutex::new(frame)));
+                    st.all_map_pages.push(0);
+                    st.writable_map_pages.push(0);
                 }
                 let mut done = 0usize;
                 while done < buf.len() {
-                    let pos = (offset as usize).saturating_add(done);
+                    let pos = (eff_offset as usize).saturating_add(done);
                     let page_idx = pos / PAGE_SIZE;
                     let page_off = pos % PAGE_SIZE;
                     let chunk = (PAGE_SIZE.saturating_sub(page_off))
@@ -1387,16 +1581,32 @@ impl KernelScheme for LinuxIpcScheme {
             while st.frames.len() < needed_pages {
                 let frame = RaiiFrame::allocate().map_err(|_| Error::new(ENOMEM))?;
                 st.frames.push(Arc::new(Mutex::new(frame)));
+                st.all_map_pages.push(0);
+                st.writable_map_pages.push(0);
             }
         } else {
-            st.frames.truncate(needed_pages);
+            // Zero all truncated bytes in place first so any live `MAP_SHARED`
+            // mappings immediately see zeroes and stay coherent if the memfd is
+            // later grown again. Only free unmapped tail pages.
             let tail_off = len_usize % PAGE_SIZE;
             if tail_off != 0
-                && let Some(last_arc) = st.frames.last()
+                && let Some(last_arc) = st.frames.get(needed_pages.saturating_sub(1))
                 && let mut last = last_arc.lock(subtoken.token())
                 && let Some(tail) = last.bytes_mut().get_mut(tail_off..)
             {
                 tail.fill(0);
+            }
+            for idx in needed_pages..st.frames.len() {
+                if let Some(frame_arc) = st.frames.get(idx) {
+                    frame_arc.lock(subtoken.token()).bytes_mut().fill(0);
+                }
+            }
+            while st.frames.len() > needed_pages
+                && st.all_map_pages.last().copied().unwrap_or(0) == 0
+            {
+                st.frames.pop();
+                st.all_map_pages.pop();
+                st.writable_map_pages.pop();
             }
         }
         st.size = len;
@@ -1419,9 +1629,18 @@ impl KernelScheme for LinuxIpcScheme {
             return Err(Error::new(EINVAL));
         }
         let is_shared = map.flags.contains(MapFlags::MAP_SHARED);
+        let is_write = map.flags.contains(MapFlags::PROT_WRITE);
+        let is_exec = map.flags.contains(MapFlags::PROT_EXEC);
+
+        // Enforce `MFD_NOEXEC_SEAL` / `F_SEAL_EXEC` BEFORE deferring `MAP_PRIVATE`
+        // so executable mappings are rejected for both `MAP_SHARED` and `MAP_PRIVATE`.
+        if is_exec && mfd.lock(token.token()).noexec {
+            return Err(Error::new(EPERM));
+        }
         if !is_shared {
             // Defer `MAP_PRIVATE` to `linux_mmap`'s private anonymous-copy path
-            // so writes and `fork` COW stay isolated from the backing memfd.
+            // (which reads via `read_kernel`) so writes and `fork` COW stay
+            // isolated from the backing memfd.
             return Err(Error::new(EOPNOTSUPP));
         }
         let page_count = map.size.div_ceil(PAGE_SIZE);
@@ -1429,22 +1648,52 @@ impl KernelScheme for LinuxIpcScheme {
         let end_page = start_page
             .checked_add(page_count)
             .ok_or(Error::new(ENOMEM))?;
-        let is_write = map.flags.contains(MapFlags::PROT_WRITE);
 
-        // Clone `Arc` guards while holding `mfd` so concurrent `ftruncate` or
-        // `close` cannot free any frame before `Grant::allocated_shared` takes
-        // its own `PageInfo` reference.
+        let desc = {
+            let current_lock = context::current();
+            let mut current = current_lock.read(token.token());
+            let (context, mut subtoken) = current.token_split();
+            let mut files = context.files.read(subtoken.token());
+            let (files, mut subtoken) = files.token_split();
+            files
+                .find_by_scheme(GlobalSchemes::LinuxIpc.scheme_id(), id, &mut subtoken)?
+                .description
+        };
+
+        // Reserve per-page shared/writable mapping counts and clone `Arc` guards
+        // under `mfd` so concurrent `ftruncate` or `F_SEAL_WRITE` cannot race.
         let (held_frames, frames): (Vec<Arc<Mutex<L2, RaiiFrame>>>, Vec<Frame>) = {
             let (mut st, mut subtoken) = mfd.lock(token.token()).into_split();
             if is_write && (st.seals & (mf::F_SEAL_WRITE | mf::F_SEAL_FUTURE_WRITE)) != 0 {
+                drop(st);
+                release_description(desc, token);
                 return Err(Error::new(EPERM));
             }
             if end_page.saturating_mul(PAGE_SIZE) > MEMFD_MAX_BYTES {
+                drop(st);
+                release_description(desc, token);
                 return Err(Error::new(ENOMEM));
             }
             while st.frames.len() < end_page {
-                let frame = RaiiFrame::allocate().map_err(|_| Error::new(ENOMEM))?;
+                let frame = match RaiiFrame::allocate() {
+                    Ok(f) => f,
+                    Err(_) => {
+                        drop(st);
+                        release_description(desc, token);
+                        return Err(Error::new(ENOMEM));
+                    }
+                };
                 st.frames.push(Arc::new(Mutex::new(frame)));
+                st.all_map_pages.push(0);
+                st.writable_map_pages.push(0);
+            }
+            for p in start_page..end_page {
+                if let Some(c) = st.all_map_pages.get_mut(p) {
+                    *c = c.saturating_add(1);
+                }
+                if is_write && let Some(c) = st.writable_map_pages.get_mut(p) {
+                    *c = c.saturating_add(1);
+                }
             }
             let slice = st.frames.get(start_page..end_page).ok_or(Error::new(ENOMEM))?;
             let held: Vec<Arc<Mutex<L2, RaiiFrame>>> = slice.to_vec();
@@ -1463,33 +1712,122 @@ impl KernelScheme for LinuxIpcScheme {
         } else {
             None
         };
+        let file_ref = GrantFileRef {
+            description: desc,
+            base_offset: map.offset,
+        };
 
-        let span = {
+        let mmap_res = {
             let mut lock_token = token.token();
             let mut guard = addr_space.acquire_write(lock_token.downgrade());
-            let base = guard.mmap(
-                addr_space,
-                requested_page,
-                count,
-                map.flags,
-                None,
-                |base, flags, mapper, flusher| {
-                    Grant::allocated_shared(&frames, base, flags, mapper, flusher, false)
-                },
-            )?;
-            let pages = guard
-                .grants
-                .contains(base)
-                .map_or(0, |(_, info)| info.page_count());
-            PageSpan::new(base, pages)
+            guard
+                .mmap(
+                    addr_space,
+                    requested_page,
+                    count,
+                    map.flags,
+                    None,
+                    |base, flags, mapper, flusher| {
+                        Grant::allocated_shared_with_file_ref(
+                            &frames, base, flags, file_ref, mapper, flusher,
+                        )
+                    },
+                )
+                .map(|base| {
+                    let pages = guard
+                        .grants
+                        .contains(base)
+                        .map_or(0, |(_, info)| info.page_count());
+                    PageSpan::new(base, pages)
+                })
         };
         drop(held_frames);
-        if span.count == frames.len() {
-            return Ok(span.base.start_address().data());
+        match mmap_res {
+            Ok(span) if span.count == frames.len() => Ok(span.base.start_address().data()),
+            Ok(span) => {
+                // Partial mapping installed: `addr_space.munmap` triggers `kfunmap`
+                // for the mapped prefix; release the remaining unmapped tail counts.
+                let mapped_pages = span.count;
+                let notify = addr_space.munmap(span, false, token)?;
+                handle_notify_files(notify, token);
+                if mapped_pages < page_count {
+                    let mut st = mfd.lock(token.token());
+                    for p in start_page.saturating_add(mapped_pages)..end_page {
+                        if let Some(c) = st.all_map_pages.get_mut(p) {
+                            *c = c.saturating_sub(1);
+                        }
+                        if is_write && let Some(c) = st.writable_map_pages.get_mut(p) {
+                            *c = c.saturating_sub(1);
+                        }
+                    }
+                }
+                Err(Error::new(ENOMEM))
+            }
+            Err(err) => {
+                // Mapping rejected before grant installation (e.g. MAP_FIXED_NOREPLACE):
+                // roll back our per-page mapping reservations.
+                let mut st = mfd.lock(token.token());
+                for p in start_page..end_page {
+                    if let Some(c) = st.all_map_pages.get_mut(p) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if is_write && let Some(c) = st.writable_map_pages.get_mut(p) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                let needed_pages = (st.size as usize).div_ceil(PAGE_SIZE);
+                while st.frames.len() > needed_pages
+                    && st.all_map_pages.last().copied().unwrap_or(0) == 0
+                {
+                    st.frames.pop();
+                    st.all_map_pages.pop();
+                    st.writable_map_pages.pop();
+                }
+                Err(err)
+            }
         }
-        let notify = addr_space.munmap(span, false, token)?;
-        handle_notify_files(notify, token);
-        Err(Error::new(ENOMEM))
+    }
+
+    fn kfunmap(
+        &self,
+        id: usize,
+        offset: usize,
+        size: usize,
+        flags: MunmapFlags,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        let Ok(obj) = get_object(id, token) else {
+            return Ok(());
+        };
+        let IpcObject::MemFd(ref mfd) = *obj else {
+            return Ok(());
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        let start_page = offset / PAGE_SIZE;
+        let page_count = size.div_ceil(PAGE_SIZE);
+        let end_page = start_page.saturating_add(page_count);
+        let was_writable = flags.contains(MunmapFlags::NEEDS_SYNC);
+        let mut st = mfd.lock(token.token());
+        let cap = st.all_map_pages.len();
+        for p in start_page..end_page.min(cap) {
+            if let Some(c) = st.all_map_pages.get_mut(p) {
+                *c = c.saturating_sub(1);
+            }
+            if was_writable && let Some(c) = st.writable_map_pages.get_mut(p) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        let needed_pages = (st.size as usize).div_ceil(PAGE_SIZE);
+        while st.frames.len() > needed_pages
+            && st.all_map_pages.last().copied().unwrap_or(0) == 0
+        {
+            st.frames.pop();
+            st.all_map_pages.pop();
+            st.writable_map_pages.pop();
+        }
+        Ok(())
     }
 
     fn fstat_kernel(&self, id: usize, token: &mut CleanLockToken) -> Result<Stat> {
@@ -1539,7 +1877,7 @@ impl KernelScheme for LinuxIpcScheme {
         flags: EventFlags,
         token: &mut CleanLockToken,
     ) -> Result<EventFlags> {
-        let (mask, _) = poll_ipc_object(id, token);
+        let (mask, _, _) = poll_ipc_object(id, token);
         let mut out = EventFlags::empty();
         if flags.contains(EVENT_READ) && (mask & (ep::EPOLLIN | ep::EPOLLHUP | ep::EPOLLERR)) != 0 {
             out |= EVENT_READ;
@@ -1556,9 +1894,14 @@ impl KernelScheme for LinuxIpcScheme {
             return Ok(());
         };
         if let IpcObject::UnixSocket(ref sock_arc) = *obj {
-            let (bound_addr, peer_opt, queued_fds, accepted_ids) = {
+            let (bound_key, peer_opt, queued_fds, accepted_ids) = {
                 let mut st = sock_arc.state.lock(token.token());
-                let bound = st.bound_addr.take();
+                // Mark this endpoint unable to receive or send BEFORE draining
+                // so any concurrent writer holding `peer` gets `EPIPE`.
+                st.shut_rd = true;
+                st.shut_wr = true;
+                let _ = st.bound_addr.take();
+                let bkey = st.bound_key.take();
                 let peer = st.peer.take();
                 let mut fds = Vec::new();
                 while let Some(msg) = st.recv_queue.pop_front() {
@@ -1569,19 +1912,23 @@ impl KernelScheme for LinuxIpcScheme {
                 while let Some(acc) = st.accept_queue.pop_front() {
                     acc_ids.push(acc.id);
                 }
-                (bound, peer, fds, acc_ids)
+                (bkey, peer, fds, acc_ids)
             };
-            if let Some(addr) = bound_addr {
+            if let Some(bkey) = bound_key {
                 let mut table = UNIX_BINDINGS.write(token.token());
-                if let Some(entry) = table.get(&addr)
+                if let Some(entry) = table.get(&bkey)
                     && entry.upgrade().is_none_or(|a| Arc::ptr_eq(&a, sock_arc))
                 {
-                    table.remove(&addr);
+                    table.remove(&bkey);
                 }
             }
             if let Some(peer) = peer_opt {
-                peer.state.lock(token.token()).peer_closed = true;
-                notify_object(peer.id, EVENT_READ, token);
+                {
+                    let mut pst = peer.state.lock(token.token());
+                    pst.peer_closed = true;
+                    pst.event_epoch = pst.event_epoch.saturating_add(1);
+                }
+                notify_object(peer.id, EVENT_READ | EVENT_WRITE, token);
             }
             for d in queued_fds {
                 release_description(d, token);
@@ -1591,7 +1938,7 @@ impl KernelScheme for LinuxIpcScheme {
             }
         }
         event::unregister_file(GlobalSchemes::LinuxIpc.scheme_id(), id, token);
-        let _ = IPC_WAIT.notify(token);
+        notify_any_event_clean(token);
         Ok(())
     }
 }

@@ -2349,6 +2349,32 @@ void guest_main(uintptr_t *sp) {
         if (sys3(NR_READ, efd, (long)&val, 8) != 8) {
             fail(249, "eventfd drain failed");
         }
+        /* EPOLLET drain + refill between waits (without an intervening wait) must deliver edge */
+        ev_add.events = 0x001 | 0x80000000U /* EPOLLIN|EPOLLET */;
+        ev_add.data = 0x87654321ULL;
+        if (sys4(NR_EPOLL_CTL, epfd, 3 /* EPOLL_CTL_MOD */, efd, (long)&ev_add) != 0) {
+            fail(249, "epoll_ctl MOD eventfd failed");
+        }
+        val = 1;
+        if (sys3(NR_WRITE, efd, (long)&val, 8) != 8) {
+            fail(249, "eventfd write 1 for EPOLLET drain+refill failed");
+        }
+        if (sys6(NR_EPOLL_PWAIT, epfd, (long)ev_out, 4, 100, 0, 8) != 1) {
+            fail(249, "epoll_pwait EPOLLET initial edge failed");
+        }
+        /* Drain AND refill with NO intervening epoll_pwait */
+        if (sys3(NR_READ, efd, (long)&val, 8) != 8) {
+            fail(249, "eventfd drain for EPOLLET refill test failed");
+        }
+        val = 1;
+        if (sys3(NR_WRITE, efd, (long)&val, 8) != 8) {
+            fail(249, "eventfd refill write failed");
+        }
+        if (sys6(NR_EPOLL_PWAIT, epfd, (long)ev_out, 4, 100, 0, 8) != 1 ||
+            ev_out[0].data != 0x87654321ULL) {
+            fail(249, "epoll_pwait lost EPOLLET edge after drain+refill between waits");
+        }
+        (void)sys3(NR_READ, efd, (long)&val, 8);
         (void)sys1(NR_CLOSE, epfd);
         (void)sys1(NR_CLOSE, tfd);
         (void)sys1(NR_CLOSE, efd);
@@ -2519,11 +2545,76 @@ void guest_main(uintptr_t *sp) {
         if (!cstreq(shm_map + 64, "child-ack")) {
             fail(267, "parent did not observe child MAP_SHARED memfd write");
         }
+        /* F_SEAL_WRITE must fail with -EBUSY (-16) while a writable MAP_SHARED mapping is live */
+        if (sys3(NR_FCNTL, mfd, 1033 /* F_ADD_SEALS */, 8 /* F_SEAL_WRITE */) != -16 /* -EBUSY */) {
+            fail(267, "F_SEAL_WRITE succeeded while writable MAP_SHARED mapping was active");
+        }
+        /* MAP_PRIVATE on memfd reads backing bytes and isolates writes from backing memfd */
+        char *priv_map = (char *)sys6(NR_MMAP, 0, 4096, 3, 2 /* MAP_PRIVATE */, mfd, 0);
+        if ((long)priv_map < 0 && (long)priv_map >= -4095) {
+            fail(267, "mmap(MAP_PRIVATE) on memfd failed");
+        }
+        if (!cstreq(priv_map, "wl-shm-ok")) {
+            fail(267, "mmap(MAP_PRIVATE) on memfd did not read initial contents");
+        }
+        priv_map[0] = 'Z';
+        if (shm_map[0] != 'w') {
+            fail(267, "MAP_PRIVATE write mutated shared memfd backing");
+        }
+        (void)sys2(NR_MUNMAP, (long)priv_map, 4096);
         (void)sys2(NR_MUNMAP, (long)shm_map, 4096);
+        /* After unmapping writable shared mapping, F_SEAL_WRITE must succeed */
+        if (sys3(NR_FCNTL, mfd, 1033 /* F_ADD_SEALS */, 8 /* F_SEAL_WRITE */) != 0) {
+            fail(267, "F_SEAL_WRITE failed after unmapping writable MAP_SHARED mapping");
+        }
         (void)sys1(NR_CLOSE, mfd);
+
+        /* MFD_NOEXEC_SEAL must reject PROT_EXEC on both MAP_SHARED and MAP_PRIVATE with -EPERM */
+        long nx_mfd = sys2(NR_MEMFD_CREATE, (long)"ferric-nx", 1 | 8 /* MFD_CLOEXEC|MFD_NOEXEC_SEAL */);
+        if (nx_mfd < 0 || sys2(NR_FTRUNCATE, nx_mfd, 4096) != 0) {
+            fail(267, "memfd_create(MFD_NOEXEC_SEAL) failed");
+        }
+        if (sys6(NR_MMAP, 0, 4096, 5 /* PROT_READ|PROT_EXEC */, 1 /* MAP_SHARED */, nx_mfd, 0) != -1 ||
+            sys6(NR_MMAP, 0, 4096, 5 /* PROT_READ|PROT_EXEC */, 2 /* MAP_PRIVATE */, nx_mfd, 0) != -1) {
+            fail(267, "MFD_NOEXEC_SEAL permitted PROT_EXEC mapping");
+        }
+        /* memfd O_APPEND + truncate/regrow coherence while mapped */
+        char *nx_map = (char *)sys6(NR_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, nx_mfd, 0);
+        if ((long)nx_map < 0 && (long)nx_map >= -4095) {
+            fail(267, "mmap(MAP_SHARED) on nx_mfd failed");
+        }
+        nx_map[0] = 'O';
+        nx_map[1] = 'L';
+        nx_map[2] = 'D';
+        if (sys2(NR_FTRUNCATE, nx_mfd, 0) != 0 || nx_map[0] != 0) {
+            fail(267, "memfd ftruncate(0) did not zero live MAP_SHARED page");
+        }
+        if (sys3(NR_WRITE, nx_mfd, (long)"abc", 3) != 3) {
+            fail(267, "memfd initial write for O_APPEND failed");
+        }
+        if (sys3(NR_FCNTL, nx_mfd, 4 /* F_SETFL */, 02000 /* O_APPEND */) != 0 ||
+            sys3(NR_LSEEK, nx_mfd, 0, 0 /* SEEK_SET */) != 0 ||
+            sys3(NR_WRITE, nx_mfd, (long)"X", 1) != 1) {
+            fail(267, "memfd O_APPEND write failed");
+        }
+        char mapp_rb[8] = {0};
+        if (sys4(NR_PREAD64, nx_mfd, (long)mapp_rb, 4, 0) != 4 || !cstreq(mapp_rb, "abcX")) {
+            fail(267, "memfd O_APPEND overwrote instead of appending");
+        }
+        if (nx_map[0] != 'a' || nx_map[3] != 'X') {
+            fail(267, "memfd MAP_SHARED lost coherence after truncate and regrow");
+        }
+        (void)sys2(NR_MUNMAP, (long)nx_map, 4096);
+        (void)sys1(NR_CLOSE, nx_mfd);
+
+        /* Writing to a closed AF_UNIX socketpair peer must return -EPIPE (-32) */
+        if (sys3(NR_WRITE, sv[0], (long)"x", 1) != -32 /* -EPIPE */) {
+            fail(267, "write to closed AF_UNIX peer did not return -EPIPE");
+        }
         (void)sys1(NR_CLOSE, sv[0]);
 
         /* 5. Named AF_UNIX bind/listen/connect/accept4 + SO_PEERCRED + abstract SEQPACKET */
+        (void)sys3(NR_UNLINKAT, -100, (long)"/run/ferric-l4.sock", 0);
         struct {
             uint16_t sun_family;
             char sun_path[108];
@@ -2567,6 +2658,7 @@ void guest_main(uintptr_t *sp) {
         (void)sys1(NR_CLOSE, acc);
         (void)sys1(NR_CLOSE, cli);
         (void)sys1(NR_CLOSE, srv);
+        (void)sys3(NR_UNLINKAT, -100, (long)"/run/ferric-l4.sock", 0);
 
         /* Abstract namespace SOCK_SEQPACKET message boundary preservation */
         struct {
