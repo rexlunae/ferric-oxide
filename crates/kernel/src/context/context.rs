@@ -927,6 +927,12 @@ impl FdTbl {
         Ok(())
     }
 
+    #[cfg(feature = "linux_abi")]
+    #[inline]
+    fn is_reserved_lower(&self, index: usize) -> bool {
+        (index & UPPER_FDTBL_TAG) == 0 && self.reserved_lower_slots.contains(&index)
+    }
+
     fn validate_free_slots(&self, handles: &[FileHandle]) -> Result<()> {
         let mut checked_slots = BTreeSet::new();
         for i in handles {
@@ -936,6 +942,10 @@ impl FdTbl {
             }
             if !checked_slots.insert(index) {
                 return Err(Error::new(EINVAL)); // Duplicate slots
+            }
+            #[cfg(feature = "linux_abi")]
+            if self.is_reserved_lower(index) {
+                return Err(Error::new(EEXIST));
             }
             if self.is_occupied(index) {
                 return Err(Error::new(EEXIST));
@@ -947,6 +957,10 @@ impl FdTbl {
 
     fn insert_file(&mut self, i: FileHandle, file: FileDescriptor) -> Option<FileHandle> {
         let index = i.get();
+        #[cfg(feature = "linux_abi")]
+        if self.is_reserved_lower(index) {
+            return None;
+        }
         let is_occupied = self.is_occupied(index);
 
         if !is_occupied && self.active_count >= super::CONTEXT_MAX_FILES {
@@ -1121,6 +1135,9 @@ impl FdTbl {
         }
         let slot = Self::strip_tags(raw);
         if slot >= super::CONTEXT_MAX_FILES {
+            return Err((Error::new(EMFILE), file));
+        }
+        if !self.is_occupied(raw) && self.active_count >= super::CONTEXT_MAX_FILES {
             return Err((Error::new(EMFILE), file));
         }
         if slot >= self.upper_fdtbl.allocated_size {
