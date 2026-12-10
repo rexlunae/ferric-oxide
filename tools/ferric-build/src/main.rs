@@ -287,19 +287,10 @@ fn doctor(arch: Architecture) -> Result<()> {
     if !missing.is_empty() {
         return Err(BuildError::MissingPrograms(missing));
     }
-    // Host recipes compile C++ with the host's clang++; recipes in Podman use
-    // the container's compiler instead.
-    if checks_host_cxx(podman) {
-        check_cxx_compiler(OsStr::new("clang++"))?;
-        eprintln!("clang++: builds C++ standard library programs");
-    }
+    // Host recipes compile C++ with the host's clang++.
+    check_cxx_compiler(OsStr::new("clang++"))?;
+    eprintln!("clang++: builds C++ standard library programs");
     Ok(())
-}
-
-/// Whether `doctor` checks the host's C++ compiler. Host recipes compile C++
-/// with it; recipes in Podman use the container's compiler instead.
-fn checks_host_cxx(podman: bool) -> bool {
-    !podman
 }
 
 /// Checks that the C++ compiler `compiler` finds the C++ standard library headers.
@@ -596,13 +587,6 @@ mod tests {
             check_cxx_compiler(dir.path().join("absent").as_os_str()),
             Err(BuildError::Start { .. })
         ));
-    }
-
-    /// Recipes in Podman use the container's compiler, so the host's is not checked.
-    #[test]
-    fn podman_builds_skip_the_host_cxx_check() {
-        assert!(checks_host_cxx(false));
-        assert!(!checks_host_cxx(true));
     }
 
     use super::*;
