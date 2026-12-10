@@ -1183,12 +1183,17 @@ type = "bool"
 title = "Linux ABI syscall personality (x86_64 and aarch64)"
 default = false
 kernel_feature = "linux_abi"
-rebuild = ["kernel"]
+rebuild = ["kernel", "ferric-linuxfs"]
 help = """
 Compile the kernel's Tier 1 Linux ABI personality (Phase L): per-context
-Abi::Linux selection through proc:<id>/abi and in-kernel Linux syscall dispatch
+Abi::Linux selection through proc:<id>/abi, in-kernel Linux syscall dispatch
 for x86_64 and aarch64 over Ferric's memory, futex, time, and descriptor
-primitives."""
+primitives, and the procfsd/sysfsd/devfsd ABI filesystem daemons
+(recipes/core/ferric-linuxfs)."""
+
+[[option.effect]]
+when = "value"
+source_packages = ["ferric-linuxfs"]
 
 [[option]]
 id = "kernel.tlb_stats"

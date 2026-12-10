@@ -1,0 +1,16 @@
+# Ferric Oxide: Linux ABI virtual filesystem daemons (`procfsd`, `sysfsd`,
+# `devfsd`) serving `/scheme/procfs` (`/proc`), `/scheme/sysfs` (`/sys`), and
+# `/scheme/dev` (`/dev`) for Tier 1 Linux ABI compatibility (Phase L3).
+[source]
+path = "userspace/linuxfs"
+
+[build]
+template = "custom"
+script = """
+ln -sfn "${COOKBOOK_ROOT}/crates" "${COOKBOOK_SOURCE}/../../crates"
+cookbook_cargo
+mkdir -pv "${COOKBOOK_STAGE}/usr/lib/init.d"
+cp -v "${COOKBOOK_RECIPE}/05_procfsd.service" "${COOKBOOK_STAGE}/usr/lib/init.d/"
+cp -v "${COOKBOOK_RECIPE}/05_sysfsd.service" "${COOKBOOK_STAGE}/usr/lib/init.d/"
+cp -v "${COOKBOOK_RECIPE}/05_devfsd.service" "${COOKBOOK_STAGE}/usr/lib/init.d/"
+"""

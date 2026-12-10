@@ -210,12 +210,18 @@ pub mod x86_64 {
         pub const RT_SIGPENDING: usize = 127;
         /// `sigaltstack(2)`.
         pub const SIGALTSTACK: usize = 131;
+        /// `statfs(2)`.
+        pub const STATFS: usize = 137;
+        /// `fstatfs(2)`.
+        pub const FSTATFS: usize = 138;
         /// `prctl(2)`.
         pub const PRCTL: usize = 157;
         /// `arch_prctl(2)`.
         pub const ARCH_PRCTL: usize = 158;
         /// `setrlimit(2)`.
         pub const SETRLIMIT: usize = 160;
+        /// `chroot(2)`.
+        pub const CHROOT: usize = 161;
         /// `gettid(2)`.
         pub const GETTID: usize = 186;
         /// `tkill(2)`.
@@ -432,6 +438,10 @@ pub mod aarch64 {
         pub const LINKAT: usize = 37;
         /// `renameat(2)`.
         pub const RENAMEAT: usize = 38;
+        /// `statfs(2)`.
+        pub const STATFS: usize = 43;
+        /// `fstatfs(2)`.
+        pub const FSTATFS: usize = 44;
         /// `truncate(2)`.
         pub const TRUNCATE: usize = 45;
         /// `ftruncate(2)`.
@@ -442,6 +452,8 @@ pub mod aarch64 {
         pub const CHDIR: usize = 49;
         /// `fchdir(2)`.
         pub const FCHDIR: usize = 50;
+        /// `chroot(2)`.
+        pub const CHROOT: usize = 51;
         /// `openat(2)`.
         pub const OPENAT: usize = 56;
         /// `close(2)`.
@@ -707,6 +719,12 @@ pub enum LinuxSyscall {
     NewFstatAt,
     /// `statx(2)`.
     Statx,
+    /// `statfs(2)`.
+    Statfs,
+    /// `fstatfs(2)`.
+    Fstatfs,
+    /// `chroot(2)`.
+    Chroot,
     /// `poll(2)` (`x86_64` legacy).
     Poll,
     /// `ppoll(2)`.
@@ -1019,9 +1037,12 @@ impl LinuxSyscall {
             n::GETSID => Some(Self::Getsid),
             n::RT_SIGPENDING => Some(Self::RtSigpending),
             n::SIGALTSTACK => Some(Self::Sigaltstack),
+            n::STATFS => Some(Self::Statfs),
+            n::FSTATFS => Some(Self::Fstatfs),
             n::PRCTL => Some(Self::Prctl),
             n::ARCH_PRCTL => Some(Self::ArchPrctl),
             n::SETRLIMIT => Some(Self::Setrlimit),
+            n::CHROOT => Some(Self::Chroot),
             n::GETTID => Some(Self::Gettid),
             n::TKILL => Some(Self::Tkill),
             n::FUTEX => Some(Self::Futex),
@@ -1079,11 +1100,14 @@ impl LinuxSyscall {
             n::SYMLINKAT => Some(Self::SymlinkAt),
             n::LINKAT => Some(Self::LinkAt),
             n::RENAMEAT => Some(Self::RenameAt),
+            n::STATFS => Some(Self::Statfs),
+            n::FSTATFS => Some(Self::Fstatfs),
             n::TRUNCATE => Some(Self::Truncate),
             n::FTRUNCATE => Some(Self::Ftruncate),
             n::FACCESSAT => Some(Self::FaccessAt),
             n::CHDIR => Some(Self::Chdir),
             n::FCHDIR => Some(Self::Fchdir),
+            n::CHROOT => Some(Self::Chroot),
             n::OPENAT => Some(Self::OpenAt),
             n::CLOSE => Some(Self::Close),
             n::PIPE2 => Some(Self::Pipe2),

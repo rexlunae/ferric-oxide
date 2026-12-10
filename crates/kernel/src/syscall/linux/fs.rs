@@ -12,14 +12,14 @@ use ferric_linux_abi::{
     arch::{aarch64, x86_64, Arch},
     errno::LinuxErrno,
     fs::{
-        classify_dev_path, normalize_posix_path, redox_fpath_to_linux, route_linux_path, DevNode,
-        LinuxMountTarget,
+        classify_dev_path, fs_magic_for_scheme, normalize_posix_path, redox_fpath_to_linux,
+        route_linux_path, DevNode, LinuxMountTarget, LinuxStatfs,
     },
     types::{
         encode_linux_dirent64, linux_open_flags_to_redox, Statx, StatxTimestamp, AT_EACCESS,
         AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_OK, MREMAP_DONTUNMAP,
-        MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_PATH, O_RDONLY, O_TRUNC, R_OK,
-        STATX_BASIC_STATS, W_OK, X_OK,
+        MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_EXCL, O_PATH, O_RDONLY, O_TRUNC,
+        O_WRONLY, R_OK, STATX_BASIC_STATS, W_OK, X_OK,
     },
 };
 use syscall::{
@@ -248,22 +248,37 @@ fn split_explicit_scheme(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Maps a normalized absolute Linux path to `(scheme_name, rel_path, fallback_file_rel)`.
+///
+/// When `root_prefix` is non-empty (set via `chroot(2)` or sysroot namespace
+/// binding), root-filesystem lookups resolve inside `root_prefix` — supporting
+/// both directory prefixes (e.g. `"/var/linux-root"` or `"/tmp/sysroot"`) and
+/// explicit scheme roots (e.g. `"/scheme/ext4-linux"`) — while `/proc`, `/sys`,
+/// `/dev`, `/tmp`, and `/run` remain bind-shared across the system.
 fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Option<String>) {
     if let Some((scheme, rel)) = split_explicit_scheme(abs_path) {
         return (String::from(scheme), String::from(rel), None);
     }
 
-    let file_rel = |p: &str| -> String {
+    let root_route = |p: &str| -> (String, String, Option<String>) {
         let trimmed = p.trim_start_matches('/');
-        if root_prefix.is_empty() {
-            String::from(trimmed)
+        if root_prefix.is_empty() || root_prefix == "/" {
+            return (String::from("file"), String::from(trimmed), None);
+        }
+        let pref = root_prefix.trim_end_matches('/');
+        let joined = if trimmed.is_empty() {
+            String::from(pref)
         } else {
-            let pref = root_prefix.trim_matches('/');
-            if trimmed.is_empty() {
-                String::from(pref)
-            } else {
-                format!("{pref}/{trimmed}")
-            }
+            format!("{pref}/{trimmed}")
+        };
+        route_abs_to_scheme(&joined, "")
+    };
+
+    let fallback_file_rel = |p: &str| -> Option<String> {
+        let (scheme, rel, fb) = root_route(p);
+        if scheme == "file" {
+            Some(rel)
+        } else {
+            fb
         }
     };
 
@@ -272,41 +287,141 @@ fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Op
             Some(DevNode::Null) => (
                 String::from("null"),
                 String::new(),
-                Some(file_rel(abs_path)),
+                fallback_file_rel(abs_path),
             ),
             Some(DevNode::Zero) => (
                 String::from("zero"),
                 String::new(),
-                Some(file_rel(abs_path)),
+                fallback_file_rel(abs_path),
             ),
             Some(DevNode::Random) => (
                 String::from("rand"),
                 String::new(),
-                Some(file_rel(abs_path)),
+                fallback_file_rel(abs_path),
             ),
             _ => (
                 String::from("dev"),
                 String::from(rel),
-                Some(file_rel(abs_path)),
+                fallback_file_rel(abs_path),
             ),
         },
         LinuxMountTarget::Proc(rel) => (
             String::from("procfs"),
             String::from(rel),
-            Some(file_rel(abs_path)),
+            fallback_file_rel(abs_path),
         ),
         LinuxMountTarget::Sys(rel) => (
             String::from("sysfs"),
             String::from(rel),
-            Some(file_rel(abs_path)),
+            fallback_file_rel(abs_path),
         ),
         LinuxMountTarget::Tmpfs { mount, relative } => (
             String::from(mount),
             String::from(relative),
-            Some(file_rel(abs_path)),
+            fallback_file_rel(abs_path),
         ),
-        LinuxMountTarget::RootFs(_) => (String::from("file"), file_rel(abs_path), None),
+        LinuxMountTarget::RootFs(_) => root_route(abs_path),
     }
+}
+
+/// Converts a raw Redox `fpath` string into a Linux path visible inside
+/// `root_prefix` (stripping a chroot directory or `/scheme/<rootfs>` prefix so
+/// `getcwd(2)` and `/proc/self/cwd` stay rooted at `"/"`).
+fn fpath_to_linux_in_root(raw_fpath: &str, root_prefix: &str) -> String {
+    let trimmed = raw_fpath.trim_end_matches('\0');
+    let pref = root_prefix.trim_end_matches('/');
+    if !pref.is_empty() && pref != "/" {
+        if let Some((root_scheme, root_sub)) = split_explicit_scheme(pref) {
+            if let Some((f_scheme, f_rel)) = split_explicit_scheme(trimmed)
+                && f_scheme == root_scheme
+            {
+                let sub = root_sub.trim_matches('/');
+                let rel = f_rel.trim_matches('/');
+                if sub.is_empty() {
+                    return if rel.is_empty() {
+                        String::from("/")
+                    } else {
+                        format!("/{rel}")
+                    };
+                }
+                if rel == sub {
+                    return String::from("/");
+                }
+                if let Some(after) = rel.strip_prefix(sub).and_then(|s| s.strip_prefix('/')) {
+                    return format!("/{after}");
+                }
+            }
+        } else {
+            let outer = redox_fpath_to_linux(trimmed);
+            if outer == pref {
+                return String::from("/");
+            }
+            if let Some(after) = outer.strip_prefix(pref).and_then(|s| s.strip_prefix('/')) {
+                return format!("/{after}");
+            }
+            return outer;
+        }
+    }
+    redox_fpath_to_linux(trimmed)
+}
+
+/// Extracts the Redox scheme name from a raw `fpath` (such as
+/// `"/scheme/procfs/meminfo"` or `"ext4-linux:/etc/os-release"`).
+fn scheme_name_from_fpath(raw_fpath: &str) -> &str {
+    let trimmed = raw_fpath.trim_end_matches('\0');
+    if let Some((scheme, _)) = split_explicit_scheme(trimmed) {
+        return scheme;
+    }
+    if let Some((scheme, _)) = trimmed.split_once(':')
+        && !scheme.is_empty()
+        && !scheme.contains('/')
+    {
+        return scheme;
+    }
+    "file"
+}
+
+/// Recognizes process-self file descriptor alias paths (`/proc/self/fd/<n>`,
+/// `/proc/<own_pid>/fd/<n>`, `/dev/fd/<n>`, `/dev/stdin`, `/dev/stdout`,
+/// `/dev/stderr`) and returns the referenced lower file descriptor number.
+fn parse_own_fd_alias(abs_path: &str, own_pid: usize) -> Option<usize> {
+    match abs_path {
+        "/dev/stdin" => return Some(0),
+        "/dev/stdout" => return Some(1),
+        "/dev/stderr" => return Some(2),
+        _ => {}
+    }
+    if let Some(rest) = abs_path.strip_prefix("/dev/fd/")
+        && !rest.contains('/')
+    {
+        return rest.parse::<usize>().ok();
+    }
+    if let Some(rest) = abs_path.strip_prefix("/proc/self/fd/")
+        && !rest.contains('/')
+    {
+        return rest.parse::<usize>().ok();
+    }
+    if let Some(rest) = abs_path.strip_prefix("/proc/") {
+        let (pid_str, tail) = rest.split_once("/fd/")?;
+        if !tail.contains('/') && pid_str.parse::<usize>().ok() == Some(own_pid) {
+            return tail.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+/// Recognizes `/proc/self/<leaf>` or `/proc/<own_pid>/<leaf>` for a single
+/// leaf component (`"exe"` or `"cwd"`).
+fn is_own_proc_leaf(abs_path: &str, own_pid: usize, leaf: &str) -> bool {
+    if let Some(rest) = abs_path.strip_prefix("/proc/self/") {
+        return rest == leaf;
+    }
+    if let Some(rest) = abs_path.strip_prefix("/proc/")
+        && let Some((pid_str, tail)) = rest.split_once('/')
+    {
+        return tail == leaf && pid_str.parse::<usize>().ok() == Some(own_pid);
+    }
+    false
 }
 
 /// Reads the raw Redox `fpath` of an already-open description, preserving
@@ -377,12 +492,13 @@ fn strip_trailing_dir_markers(path: &str) -> &str {
 fn live_cwd_path(
     cwd_fd_opt: Option<FileHandle>,
     cached_cwd: &str,
+    root_prefix: &str,
     token: &mut CleanLockToken,
 ) -> LinuxResult<String> {
     if let Some(cwd_fd) = cwd_fd_opt
         && let Ok(cwd_desc) = file_description(cwd_fd, token)
     {
-        let live = raw_fpath_of(&cwd_desc, token).map(|s| redox_fpath_to_linux(&s));
+        let live = raw_fpath_of(&cwd_desc, token).map(|s| fpath_to_linux_in_root(&s, root_prefix));
         release_description(cwd_desc, token);
         return live;
     }
@@ -842,13 +958,75 @@ pub(super) fn linux_openat(
         files.reserve_lower_slot(0).map_err(map_err)?
     };
 
-    let mut desc_res = open_linux_description(
-        dirfd_raw,
-        &path,
-        tr.redox_flags,
-        tr.redox_fcntl_flags,
-        token,
-    );
+    // Fast path for opening process-self file descriptor aliases
+    // (`/proc/self/fd/<n>`, `/proc/<own_pid>/fd/<n>`, `/dev/fd/<n>`,
+    // `/dev/stdin`, `/dev/stdout`, `/dev/stderr`) so reopening pipes, sockets,
+    // or anonymous fds works without needing a backing filesystem path.
+    let mut desc_res = None;
+    if (flags_u32 & (O_CREAT | O_EXCL | O_TRUNC)) == 0
+        && (tr.redox_flags & (REDOX_O_NOFOLLOW | REDOX_O_SYMLINK)) == 0
+        && (dirfd_raw == AT_FDCWD || path.starts_with('/'))
+    {
+        let (own_pid, cached_cwd) = {
+            let cur_lock = context::current();
+            let g = cur_lock.read(token.token());
+            (g.pid, g.linux.cwd_path.clone())
+        };
+        let norm_abs = if path.starts_with('/') {
+            normalize_posix_path("/", &path)
+        } else {
+            normalize_posix_path(&cached_cwd, &path)
+        };
+        if let Some(target_fd) = parse_own_fd_alias(&norm_abs, own_pid) {
+            desc_res = Some(match super::lower_fd(target_fd) {
+                Ok(fh) => match file_description(fh, token) {
+                    Ok(existing) => {
+                        let dflags = existing.read(token.token()).flags as usize;
+                        let acc_ok = if (flags_u32 & O_PATH) != 0 {
+                            true
+                        } else {
+                            let req_acc = flags_u32 & O_ACCMODE;
+                            let have_acc = dflags & REDOX_O_ACCMODE;
+                            let want_read = req_acc != O_WRONLY;
+                            let want_write = req_acc != O_RDONLY;
+                            let have_read = have_acc != REDOX_O_WRONLY;
+                            let have_write = have_acc != REDOX_O_RDONLY;
+                            (!want_read || have_read) && (!want_write || have_write)
+                        };
+                        if !acc_ok {
+                            release_description(existing, token);
+                            Err(LinuxErrno::EACCES)
+                        } else if (tr.redox_flags & REDOX_O_DIRECTORY) != 0 {
+                            let is_dir = stat_from_description(&existing, token)
+                                .map(|st| (st.st_mode & MODE_TYPE) == MODE_DIR)
+                                .unwrap_or(false);
+                            if is_dir {
+                                Ok(existing)
+                            } else {
+                                release_description(existing, token);
+                                Err(LinuxErrno::ENOTDIR)
+                            }
+                        } else {
+                            Ok(existing)
+                        }
+                    }
+                    Err(_) => Err(LinuxErrno::ENOENT),
+                },
+                Err(_) => Err(LinuxErrno::ENOENT),
+            });
+        }
+    }
+
+    let mut desc_res = match desc_res {
+        Some(res) => res,
+        None => open_linux_description(
+            dirfd_raw,
+            &path,
+            tr.redox_flags,
+            tr.redox_fcntl_flags,
+            token,
+        ),
+    };
     // Linux allows opening directories with plain `O_RDONLY` (without
     // `O_DIRECTORY`), whereas Redox schemes such as `ramfs` return `EISDIR`
     // unless `O_DIRECTORY` is set. Retry once with `O_DIRECTORY` for pure
@@ -1169,8 +1347,8 @@ pub(super) fn linux_getcwd(buf_ptr: usize, size: usize, token: &mut CleanLockTok
     if size == 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
-    let cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, token)?;
+    let (_, cwd_fd_opt, cached_cwd, root_prefix, _) = current_ns_cwd(token);
+    let cwd = live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token)?;
     let needed = cwd.len().checked_add(1).ok_or(LinuxErrno::ENAMETOOLONG)?;
     if size < needed {
         return Err(LinuxErrno::ERANGE);
@@ -1245,12 +1423,12 @@ pub(super) fn linux_chdir(path_ptr: usize, token: &mut CleanLockToken) -> LinuxR
         release_description(desc, token);
         return Err(LinuxErrno::ENOTDIR);
     }
+    let (_, cwd_fd_opt, cached_cwd, root_prefix, _) = current_ns_cwd(token);
     let new_cwd = raw_fpath_of(&desc, token)
-        .map(|s| redox_fpath_to_linux(&s))
+        .map(|s| fpath_to_linux_in_root(&s, &root_prefix))
         .unwrap_or_else(|_| {
-            let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
             let old_cwd =
-                live_cwd_path(cwd_fd_opt, &cached_cwd, token).unwrap_or_else(|_| cached_cwd);
+                live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token).unwrap_or(cached_cwd);
             normalize_posix_path(&old_cwd, &path)
         });
     replace_cwd_upper_fd(desc, new_cwd, token)
@@ -1270,8 +1448,9 @@ pub(super) fn linux_fchdir(fd: FileHandle, token: &mut CleanLockToken) -> LinuxR
         release_description(desc, token);
         return Err(LinuxErrno::ENOTDIR);
     }
+    let root_prefix = context::current().read(token.token()).linux.root_prefix.clone();
     let new_cwd = raw_fpath_of(&desc, token)
-        .map(|s| redox_fpath_to_linux(&s))
+        .map(|s| fpath_to_linux_in_root(&s, &root_prefix))
         .unwrap_or_else(|_| String::from("/"));
 
     // Clone the description reference for the upper cwd_fd slot and release
@@ -1420,6 +1599,86 @@ pub(super) fn linux_readlinkat(
         return Err(LinuxErrno::EINVAL);
     }
     let path = read_user_cstr(path_ptr)?;
+
+    // In-kernel resolution for own-process `/proc/self/{exe,cwd,fd/<n>}` and
+    // `/proc/<own_pid>/{exe,cwd,fd/<n>}` so self-introspection reflects live
+    // Linux exec path, live chroot-relative cwd, and exact per-fd paths even
+    // for pipes or when `kernel.sys_proc` is disabled.
+    if dirfd_raw == AT_FDCWD || path.starts_with('/') {
+        let (own_pid, exec_path, cwd_fd_opt, cached_cwd, root_prefix) = {
+            let cur_lock = context::current();
+            let g = cur_lock.read(token.token());
+            (
+                g.pid,
+                g.linux.exec_path.clone(),
+                g.linux.cwd_fd,
+                g.linux.cwd_path.clone(),
+                g.linux.root_prefix.clone(),
+            )
+        };
+        let norm_abs = if path.starts_with('/') {
+            normalize_posix_path("/", &path)
+        } else {
+            normalize_posix_path(&cached_cwd, &path)
+        };
+
+        let synthetic = if is_own_proc_leaf(&norm_abs, own_pid, "exe") {
+            if !exec_path.is_empty() {
+                Some(Ok(exec_path))
+            } else {
+                #[cfg(feature = "sys_proc")]
+                {
+                    let img_path = AddrSpace::current().ok().and_then(|aspace| {
+                        aspace
+                            .acquire_read(token.downgrade())
+                            .images
+                            .first()
+                            .map(|img| img.path.clone())
+                    });
+                    img_path.map(|p| Ok(fpath_to_linux_in_root(&p, &root_prefix)))
+                }
+                #[cfg(not(feature = "sys_proc"))]
+                {
+                    None
+                }
+            }
+        } else if is_own_proc_leaf(&norm_abs, own_pid, "cwd") {
+            Some(live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token))
+        } else if (norm_abs.starts_with("/proc/self/fd/") || norm_abs.starts_with("/proc/"))
+            && let Some(target_fd) = parse_own_fd_alias(&norm_abs, own_pid)
+        {
+            Some(match super::lower_fd(target_fd) {
+                Ok(fh) => match file_description(fh, token) {
+                    Ok(fd_desc) => {
+                        let res = match raw_fpath_of(&fd_desc, token) {
+                            Ok(raw) => Ok(fpath_to_linux_in_root(&raw, &root_prefix)),
+                            Err(_) => {
+                                let num = fd_desc.read(token.token()).number;
+                                Ok(format!("anon_inode:[{num}]"))
+                            }
+                        };
+                        release_description(fd_desc, token);
+                        res
+                    }
+                    Err(_) => Err(LinuxErrno::ENOENT),
+                },
+                Err(_) => Err(LinuxErrno::ENOENT),
+            })
+        } else {
+            None
+        };
+
+        if let Some(target_res) = synthetic {
+            let target = target_res?;
+            let bytes = target.as_bytes();
+            let copy_n = bytes.len().min(bufsiz);
+            let dst = UserSlice::wo(buf_ptr, copy_n).map_err(map_err)?;
+            let src = bytes.get(..copy_n).ok_or(LinuxErrno::EINVAL)?;
+            dst.copy_from_slice(src).map_err(map_err)?;
+            return Ok(copy_n);
+        }
+    }
+
     // Do not combine `O_NOFOLLOW` with `O_SYMLINK` here: `redoxfs` treats
     // `O_NOFOLLOW` without `O_STAT` on a symlink as `ELOOP`, whereas
     // `O_SYMLINK | O_RDONLY` opens the symlink itself.
@@ -1897,4 +2156,137 @@ pub(super) fn linux_mremap(
         token,
     )
     .map_err(map_err)
+}
+
+/// Populates a Linux `struct statfs` from an already-open description.
+fn statfs_from_description(
+    desc: &Arc<LockedFileDescription>,
+    buf_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let (scheme, number) = {
+        let d = desc.read(token.token());
+        (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
+    };
+    let vfs = scheme
+        .fstatvfs_kernel(number, token)
+        .unwrap_or(syscall::data::StatVfs {
+            f_bsize: PAGE_SIZE as u32,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+        });
+    let raw_fpath = raw_fpath_of(desc, token).unwrap_or_default();
+    let scheme_name = scheme_name_from_fpath(&raw_fpath);
+    let bsize = if vfs.f_bsize == 0 {
+        PAGE_SIZE as i64
+    } else {
+        i64::from(vfs.f_bsize)
+    };
+    let stfs = LinuxStatfs {
+        f_type: fs_magic_for_scheme(scheme_name),
+        f_bsize: bsize,
+        f_blocks: vfs.f_blocks,
+        f_bfree: vfs.f_bfree,
+        f_bavail: vfs.f_bavail,
+        f_files: 0,
+        f_ffree: 0,
+        f_fsid: [0, 0],
+        f_namelen: 255,
+        f_frsize: bsize,
+        f_flags: 0,
+        f_spare: [0; 4],
+    };
+    let bytes = stfs.to_bytes();
+    let dst = UserSlice::wo(buf_ptr, bytes.len()).map_err(map_err)?;
+    dst.copy_from_slice(&bytes).map_err(map_err)?;
+    Ok(0)
+}
+
+/// Linux `statfs(2)`.
+pub(super) fn linux_statfs(
+    path_ptr: usize,
+    buf_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let path = read_user_cstr(path_ptr)?;
+    let desc = open_linux_description(AT_FDCWD, &path, REDOX_O_STAT, 0, token)?;
+    let res = statfs_from_description(&desc, buf_ptr, token);
+    release_description(desc, token);
+    res
+}
+
+/// Linux `fstatfs(2)`.
+pub(super) fn linux_fstatfs(
+    fd: FileHandle,
+    buf_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let desc = file_description(fd, token).map_err(map_err)?;
+    let res = statfs_from_description(&desc, buf_ptr, token);
+    release_description(desc, token);
+    res
+}
+
+/// Linux `chroot(2)`.
+///
+/// Requires `euid == 0` (`EPERM` otherwise). Supports both host directory paths
+/// (e.g. `"/tmp/sysroot"`) and explicit Redox scheme roots (e.g.
+/// `"/scheme/ext4-linux"` for mounting an ext4 Linux rootfs) while keeping
+/// `/proc`, `/sys`, `/dev`, `/tmp`, and `/run` bind-shared across the system.
+pub(super) fn linux_chroot(path_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    let euid = context::current().read(token.token()).euid;
+    if euid != 0 {
+        return Err(LinuxErrno::EPERM);
+    }
+    let path = read_user_cstr(path_ptr)?;
+    let desc = open_linux_description(AT_FDCWD, &path, REDOX_O_STAT | REDOX_O_DIRECTORY, 0, token)?;
+    let st = match stat_from_description(&desc, token) {
+        Ok(s) => s,
+        Err(err) => {
+            release_description(desc, token);
+            return Err(err);
+        }
+    };
+    if (st.st_mode & MODE_TYPE) != MODE_DIR {
+        release_description(desc, token);
+        return Err(LinuxErrno::ENOTDIR);
+    }
+    let raw_fpath = raw_fpath_of(&desc, token);
+    release_description(desc, token);
+
+    let new_root = if split_explicit_scheme(&path).is_some() {
+        String::from(path.trim_end_matches('/'))
+    } else if let Ok(raw) = raw_fpath {
+        let trimmed = raw.trim_end_matches('\0').trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("/scheme/file") {
+            let norm = if rest.is_empty() { "/" } else { rest };
+            normalize_posix_path("/", norm)
+        } else if trimmed.starts_with("/scheme/") {
+            String::from(trimmed)
+        } else {
+            redox_fpath_to_linux(trimmed)
+        }
+    } else {
+        let (_, cwd_fd_opt, cached_cwd, root_prefix, _) = current_ns_cwd(token);
+        let cur =
+            live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token).unwrap_or(cached_cwd);
+        let rel = normalize_posix_path(&cur, &path);
+        if root_prefix.is_empty() || root_prefix == "/" {
+            rel
+        } else {
+            format!(
+                "{}/{}",
+                root_prefix.trim_end_matches('/'),
+                rel.trim_start_matches('/')
+            )
+        }
+    };
+
+    context::current().write(token.token()).linux.root_prefix = if new_root == "/" {
+        String::new()
+    } else {
+        new_root
+    };
+    Ok(0)
 }

@@ -1,0 +1,7 @@
+[unit]
+description = "Linux ABI /proc filesystem daemon (/scheme/procfs)"
+
+[service]
+cmd = "procfsd"
+args = ["procfs"]
+type = "notify"

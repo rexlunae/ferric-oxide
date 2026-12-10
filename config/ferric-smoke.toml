@@ -87,6 +87,9 @@ ferric-iobench = "source"
 # Opens a queue socket on e1000d and exchanges ARP and ICMP with QEMU's gateway through its
 # own rings, in copy mode (drivers.net_bypass and kernel.regbuf, which CI turns on).
 ferric-netq-test = "source"
+# Linux ABI virtual filesystem daemons (procfsd, sysfsd, devfsd) serving
+# /scheme/procfs (/proc), /scheme/sysfs (/sys), and /scheme/dev (/dev).
+ferric-linuxfs = "source"
 # Executes a freestanding static Linux ELF64 binary through the Tier 1 Linux ABI
 # (kernel.linux_abi, which CI turns on); skips cleanly with ENOEXEC otherwise.
 ferric-linux-abi-test = "source"
@@ -99,6 +102,9 @@ path = "/usr/lib/init.d/30_console"
 data = """
 requires_weak 10_net.target
 requires_weak 05_fox-adopt.service
+requires_weak 05_procfsd.service
+requires_weak 05_sysfsd.service
+requires_weak 05_devfsd.service
 ion /usr/lib/ferric-smoke.ion
 """
 

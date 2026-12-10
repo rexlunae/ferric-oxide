@@ -2529,6 +2529,37 @@ impl KernelScheme for UserScheme {
     }
 
     #[cfg(feature = "linux_abi")]
+    fn fstatvfs_kernel(
+        &self,
+        file: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<syscall::data::StatVfs> {
+        let mut st = syscall::data::StatVfs::default();
+        let st_len = size_of::<syscall::data::StatVfs>();
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(st_len, token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Fstatvfs,
+            [file, address.base(), address.len()],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(_) => {
+                address.release_copy_to(&mut st, st_len, token)?;
+                Ok(st)
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
     fn fpath_kernel(
         &self,
         file: usize,

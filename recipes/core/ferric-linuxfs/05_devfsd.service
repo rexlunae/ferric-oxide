@@ -1,0 +1,7 @@
+[unit]
+description = "Linux ABI /dev filesystem daemon (/scheme/dev)"
+
+[service]
+cmd = "devfsd"
+args = ["dev"]
+type = "notify"

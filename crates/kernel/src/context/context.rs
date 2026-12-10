@@ -345,6 +345,8 @@ pub struct LinuxContextState {
     /// Optional root filesystem prefix for Linux sysroot/ext4 namespace isolation
     /// (empty for unified POSIX `/`).
     pub root_prefix: alloc::string::String,
+    /// Full POSIX executable path set by Linux `execve(2)` for `/proc/self/exe`.
+    pub exec_path: alloc::string::String,
     /// Unique Linux thread ID (`0` on the main thread, meaning `gettid()`
     /// returns `Context::pid`; non-zero on `CLONE_THREAD` worker threads).
     pub tid: usize,
@@ -393,6 +395,7 @@ impl LinuxContextState {
             proc_fd: None,
             cwd_path: alloc::string::String::new(),
             root_prefix: alloc::string::String::new(),
+            exec_path: alloc::string::String::new(),
             tid: 0,
             sigactions: None,
             shared_pending: None,
@@ -427,6 +430,7 @@ impl LinuxContextState {
             proc_fd: exec.proc_fd,
             cwd_path: exec.cwd_path,
             root_prefix: alloc::string::String::new(),
+            exec_path: alloc::string::String::new(),
             tid: 0,
             sigactions: None,
             shared_pending: Some(Arc::new(RwLock::new(LinuxSharedPending::new()))),

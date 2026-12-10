@@ -56,8 +56,11 @@
 #define NR_GETSID 124
 #define NR_RT_SIGPENDING 127
 #define NR_SIGALTSTACK 131
+#define NR_STATFS 137
+#define NR_FSTATFS 138
 #define NR_PRCTL 157
 #define NR_ARCH_PRCTL 158
+#define NR_CHROOT 161
 #define NR_GETTID 186
 #define NR_FUTEX 202
 #define NR_GETDENTS64 217
@@ -69,6 +72,7 @@
 #define NR_MKDIRAT 258
 #define NR_NEWFSTATAT 262
 #define NR_UNLINKAT 263
+#define NR_READLINKAT 267
 #define NR_FACCESSAT 269
 #define NR_SET_ROBUST_LIST 273
 #define NR_GET_ROBUST_LIST 274
@@ -123,10 +127,13 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_IOCTL 29
 #define NR_MKDIRAT 34
 #define NR_UNLINKAT 35
+#define NR_STATFS 43
+#define NR_FSTATFS 44
 #define NR_FTRUNCATE 46
 #define NR_FACCESSAT 48
 #define NR_CHDIR 49
 #define NR_FCHDIR 50
+#define NR_CHROOT 51
 #define NR_OPENAT 56
 #define NR_CLOSE 57
 #define NR_PIPE2 59
@@ -138,6 +145,7 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_WRITEV 66
 #define NR_PREAD64 67
 #define NR_PWRITE64 68
+#define NR_READLINKAT 78
 #define NR_NEWFSTATAT 79
 #define NR_FSTAT 80
 #define NR_FSYNC 82
@@ -240,6 +248,50 @@ struct linux_statx_timestamp {
     uint32_t tv_nsec;
     int32_t _reserved;
 };
+
+struct linux_statfs {
+    int64_t f_type;
+    int64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t f_fsid[2];
+    int64_t f_namelen;
+    int64_t f_frsize;
+    int64_t f_flags;
+    int64_t f_spare[4];
+};
+
+static int cstrcontains(const char *hay, const char *needle) {
+    if (!needle[0]) {
+        return 1;
+    }
+    for (size_t i = 0; hay[i]; i++) {
+        size_t j = 0;
+        while (needle[j] && hay[i + j] == needle[j]) {
+            j++;
+        }
+        if (!needle[j]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static long read_text_file(const char *path, char *buf, size_t cap) {
+    long fd = sys4(NR_OPENAT, -100, (long)path, 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (fd < 0) {
+        return fd;
+    }
+    long n = sys3(NR_READ, fd, (long)buf, (long)(cap - 1));
+    (void)sys1(NR_CLOSE, fd);
+    if (n >= 0) {
+        buf[n] = '\0';
+    }
+    return n;
+}
 
 struct linux_statx {
     uint32_t stx_mask;
@@ -1643,6 +1695,262 @@ void guest_main(uintptr_t *sp) {
     }
     (void)sys1(NR_CLOSE, 7);
     (void)sys1(NR_CLOSE, 8);
+
+    /* --- Phase L3: /proc (procfsd), /sys (sysfsd), /dev (devfsd), statfs, chroot, PT_INTERP --- */
+    char l3buf[4096];
+    if (read_text_file("/proc/meminfo", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "MemTotal:") || !cstrcontains(l3buf, "MemFree:")) {
+        fail(190, "read /proc/meminfo failed or malformed");
+    }
+    if (read_text_file("/proc/cpuinfo", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "processor")) {
+        fail(191, "read /proc/cpuinfo failed or malformed");
+    }
+    if (read_text_file("/proc/uptime", l3buf, sizeof(l3buf)) <= 0) {
+        fail(192, "read /proc/uptime failed");
+    }
+    if (read_text_file("/proc/version", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "Linux version 6.12.0-ferric")) {
+        fail(193, "read /proc/version failed or malformed");
+    }
+    if (read_text_file("/proc/mounts", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "proc /proc proc")) {
+        fail(194, "read /proc/mounts failed or malformed");
+    }
+    if (read_text_file("/proc/stat", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "ctxt ")) {
+        fail(195, "read /proc/stat failed or malformed");
+    }
+
+    /* /proc/self symlink, /proc/self/{status,maps,exe,cwd,fd} */
+    char linkbuf[256];
+    long rlen = sys4(NR_READLINKAT, -100, (long)"/proc/self", (long)linkbuf, sizeof(linkbuf) - 1);
+    if (rlen <= 0) {
+        fail(196, "readlinkat /proc/self failed");
+    }
+    linkbuf[rlen] = '\0';
+    if (read_text_file("/proc/self/status", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "Tgid:\t")) {
+        fail(197, "read /proc/self/status failed or malformed");
+    }
+    if (read_text_file("/proc/self/maps", l3buf, sizeof(l3buf)) <= 0 ||
+        !cstrcontains(l3buf, "-")) {
+        fail(198, "read /proc/self/maps failed or malformed");
+    }
+    rlen = sys4(NR_READLINKAT, -100, (long)"/proc/self/exe", (long)linkbuf, sizeof(linkbuf) - 1);
+    if (rlen <= 0) {
+        fail(199, "readlinkat /proc/self/exe failed");
+    }
+    linkbuf[rlen] = '\0';
+    if (!cstrcontains(linkbuf, "ferric-linux-abi-guest")) {
+        fail(200, "readlinkat /proc/self/exe did not contain guest name");
+    }
+    rlen = sys4(NR_READLINKAT, -100, (long)"/proc/self/cwd", (long)linkbuf, sizeof(linkbuf) - 1);
+    if (rlen <= 0) {
+        fail(201, "readlinkat /proc/self/cwd failed");
+    }
+    linkbuf[rlen] = '\0';
+    if (linkbuf[0] != '/') {
+        fail(202, "readlinkat /proc/self/cwd was not absolute");
+    }
+
+    /* Reopen a pipe via /proc/self/fd/<n> */
+    int pfd_l3[2] = {-1, -1};
+    if (sys2(NR_PIPE2, (long)pfd_l3, 02000000 /* O_CLOEXEC */) != 0) {
+        fail(203, "pipe2 for /proc/self/fd test failed");
+    }
+    if (sys3(NR_WRITE, pfd_l3[1], (long)"pfd", 3) != 3) {
+        fail(204, "write to /proc/self/fd pipe failed");
+    }
+    char pfd_path[64];
+    {
+        const char *pfx = "/proc/self/fd/";
+        size_t pos = 0;
+        while (pfx[pos]) {
+            pfd_path[pos] = pfx[pos];
+            pos++;
+        }
+        int v = pfd_l3[0];
+        char digits[16];
+        size_t d = 0;
+        if (v == 0) {
+            digits[d++] = '0';
+        } else {
+            while (v > 0 && d < sizeof(digits)) {
+                digits[d++] = (char)('0' + (v % 10));
+                v /= 10;
+            }
+        }
+        while (d > 0) {
+            pfd_path[pos++] = digits[--d];
+        }
+        pfd_path[pos] = '\0';
+    }
+    long reopened_fd = sys4(NR_OPENAT, -100, (long)pfd_path, 02000000 /* O_RDONLY|O_CLOEXEC */, 0);
+    if (reopened_fd < 0) {
+        fail(205, "openat /proc/self/fd/<pipe> failed");
+    }
+    char pfd_read[8] = {0};
+    if (sys3(NR_READ, reopened_fd, (long)pfd_read, 3) != 3 || !cstreq(pfd_read, "pfd")) {
+        fail(206, "read from reopened /proc/self/fd/<pipe> mismatch");
+    }
+    (void)sys1(NR_CLOSE, reopened_fd);
+    (void)sys1(NR_CLOSE, pfd_l3[0]);
+    (void)sys1(NR_CLOSE, pfd_l3[1]);
+
+    /* /sys (sysfsd) CPU topology, PCI bus, DRM/input classes */
+    if (read_text_file("/sys/devices/system/cpu/online", l3buf, sizeof(l3buf)) <= 0 ||
+        l3buf[0] != '0') {
+        fail(207, "read /sys/devices/system/cpu/online failed");
+    }
+    if (read_text_file("/sys/devices/system/cpu/cpu0/online", l3buf, sizeof(l3buf)) <= 0 ||
+        l3buf[0] != '1') {
+        fail(208, "read /sys/devices/system/cpu/cpu0/online failed");
+    }
+    long pci_fd = sys4(NR_OPENAT, -100, (long)"/sys/bus/pci/devices", LINUX_O_DIRECTORY | 02000000, 0);
+    if (pci_fd < 0) {
+        fail(209, "openat /sys/bus/pci/devices failed");
+    }
+    if (sys3(NR_GETDENTS64, pci_fd, (long)l3buf, 512) < 0) {
+        fail(210, "getdents64 /sys/bus/pci/devices failed");
+    }
+    (void)sys1(NR_CLOSE, pci_fd);
+    long drm_dir = sys4(NR_OPENAT, -100, (long)"/sys/class/drm", LINUX_O_DIRECTORY | 02000000, 0);
+    if (drm_dir < 0) {
+        fail(211, "openat /sys/class/drm failed");
+    }
+    (void)sys1(NR_CLOSE, drm_dir);
+
+    /* /dev (devfsd): /dev/full, /dev/shm create/write/truncate/unlink, /dev listing */
+    long dev_dir = sys4(NR_OPENAT, -100, (long)"/dev", LINUX_O_DIRECTORY | 02000000, 0);
+    if (dev_dir < 0 || sys3(NR_GETDENTS64, dev_dir, (long)l3buf, 1024) <= 0) {
+        fail(212, "openat/getdents64 /dev failed");
+    }
+    (void)sys1(NR_CLOSE, dev_dir);
+
+    long full_fd = sys4(NR_OPENAT, -100, (long)"/dev/full", 2 | 02000000 /* O_RDWR|O_CLOEXEC */, 0);
+    if (full_fd < 0) {
+        fail(213, "openat /dev/full failed");
+    }
+    uint8_t full_rd[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    if (sys3(NR_READ, full_fd, (long)full_rd, 8) != 8 || full_rd[0] != 0 || full_rd[7] != 0) {
+        fail(214, "read /dev/full did not return zero bytes");
+    }
+    if (sys3(NR_WRITE, full_fd, (long)"x", 1) != -28 /* -ENOSPC */) {
+        fail(215, "write /dev/full did not return -ENOSPC");
+    }
+    (void)sys1(NR_CLOSE, full_fd);
+
+    (void)sys3(NR_UNLINKAT, -100, (long)"/dev/shm/ferric-l3-shm", 0);
+    long shm_fd = sys4(
+        NR_OPENAT,
+        -100,
+        (long)"/dev/shm/ferric-l3-shm",
+        2 | 0100 | 0200 | 02000000 /* O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC */,
+        0600
+    );
+    if (shm_fd < 0) {
+        fail(216, "openat /dev/shm/ferric-l3-shm failed");
+    }
+    if (sys3(NR_WRITE, shm_fd, (long)"shm-ok", 6) != 6) {
+        fail(217, "write /dev/shm/ferric-l3-shm failed");
+    }
+    char shm_rb[8] = {0};
+    if (sys4(NR_PREAD64, shm_fd, (long)shm_rb, 6, 0) != 6 || !cstreq(shm_rb, "shm-ok")) {
+        fail(218, "pread64 /dev/shm/ferric-l3-shm mismatch");
+    }
+    if (sys2(NR_FTRUNCATE, shm_fd, 3) != 0) {
+        fail(219, "ftruncate /dev/shm/ferric-l3-shm failed");
+    }
+    (void)sys1(NR_CLOSE, shm_fd);
+    if (sys3(NR_UNLINKAT, -100, (long)"/dev/shm/ferric-l3-shm", 0) != 0) {
+        fail(220, "unlinkat /dev/shm/ferric-l3-shm failed");
+    }
+
+    /* statfs(2) and fstatfs(2) filesystem magic checks */
+    struct linux_statfs stfs;
+    if (sys2(NR_STATFS, (long)"/proc", (long)&stfs) != 0 || stfs.f_type != 0x9fa0) {
+        fail(221, "statfs /proc did not report PROC_SUPER_MAGIC");
+    }
+    if (sys2(NR_STATFS, (long)"/sys", (long)&stfs) != 0 || stfs.f_type != 0x62656572) {
+        fail(222, "statfs /sys did not report SYSFS_MAGIC");
+    }
+    if (sys2(NR_STATFS, (long)"/dev", (long)&stfs) != 0 || stfs.f_type != 0x01021994) {
+        fail(223, "statfs /dev did not report TMPFS_MAGIC");
+    }
+
+    /* chroot(2) sysroot isolation while keeping /proc, /sys, /dev bind-shared */
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root/etc/hello.txt", 0);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root/etc", 0x200);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root", 0x200);
+    if (sys3(NR_MKDIRAT, -100, (long)"/tmp/ferric-l3-root", 0755) != 0 ||
+        sys3(NR_MKDIRAT, -100, (long)"/tmp/ferric-l3-root/etc", 0755) != 0) {
+        fail(224, "mkdirat /tmp/ferric-l3-root failed");
+    }
+    long ch_f = sys4(
+        NR_OPENAT,
+        -100,
+        (long)"/tmp/ferric-l3-root/etc/hello.txt",
+        2 | 0100 | 01000 | 02000000,
+        0644
+    );
+    if (ch_f < 0 || sys3(NR_WRITE, ch_f, (long)"inside-chroot", 13) != 13) {
+        fail(225, "create /tmp/ferric-l3-root/etc/hello.txt failed");
+    }
+    (void)sys1(NR_CLOSE, ch_f);
+
+    long ch_pid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    if (ch_pid < 0) {
+        fail(226, "fork for chroot test failed");
+    }
+    if (ch_pid == 0) {
+        if (sys1(NR_CHROOT, (long)"/tmp/ferric-l3-root") != 0) {
+            sys1(NR_EXIT_GROUP, 61);
+        }
+        if (sys1(NR_CHDIR, (long)"/") != 0) {
+            sys1(NR_EXIT_GROUP, 62);
+        }
+        char ch_cwd[64] = {0};
+        if (sys2(NR_GETCWD, (long)ch_cwd, sizeof(ch_cwd)) <= 0 || !cstreq(ch_cwd, "/")) {
+            sys1(NR_EXIT_GROUP, 63);
+        }
+        char ch_rb[64] = {0};
+        if (read_text_file("/etc/hello.txt", ch_rb, sizeof(ch_rb)) != 13 ||
+            !cstreq(ch_rb, "inside-chroot")) {
+            sys1(NR_EXIT_GROUP, 64);
+        }
+        /* Bind-shared ABI filesystems remain accessible inside chroot */
+        char ch_proc[128] = {0};
+        if (read_text_file("/proc/version", ch_proc, sizeof(ch_proc)) <= 0 ||
+            !cstrcontains(ch_proc, "Linux version 6.12.0-ferric")) {
+            sys1(NR_EXIT_GROUP, 65);
+        }
+        if (read_text_file("/sys/devices/system/cpu/online", ch_proc, sizeof(ch_proc)) <= 0) {
+            sys1(NR_EXIT_GROUP, 66);
+        }
+        sys1(NR_EXIT_GROUP, 0);
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, ch_pid, (long)&wstatus, 0, 0);
+    if (wpid != ch_pid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 0) {
+        fail(227, "chroot child test failed");
+    }
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root/etc/hello.txt", 0);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root/etc", 0x200);
+    (void)sys3(NR_UNLINKAT, -100, (long)"/tmp/ferric-l3-root", 0x200);
+
+    /* Dynamic PT_INTERP ELF64 execution via /usr/lib/ferric-linux-abi-interp */
+    char *dyn_argv[2] = {"/usr/lib/ferric-linux-abi-dyn", NULL};
+    char *dyn_envp[1] = {NULL};
+    long dpid = vfork_exec_child("/usr/lib/ferric-linux-abi-dyn", dyn_argv, dyn_envp);
+    if (dpid <= 0) {
+        fail(228, "vfork_exec_child for PT_INTERP dyn binary failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, dpid, (long)&wstatus, 0, 0);
+    if (wpid != dpid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 88) {
+        fail(229, "PT_INTERP dynamic ELF64 execution did not return exit code 88");
+    }
 
     /* Unknown syscall must return -ENOSYS (-38) */
     if (sys1(9999, 0) != -38) {
