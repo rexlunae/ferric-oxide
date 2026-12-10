@@ -145,7 +145,15 @@ pub(super) fn linux_rt_sigpending(
     if sigsetsize != 8 {
         return Err(LinuxErrno::EINVAL);
     }
-    let pending = context::current().read(token.token()).linux.sigpending;
+    let (thr_pending, sigactions) = {
+        let cur = context::current();
+        let g = cur.read(token.token());
+        (g.linux.sigpending, g.linux.sigactions.clone())
+    };
+    let shared_pending = sigactions
+        .as_ref()
+        .map_or(0, |tbl| tbl.read(token.token()).shared_pending);
+    let pending = thr_pending | shared_pending;
     let dst = UserSlice::wo(set_ptr, 8).map_err(map_err)?;
     dst.copy_from_slice(&pending.to_ne_bytes())
         .map_err(map_err)?;
@@ -243,17 +251,118 @@ fn kill_linux_thread_group(
             let mut g = member.write(token.token());
             g.being_sigkilled = true;
             g.linux.exit_status = Some(sigkill_status);
+            if matches!(
+                g.status,
+                crate::context::Status::HardBlocked {
+                    reason: crate::context::context::HardBlockedReason::Stopped,
+                }
+            ) {
+                g.status = crate::context::Status::Runnable;
+            }
             g.unblock_no_ipi();
             g.cpu_id
         };
         crate::context::wakeup_context(member, cpu, &mut token.downgrade());
     }
-    let cur = context::current();
-    if cur.read(token.token()).pid == target_pid {
+    let is_self = { context::current().read(token.token()).pid == target_pid };
+    drop(group);
+    if is_self {
         super::proc::terminate_process_group(sigkill_status as u16, token);
         exit_this_context(None, token);
     }
     Ok(0)
+}
+
+/// Ensures a target Linux thread group has a shared [`LinuxSignalTable`] and
+/// queues a process-directed signal into `shared_pending`, waking an unblocked
+/// thread in `target_pid` if one exists.
+fn queue_process_signal_inner(
+    target_pid: usize,
+    signum: u32,
+    bit: u64,
+    sender_pid: i32,
+    token: &mut CleanLockToken,
+) -> bool {
+    let mut members = Vec::new();
+    {
+        let mut l1 = token.token();
+        let mut contexts_guard = context::contexts(l1.downgrade());
+        let (contexts, mut l2) = contexts_guard.token_split();
+        for ctx_ref in contexts.iter() {
+            let ctx_arc = &ctx_ref.0;
+            let guard = ctx_arc.read(l2.token());
+            if guard.abi == Abi::Linux && !guard.status.is_dead() && guard.pid == target_pid {
+                members.push(Arc::clone(ctx_arc));
+            }
+        }
+    }
+    if members.is_empty() {
+        return false;
+    }
+
+    // Find an existing shared signal table among live members, or create and
+    // attach one if none exists yet.
+    let mut table_opt = None;
+    for member in &members {
+        let g = member.read(token.token());
+        if let Some(ref tbl) = g.linux.sigactions {
+            table_opt = Some(Arc::clone(tbl));
+            break;
+        }
+    }
+    let tbl = table_opt.unwrap_or_else(|| {
+        let fresh = Arc::new(RwLock::new(LinuxSignalTable::new()));
+        for member in &members {
+            let mut g = member.write(token.token());
+            if g.linux.sigactions.is_none() {
+                g.linux.sigactions = Some(Arc::clone(&fresh));
+            }
+        }
+        fresh
+    });
+
+    {
+        let mut tg = tbl.write(token.token());
+        if signum == sig::SIGCONT {
+            let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
+                | sig_bit(sig::SIGTSTP).unwrap_or(0)
+                | sig_bit(sig::SIGTTIN).unwrap_or(0)
+                | sig_bit(sig::SIGTTOU).unwrap_or(0);
+            tg.shared_pending &= !stop_mask;
+        }
+        tg.shared_pending |= bit;
+        let idx = (signum as usize).saturating_sub(1);
+        if let Some(slot) = tg.shared_pending_pid.get_mut(idx) {
+            *slot = sender_pid;
+        }
+    }
+
+    // Wake an eligible thread that does not block `signum` (and clear any
+    // thread-local pending stop signals on SIGCONT).
+    let mut woke = false;
+    for member in &members {
+        let wake_cpu = {
+            let mut g = member.write(token.token());
+            if signum == sig::SIGCONT {
+                let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
+                    | sig_bit(sig::SIGTSTP).unwrap_or(0)
+                    | sig_bit(sig::SIGTTIN).unwrap_or(0)
+                    | sig_bit(sig::SIGTTOU).unwrap_or(0);
+                g.linux.sigpending &= !stop_mask;
+            }
+            if !woke && (g.linux.sigmask & bit) == 0 {
+                g.unblock_no_ipi();
+                Some(g.cpu_id)
+            } else {
+                None
+            }
+        };
+        if let Some(cpu) = wake_cpu {
+            crate::context::wakeup_context(member, cpu, &mut token.downgrade());
+            woke = true;
+        }
+    }
+    true
 }
 
 /// Queues `signum` on a target Linux context (from an already-authorized
@@ -262,6 +371,7 @@ pub fn queue_signal_from_procmgr(
     target: &Arc<context::ContextLock>,
     signum: u32,
     sender_pid: i32,
+    thread_directed: bool,
     token: &mut CleanLockToken,
 ) -> crate::syscall::error::Result<()> {
     let Some(bit) = sig_bit(signum) else {
@@ -269,6 +379,23 @@ pub fn queue_signal_from_procmgr(
             crate::syscall::error::EINVAL,
         ));
     };
+    let target_pid = {
+        let guard = target.read(token.token());
+        if guard.abi != Abi::Linux || guard.status.is_dead() {
+            return Err(crate::syscall::error::Error::new(
+                crate::syscall::error::ESRCH,
+            ));
+        }
+        guard.pid
+    };
+    if !thread_directed {
+        if queue_process_signal_inner(target_pid, signum, bit, sender_pid, token) {
+            return Ok(());
+        }
+        return Err(crate::syscall::error::Error::new(
+            crate::syscall::error::ESRCH,
+        ));
+    }
     let mut guard = target.write(token.token());
     if guard.abi != Abi::Linux || guard.status.is_dead() {
         return Err(crate::syscall::error::Error::new(
@@ -299,13 +426,14 @@ pub fn queue_signal_from_procmgr(
     Ok(())
 }
 
-/// Queues `signum` on a target Linux context and unblocks it if interruptibly
-/// waiting.
+/// Queues `signum` on a target Linux context (or its thread group when
+/// `thread_directed == false`) and unblocks an eligible thread.
 fn queue_signal_on_context(
     target: &Arc<context::ContextLock>,
     signum: u32,
     sender_pid: i32,
     sender_euid: u32,
+    thread_directed: bool,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let target_pid = {
@@ -326,6 +454,27 @@ fn queue_signal_on_context(
     };
     if signum == sig::SIGKILL {
         return kill_linux_thread_group(target_pid, sender_euid, token);
+    }
+    if signum == sig::SIGCONT {
+        // Apply process-wide resume and `wait4(WCONTINUED)` notification via
+        // `procmgr`, even when `SIGCONT` was sent via `tgkill`/`tkill`.
+        let mut empty = [];
+        let _ = call_procmgr(
+            &mut empty,
+            CallFlags::empty(),
+            &[PROC_CALL_KILL, target_pid as u64, u64::from(sig::SIGCONT)],
+            token,
+        );
+        if !thread_directed {
+            return Ok(0);
+        }
+    }
+    if !thread_directed {
+        return if queue_process_signal_inner(target_pid, signum, bit, sender_pid, token) {
+            Ok(0)
+        } else {
+            Err(LinuxErrno::ESRCH)
+        };
     }
     let mut guard = target.write(token.token());
     guard.linux.sigpending |= bit;
@@ -405,11 +554,19 @@ pub(super) fn linux_kill(pid_raw: i32, sig_raw: i32, token: &mut CleanLockToken)
                 signum,
                 caller_pid as i32,
                 caller_euid,
+                false,
                 token,
             );
         }
         if let Some(target) = find_linux_context(target_pid, None, token) {
-            return queue_signal_on_context(&target, signum, caller_pid as i32, caller_euid, token);
+            return queue_signal_on_context(
+                &target,
+                signum,
+                caller_pid as i32,
+                caller_euid,
+                false,
+                token,
+            );
         }
     }
 
@@ -455,7 +612,7 @@ pub(super) fn linux_tgkill(
     };
     let target = find_linux_context(tgid_raw as usize, Some(tid_raw as usize), token)
         .ok_or(LinuxErrno::ESRCH)?;
-    queue_signal_on_context(&target, signum, caller_pid as i32, caller_euid, token)
+    queue_signal_on_context(&target, signum, caller_pid as i32, caller_euid, true, token)
 }
 
 /// Linux `tkill(2)`.
@@ -473,7 +630,7 @@ pub(super) fn linux_tkill(tid_raw: i32, sig_raw: i32, token: &mut CleanLockToken
         (g.pid, g.euid)
     };
     let target = find_linux_context(0, Some(tid_raw as usize), token).ok_or(LinuxErrno::ESRCH)?;
-    queue_signal_on_context(&target, signum, caller_pid as i32, caller_euid, token)
+    queue_signal_on_context(&target, signum, caller_pid as i32, caller_euid, true, token)
 }
 
 /// Delivers any pending unblocked Linux signal for the current context (no-op
@@ -483,33 +640,47 @@ pub fn deliver_pending_signal(token: &mut CleanLockToken) {
         let next_sig = {
             let ctx_lock = context::current();
             let mut guard = ctx_lock.write(token.token());
-            if guard.abi != Abi::Linux {
+            let (ctx, mut subtoken) = guard.token_split();
+            if ctx.abi != Abi::Linux {
                 return;
             }
-            let deliverable = guard.linux.sigpending & !guard.linux.sigmask;
-            if deliverable == 0 {
+            let mask = ctx.linux.sigmask;
+            let thr_deliverable = ctx.linux.sigpending & !mask;
+            if thr_deliverable != 0 {
+                let bit_idx = thr_deliverable.trailing_zeros() as usize;
+                let bit = 1u64 << bit_idx;
+                ctx.linux.sigpending &= !bit;
+                let sender_pid = ctx.linux.sigpending_pid.get(bit_idx).copied().unwrap_or(0);
+                (
+                    bit_idx.saturating_add(1) as u32,
+                    bit,
+                    sender_pid,
+                    mask,
+                    ctx.linux.sigaltstack,
+                    ctx.linux.sigactions.clone(),
+                )
+            } else if let Some(ref tbl) = ctx.linux.sigactions {
+                let mut tg = tbl.write(subtoken.token());
+                let shared_deliverable = tg.shared_pending & !mask;
+                if shared_deliverable == 0 {
+                    return;
+                }
+                let bit_idx = shared_deliverable.trailing_zeros() as usize;
+                let bit = 1u64 << bit_idx;
+                tg.shared_pending &= !bit;
+                let sender_pid = tg.shared_pending_pid.get(bit_idx).copied().unwrap_or(0);
+                drop(tg);
+                (
+                    bit_idx.saturating_add(1) as u32,
+                    bit,
+                    sender_pid,
+                    mask,
+                    ctx.linux.sigaltstack,
+                    ctx.linux.sigactions.clone(),
+                )
+            } else {
                 return;
             }
-            let bit_idx = deliverable.trailing_zeros() as usize;
-            let bit = 1u64 << bit_idx;
-            guard.linux.sigpending &= !bit;
-            let sender_pid = guard
-                .linux
-                .sigpending_pid
-                .get(bit_idx)
-                .copied()
-                .unwrap_or(0);
-            let oldmask = guard.linux.sigmask;
-            let altstack = guard.linux.sigaltstack;
-            let sigactions = guard.linux.sigactions.clone();
-            (
-                bit_idx.saturating_add(1) as u32,
-                bit,
-                sender_pid,
-                oldmask,
-                altstack,
-                sigactions,
-            )
         };
 
         let (signum, sig_bit_val, sender_pid, oldmask, altstack, sigactions_opt) = next_sig;
@@ -537,12 +708,19 @@ pub fn deliver_pending_signal(token: &mut CleanLockToken) {
                 continue;
             }
             if signal_default_stops(signum) {
+                // Report exact default stop signal (`128 + signum`) to `procmgr`
+                // so `wait4(WUNTRACED)` observes the real `WSTOPSIG` (`SIGTSTP`,
+                // `SIGTTIN`, `SIGTTOU`, or `SIGSTOP`).
                 let my_pid = context::current().read(token.token()).pid;
                 let mut empty = [];
                 if call_procmgr(
                     &mut empty,
                     CallFlags::empty(),
-                    &[PROC_CALL_KILL, my_pid as u64, u64::from(sig::SIGSTOP)],
+                    &[
+                        PROC_CALL_KILL,
+                        my_pid as u64,
+                        u64::from(signum.saturating_add(128)),
+                    ],
                     token,
                 )
                 .is_err()

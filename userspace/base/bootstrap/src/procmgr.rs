@@ -1230,7 +1230,21 @@ impl<'a> ProcScheme<'a> {
                     ProcCall::Kill | ProcCall::Sigq => {
                         let (payload, metadata) = op.payload_and_metadata();
                         let target = ProcKillTarget::from_raw(metadata[1] as usize);
-                        let Some(signal) = u8::try_from(metadata[2]).ok().filter(|s| *s <= 64)
+                        let raw_sig = u8::try_from(metadata[2]).ok();
+                        // Linux default stop self-notification (`128 + stop_sig`)
+                        // carries the original stop signal (`SIGSTOP`/`SIGTSTP`/
+                        // `SIGTTIN`/`SIGTTOU`) so `wait4(WUNTRACED)` reports the
+                        // exact `WSTOPSIG` without re-queuing the signal.
+                        let is_linux_self_stop = verb == ProcCall::Kill
+                            && raw_sig.is_some_and(|s| {
+                                s > 128
+                                    && matches!(
+                                        usize::from(s - 128),
+                                        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU
+                                    )
+                            })
+                            && metadata[1] as usize == fd_pid.0;
+                        let Some(signal) = raw_sig.filter(|s| *s <= 64 || is_linux_self_stop)
                         else {
                             return Response::ready_err(EINVAL, op);
                         };
@@ -2469,8 +2483,40 @@ impl<'a> ProcScheme<'a> {
                 }
 
                 const LINUX_SIGNAL_VERB: usize = 0x4c49_4e58;
-                let packed_sig: [usize; 2] =
-                    [LINUX_SIGNAL_VERB, usize::from(sig) | (caller_pid.0 << 8)];
+                // Handle Linux default self-stop (`128 + stop_sig`) preserving
+                // exact `WSTOPSIG` (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
+                let stop_sig = if sig > 128 {
+                    let actual = sig - 128;
+                    if matches!(actual, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && is_self {
+                        Some(actual)
+                    } else {
+                        return SendResult::Invalid;
+                    }
+                } else if sig == SIGSTOP {
+                    Some(SIGSTOP)
+                } else {
+                    None
+                };
+                if let Some(actual_stop) = stop_sig {
+                    target_proc.status = ProcessStatus::Stopped(actual_stop);
+                    for thread_rc in target_proc.threads.iter() {
+                        let thread = thread_rc.borrow();
+                        let _ = thread
+                            .status_hndl
+                            .write(&(ContextVerb::Stop as usize).to_ne_bytes());
+                    }
+                    return SendResult::SucceededSigchld {
+                        orig_signal: NonZeroU8::new(actual_stop as u8).unwrap_or(nz_signal),
+                        ppid: target_proc.ppid,
+                        pgid: target_proc.pgid,
+                    };
+                }
+
+                let is_thread_directed = matches!(target, KillTarget::Thread(_));
+                let packed_sig: [usize; 2] = [
+                    LINUX_SIGNAL_VERB,
+                    usize::from(sig) | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
+                ];
                 let packed_bytes: &[u8] = unsafe { plain::as_bytes(&packed_sig) };
 
                 if sig == SIGCONT {
@@ -2496,20 +2542,6 @@ impl<'a> ProcScheme<'a> {
                         SendResult::Succeeded
                     };
                 }
-                if sig == SIGSTOP {
-                    target_proc.status = ProcessStatus::Stopped(sig);
-                    for thread_rc in target_proc.threads.iter() {
-                        let thread = thread_rc.borrow();
-                        let _ = thread
-                            .status_hndl
-                            .write(&(ContextVerb::Stop as usize).to_ne_bytes());
-                    }
-                    return SendResult::SucceededSigchld {
-                        orig_signal: nz_signal,
-                        ppid: target_proc.ppid,
-                        pgid: target_proc.pgid,
-                    };
-                }
                 if sig == SIGKILL {
                     for thread_rc in target_proc.threads.iter() {
                         let thread = thread_rc.borrow();
@@ -2524,7 +2556,7 @@ impl<'a> ProcScheme<'a> {
                     KillTarget::Thread(ref thread_rc) => {
                         thread_rc.borrow().status_hndl.write(packed_bytes).is_ok()
                     }
-                    KillTarget::Process => target_proc
+                    KillTarget::Proc(_) => target_proc
                         .threads
                         .first()
                         .is_some_and(|t| t.borrow().status_hndl.write(packed_bytes).is_ok()),

@@ -43,7 +43,9 @@ macro_rules! shstk_syscall_exit {
     // the alternative, so it is position-independent when copied over the NOP slot.
     () => {
         $crate::arch::macros::alternative!(feature: "shstk", then: ["
-            test BYTE PTR [rsp + 137], 0x81
+            test BYTE PTR [rsp + 137], 0x80
+            jnz 1f
+            test BYTE PTR [rsp + 137], 1
             jnz 1f
             rdsspq rax
             clrssbsy [rax]

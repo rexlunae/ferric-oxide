@@ -1103,7 +1103,7 @@ pub(super) fn linux_clone(
         parent_linux
             .sigactions
             .as_ref()
-            .map(|tbl| Arc::new(RwLock::new(tbl.read(token.token()).clone())))
+            .map(|tbl| Arc::new(RwLock::new(tbl.read(token.token()).clone_for_fork())))
     };
 
     // Prepare optional `vfork(2)` / `CLONE_VFORK` completion rendezvous.

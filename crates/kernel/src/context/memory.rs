@@ -526,6 +526,121 @@ impl AddrSpaceWrapper {
         );
         result
     }
+    /// Ferric Oxide: atomically initializes, grows, or shrinks the Linux
+    /// `brk(2)` program break together with its anonymous page mappings under
+    /// a single write hold of `AddrSpace`, so concurrent `CLONE_VM` threads
+    /// and `fork` (`try_clone`) always observe consistent break/mapping state.
+    #[cfg(feature = "linux_abi")]
+    pub fn linux_brk_update(
+        self: &Arc<Self>,
+        new_brk: usize,
+        seed: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<(usize, Option<UnmapVec>)> {
+        let mut l0 = token.token();
+        let mut guard = self.acquire_write(l0.downgrade());
+        let guard = &mut *guard;
+
+        if guard.linux_brk_base == 0 {
+            if seed != 0 {
+                guard.linux_brk_base = seed;
+                guard.linux_brk_current = seed;
+            } else {
+                let flags = MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+                let count = NonZeroUsize::new(1).ok_or(Error::new(EINVAL))?;
+                let page = guard.mmap(
+                    self,
+                    None,
+                    count,
+                    flags,
+                    None,
+                    |dst_page, pf, mapper, flusher| {
+                        Grant::zeroed(PageSpan::new(dst_page, 1), pf, mapper, flusher, false)
+                            .map_err(|_| Error::new(ENOMEM))
+                    },
+                )?;
+                let mapped = page.start_address().data();
+                let end = mapped.checked_add(PAGE_SIZE).ok_or(Error::new(ENOMEM))?;
+                guard.linux_brk_base = mapped;
+                guard.linux_brk_current = end;
+            }
+        }
+
+        let base = guard.linux_brk_base;
+        let current = guard.linux_brk_current;
+        if new_brk == 0 || new_brk < base {
+            return Ok((current, None));
+        }
+
+        let mask = PAGE_SIZE.saturating_sub(1);
+        let Some(old_page_end) = current.checked_add(mask).map(|v| v & !mask) else {
+            return Ok((current, None));
+        };
+        let Some(new_page_end) = new_brk.checked_add(mask).map(|v| v & !mask) else {
+            return Ok((current, None));
+        };
+
+        if new_page_end > old_page_end {
+            let delta = new_page_end.saturating_sub(old_page_end);
+            let Some(page_count) = NonZeroUsize::new(delta / PAGE_SIZE) else {
+                return Ok((current, None));
+            };
+            let start_page = Page::containing_address(VirtualAddress::new(old_page_end));
+            let flags = MapFlags::MAP_PRIVATE
+                | MapFlags::MAP_FIXED_NOREPLACE
+                | MapFlags::PROT_READ
+                | MapFlags::PROT_WRITE;
+            let mapped = guard.mmap(
+                self,
+                Some(start_page),
+                page_count,
+                flags,
+                None,
+                |dst_page, pf, mapper, flusher| {
+                    Grant::zeroed(
+                        PageSpan::new(dst_page, page_count.get()),
+                        pf,
+                        mapper,
+                        flusher,
+                        false,
+                    )
+                    .map_err(|_| Error::new(ENOMEM))
+                },
+            );
+            if mapped.is_err() {
+                return Ok((current, None));
+            }
+            guard.linux_brk_current = new_brk;
+            Ok((new_brk, None))
+        } else if new_page_end < old_page_end {
+            let delta = old_page_end.saturating_sub(new_page_end);
+            let Some(span) = PageSpan::validate_nonempty(VirtualAddress::new(new_page_end), delta)
+            else {
+                return Ok((current, None));
+            };
+            let mut flusher = Flusher::with_cpu_set(&self.used_by);
+            let unmapped = AddrSpace::munmap_inner(
+                &mut guard.grants,
+                &mut guard.table.utable,
+                &mut flusher,
+                span,
+                false,
+            );
+            #[cfg(iommu_enabled)]
+            if unmapped.is_ok() {
+                crate::scheme::iommu::release(self, span);
+            }
+            drop(flusher);
+            let Ok(notify) = unmapped else {
+                return Ok((current, None));
+            };
+            guard.linux_brk_current = new_brk;
+            Ok((new_brk, Some(notify)))
+        } else {
+            guard.linux_brk_current = new_brk;
+            Ok((new_brk, None))
+        }
+    }
     /// Ferric Oxide: replaces `span` with zeroed private anonymous memory mapped with `flags`,
     /// letting pinned pages go, all under one hold of the address space lock, so no thread of
     /// the process ever finds the range unmapped. A registered-buffer revoke uses it on a

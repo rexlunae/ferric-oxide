@@ -1393,8 +1393,9 @@ impl ContextHandle {
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
 
                 // Privileged procmgr verb (`0x4c49_4e58`, "LINX") delivering a
-                // signal (`args[1] = signum | (sender_pid << 8)`) into a Linux
-                // context's signal queue for process-group and cross-ABI kills.
+                // signal (`args[1] = signum | (thread_directed << 8) | (sender_pid << 9)`)
+                // into a Linux context or its thread-group signal queue for
+                // process-group and cross-ABI kills.
                 #[cfg(feature = "linux_abi")]
                 if user_data == 0x4c49_4e58 {
                     if !privileged {
@@ -1402,11 +1403,13 @@ impl ContextHandle {
                     }
                     let packed = args.next().ok_or(Error::new(EINVAL))??;
                     let signum = (packed & 0xff) as u32;
-                    let sender_pid = (packed >> 8) as i32;
+                    let thread_directed = ((packed >> 8) & 1) != 0;
+                    let sender_pid = (packed >> 9) as i32;
                     crate::syscall::linux::queue_signal_from_procmgr(
                         &context,
                         signum,
                         sender_pid,
+                        thread_directed,
                         token,
                     )?;
                     return Ok(size_of::<usize>() * 2);
@@ -1427,7 +1430,7 @@ impl ContextHandle {
                             Status::Dead { .. } => return Err(Error::new(EOWNERDEAD)),
                             Status::HardBlocked {
                                 reason: HardBlockedReason::AwaitingMmap { .. },
-                            } => todo!(),
+                            } => return Err(Error::new(EAGAIN)),
                             _ => (),
                         }
                         guard.status = Status::HardBlocked {

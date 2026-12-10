@@ -153,15 +153,33 @@ impl super::Context {
 
     pub fn set_fx_regs(&mut self, mut new: FloatRegisters) {
         {
-            let old = unsafe { &*(self.kfx.as_ptr().cast::<FloatRegisters>()) };
-            new._reserved = old._reserved;
-            let mxcsr_mask = if old.mxcsr_mask != 0 {
-                old.mxcsr_mask
-            } else {
-                0x0000_ffbf
+            static HW_MXCSR_MASK: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            #[repr(C, align(16))]
+            struct AlignedFx([u8; 512]);
+
+            let (old_reserved, old_mxcsr_mask, hw_mask) = unsafe {
+                let old = &*(self.kfx.as_ptr().cast::<FloatRegisters>());
+                let mut mask = HW_MXCSR_MASK.load(core::sync::atomic::Ordering::Relaxed);
+                if mask == 0 {
+                    let mut probe = AlignedFx([0u8; 512]);
+                    core::arch::asm!(
+                        "fxsave64 [{buf}]",
+                        buf = in(reg) probe.0.as_mut_ptr(),
+                    );
+                    let probed = probe.0.as_ptr().cast::<FloatRegisters>().read().mxcsr_mask;
+                    mask = if probed != 0 { probed } else { 0x0000_ffbf };
+                    HW_MXCSR_MASK.store(mask, core::sync::atomic::Ordering::Relaxed);
+                }
+                (old._reserved, old.mxcsr_mask, mask)
             };
-            new.mxcsr &= mxcsr_mask;
-            new.mxcsr_mask = old.mxcsr_mask;
+            new._reserved = old_reserved;
+            new.mxcsr &= hw_mask;
+            new.mxcsr_mask = if old_mxcsr_mask != 0 {
+                old_mxcsr_mask
+            } else {
+                hw_mask
+            };
             let old_st = new.st_space;
             let mut new_st = new.st_space;
             for (new_st, old_st) in new_st.iter_mut().zip(&old_st) {
@@ -169,8 +187,6 @@ impl super::Context {
                 *new_st |= old_st & ST_RESERVED;
             }
             new.st_space = new_st;
-
-            // Make sure we don't use `old` from now on
         }
 
         unsafe {
