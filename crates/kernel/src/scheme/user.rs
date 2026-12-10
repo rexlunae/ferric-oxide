@@ -1412,6 +1412,12 @@ impl UserInner {
             base_offset: map.offset,
         };
 
+        let mut abort_flags = MunmapFlags::empty();
+        abort_flags.set(
+            MunmapFlags::NEEDS_SYNC,
+            map.flags.contains(MapFlags::MAP_SHARED | MapFlags::PROT_WRITE),
+        );
+
         let mut lock_token = token.token();
         let src = match base_page_opt {
             Some(base_addr) => Some({
@@ -1421,7 +1427,12 @@ impl UserInner {
                         abort_ctx,
                         Vec::new(),
                         Opcode::Munmap,
-                        [file as u64, unaligned_size as u64, 0, map.offset as u64],
+                        [
+                            file as u64,
+                            unaligned_size as u64,
+                            abort_flags.bits() as u64,
+                            map.offset as u64,
+                        ],
                         &mut PageSpan::empty(),
                         token,
                         DEF_ALLOW_DIRECT_SWITCH,
@@ -1479,7 +1490,12 @@ impl UserInner {
                     abort_ctx,
                     Vec::new(),
                     Opcode::Munmap,
-                    [file as u64, unaligned_size as u64, 0, map.offset as u64],
+                    [
+                        file as u64,
+                        unaligned_size as u64,
+                        abort_flags.bits() as u64,
+                        map.offset as u64,
+                    ],
                     &mut PageSpan::empty(),
                     token,
                     DEF_ALLOW_DIRECT_SWITCH,

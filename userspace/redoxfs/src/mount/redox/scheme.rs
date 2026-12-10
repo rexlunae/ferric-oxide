@@ -1017,6 +1017,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             .ok_or(Error::new(EINVAL))?
             .canonical();
 
+        if self.unlinked_handles.contains(&id) {
+            return Err(Error::new(ENOENT));
+        }
+
         // println!("Frename {}, {} from {}, {}", id, new_path, ctx.uid, ctx.gid);
 
         let (old_path_owned, moved_node_id, new_path_owned, replaced) = {
@@ -1032,8 +1036,16 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             let old_path_owned = file.path().to_string();
             let moved_node_id = file.node_ptr().id();
             let replaced = self.fs.tx(|tx| {
-                let (orig_parent_ptr, _, new_parent, new_name) =
+                let (orig_parent_ptr, orig_node, new_parent, new_name) =
                     Self::validate_new_link(scheme_name, file, &new_path, ctx, tx)?;
+
+                // Verify the cached directory entry still points to this handle's
+                // inode so a stale or reopened handle cannot rename an unrelated
+                // replacement file created at the old pathname.
+                let current_entry = tx.find_node(orig_parent_ptr, old_name)?;
+                if current_entry.ptr().id() != orig_node.ptr().id() {
+                    return Err(Error::new(ENOENT));
+                }
 
                 tx.rename_node_replaced(
                     orig_parent_ptr,

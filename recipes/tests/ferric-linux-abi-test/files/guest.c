@@ -2041,6 +2041,49 @@ void guest_main(uintptr_t *sp) {
         }
         (void)sys2(NR_MUNMAP, (long)p_map, 4096);
     }
+    /* Overlapping MAP_PRIVATE + MAP_SHARED across fork, shrink, unmap of both
+     * private copies, and regrowth must keep the surviving MAP_SHARED pinned. */
+    {
+        if (sys2(NR_FTRUNCATE, shm_fd, 8192) != 0) {
+            fail(219, "ftruncate /dev/shm to 8192 failed");
+        }
+        char *s2 = (char *)sys6(NR_MMAP, 0, 8192, 3, 1 /* MAP_SHARED */, shm_fd, 0);
+        char *p2 = (char *)sys6(NR_MMAP, 0, 8192, 3, 2 /* MAP_PRIVATE */, shm_fd, 0);
+        if (((long)s2 < 0 && (long)s2 >= -4095) || ((long)p2 < 0 && (long)p2 >= -4095)) {
+            fail(219, "overlapping MAP_SHARED+MAP_PRIVATE on /dev/shm failed");
+        }
+        s2[4096] = 'A';
+        long ov_pid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+        if (ov_pid < 0) {
+            fail(219, "fork for overlapping /dev/shm test failed");
+        }
+        if (ov_pid == 0) {
+            (void)sys2(NR_MUNMAP, (long)p2, 8192);
+            (void)sys2(NR_MUNMAP, (long)s2, 8192);
+            sys1(NR_EXIT_GROUP, 0);
+        }
+        wstatus = 0;
+        wpid = sys4(NR_WAIT4, ov_pid, (long)&wstatus, 0, 0);
+        if (wpid != ov_pid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 0) {
+            fail(219, "overlapping /dev/shm child failed");
+        }
+        /* Shrink to 1 page, unmap parent's private mapping, regrow to 2 pages,
+         * and verify the surviving MAP_SHARED page 2 stays coherent with the file. */
+        if (sys2(NR_FTRUNCATE, shm_fd, 4096) != 0) {
+            fail(219, "shrink /dev/shm to 4096 failed");
+        }
+        (void)sys2(NR_MUNMAP, (long)p2, 8192);
+        if (sys2(NR_FTRUNCATE, shm_fd, 8192) != 0) {
+            fail(219, "regrow /dev/shm to 8192 failed");
+        }
+        if (sys4(NR_PWRITE64, shm_fd, (long)"Z9", 2, 4096) != 2) {
+            fail(219, "pwrite64 to regrown /dev/shm page 2 failed");
+        }
+        if (s2[4096] != 'Z' || s2[4097] != '9') {
+            fail(219, "surviving MAP_SHARED /dev/shm page 2 lost coherence after private unmaps");
+        }
+        (void)sys2(NR_MUNMAP, (long)s2, 8192);
+    }
     (void)sys1(NR_CLOSE, shm_fd);
     if (sys3(NR_UNLINKAT, -100, (long)"/dev/shm/ferric-l3-shm", 0x200 /* AT_REMOVEDIR */) != -20 /* -ENOTDIR */) {
         fail(220, "rmdir on regular /dev/shm file did not return -ENOTDIR");
