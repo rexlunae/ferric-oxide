@@ -145,14 +145,14 @@ pub(super) fn linux_rt_sigpending(
     if sigsetsize != 8 {
         return Err(LinuxErrno::EINVAL);
     }
-    let (thr_pending, sigactions) = {
+    let (thr_pending, shared_q) = {
         let cur = context::current();
         let g = cur.read(token.token());
-        (g.linux.sigpending, g.linux.sigactions.clone())
+        (g.linux.sigpending, g.linux.shared_pending.clone())
     };
-    let shared_pending = sigactions
+    let shared_pending = shared_q
         .as_ref()
-        .map_or(0, |tbl| tbl.read(token.token()).shared_pending);
+        .map_or(0, |q| q.read(token.token()).pending);
     let pending = thr_pending | shared_pending;
     let dst = UserSlice::wo(set_ptr, 8).map_err(map_err)?;
     dst.copy_from_slice(&pending.to_ne_bytes())
@@ -300,39 +300,48 @@ fn queue_process_signal_inner(
         return false;
     }
 
-    // Find an existing shared signal table among live members, or create and
-    // attach one if none exists yet.
-    let mut table_opt = None;
+    // Obtain the thread group's eagerly initialized `shared_pending` queue
+    // (preserving strict PID isolation even when `CLONE_SIGHAND` is used
+    // without `CLONE_THREAD`, and surviving `execve` without detachment).
+    let mut queue_opt = None;
     for member in &members {
         let g = member.read(token.token());
-        if let Some(ref tbl) = g.linux.sigactions {
-            table_opt = Some(Arc::clone(tbl));
+        if let Some(ref q) = g.linux.shared_pending {
+            queue_opt = Some(Arc::clone(q));
             break;
         }
     }
-    let tbl = table_opt.unwrap_or_else(|| {
-        let fresh = Arc::new(RwLock::new(LinuxSignalTable::new()));
+    let queue = if let Some(q) = queue_opt {
+        q
+    } else {
+        let candidate = Arc::new(RwLock::new(crate::context::LinuxSharedPending::new()));
+        let mut chosen = None;
         for member in &members {
             let mut g = member.write(token.token());
-            if g.linux.sigactions.is_none() {
-                g.linux.sigactions = Some(Arc::clone(&fresh));
+            let slot = g.linux.shared_pending.get_or_insert_with(|| {
+                chosen
+                    .as_ref()
+                    .map_or_else(|| Arc::clone(&candidate), Arc::clone)
+            });
+            if chosen.is_none() {
+                chosen = Some(Arc::clone(slot));
             }
         }
-        fresh
-    });
+        chosen.unwrap_or(candidate)
+    };
 
     {
-        let mut tg = tbl.write(token.token());
+        let mut qg = queue.write(token.token());
         if signum == sig::SIGCONT {
             let stop_mask = sig_bit(sig::SIGSTOP).unwrap_or(0)
                 | sig_bit(sig::SIGTSTP).unwrap_or(0)
                 | sig_bit(sig::SIGTTIN).unwrap_or(0)
                 | sig_bit(sig::SIGTTOU).unwrap_or(0);
-            tg.shared_pending &= !stop_mask;
+            qg.pending &= !stop_mask;
         }
-        tg.shared_pending |= bit;
+        qg.pending |= bit;
         let idx = (signum as usize).saturating_sub(1);
-        if let Some(slot) = tg.shared_pending_pid.get_mut(idx) {
+        if let Some(slot) = qg.pending_pid.get_mut(idx) {
             *slot = sender_pid;
         }
     }
@@ -456,13 +465,20 @@ fn queue_signal_on_context(
         return kill_linux_thread_group(target_pid, sender_euid, token);
     }
     if signum == sig::SIGCONT {
-        // Apply process-wide resume and `wait4(WCONTINUED)` notification via
-        // `procmgr`, even when `SIGCONT` was sent via `tgkill`/`tkill`.
+        // For thread-directed `SIGCONT` (`tgkill`/`tkill`), request a
+        // resume-only `procmgr` unstop + `wait4(WCONTINUED)` notification
+        // (`128 + SIGCONT`) so we do not double-enqueue `SIGCONT`, then
+        // enqueue once on the addressed thread below.
+        let procmgr_sig = if thread_directed {
+            u64::from(sig::SIGCONT.saturating_add(128))
+        } else {
+            u64::from(sig::SIGCONT)
+        };
         let mut empty = [];
         let _ = call_procmgr(
             &mut empty,
             CallFlags::empty(),
-            &[PROC_CALL_KILL, target_pid as u64, u64::from(sig::SIGCONT)],
+            &[PROC_CALL_KILL, target_pid as u64, procmgr_sig],
             token,
         );
         if !thread_directed {
@@ -659,17 +675,17 @@ pub fn deliver_pending_signal(token: &mut CleanLockToken) {
                     ctx.linux.sigaltstack,
                     ctx.linux.sigactions.clone(),
                 )
-            } else if let Some(ref tbl) = ctx.linux.sigactions {
-                let mut tg = tbl.write(subtoken.token());
-                let shared_deliverable = tg.shared_pending & !mask;
+            } else if let Some(ref shared_q) = ctx.linux.shared_pending {
+                let mut qg = shared_q.write(subtoken.token());
+                let shared_deliverable = qg.pending & !mask;
                 if shared_deliverable == 0 {
                     return;
                 }
                 let bit_idx = shared_deliverable.trailing_zeros() as usize;
                 let bit = 1u64 << bit_idx;
-                tg.shared_pending &= !bit;
-                let sender_pid = tg.shared_pending_pid.get(bit_idx).copied().unwrap_or(0);
-                drop(tg);
+                qg.pending &= !bit;
+                let sender_pid = qg.pending_pid.get(bit_idx).copied().unwrap_or(0);
+                drop(qg);
                 (
                     bit_idx.saturating_add(1) as u32,
                     bit,

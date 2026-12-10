@@ -1231,21 +1231,20 @@ impl<'a> ProcScheme<'a> {
                         let (payload, metadata) = op.payload_and_metadata();
                         let target = ProcKillTarget::from_raw(metadata[1] as usize);
                         let raw_sig = u8::try_from(metadata[2]).ok();
-                        // Linux default stop self-notification (`128 + stop_sig`)
-                        // carries the original stop signal (`SIGSTOP`/`SIGTSTP`/
-                        // `SIGTTIN`/`SIGTTOU`) so `wait4(WUNTRACED)` reports the
-                        // exact `WSTOPSIG` without re-queuing the signal.
-                        let is_linux_self_stop = verb == ProcCall::Kill
+                        // Linux kernel internal control signals (`128 + sig`):
+                        // - `128 + {SIGSTOP,SIGTSTP,SIGTTIN,SIGTTOU}`: self-stop
+                        //   preserving exact `WSTOPSIG` without re-queuing.
+                        // - `128 + SIGCONT`: resume-only unstop + `WCONTINUED`
+                        //   for thread-directed `tgkill`/`tkill` `SIGCONT`.
+                        let is_linux_ctrl = verb == ProcCall::Kill
                             && raw_sig.is_some_and(|s| {
                                 s > 128
                                     && matches!(
                                         usize::from(s - 128),
-                                        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU
+                                        SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU
                                     )
-                            })
-                            && metadata[1] as usize == fd_pid.0;
-                        let Some(signal) = raw_sig.filter(|s| *s <= 64 || is_linux_self_stop)
-                        else {
+                            });
+                        let Some(signal) = raw_sig.filter(|s| *s <= 64 || is_linux_ctrl) else {
                             return Response::ready_err(EINVAL, op);
                         };
                         let mode = match verb {
@@ -2386,14 +2385,16 @@ impl<'a> ProcScheme<'a> {
         awoken: &mut VecDeque<VirtualId>,
     ) -> Result<()> {
         log::trace!("SEND_SIG(from {caller_pid:?}) TARGET {target:?} {signal} {mode:?}");
-        let sig = usize::from(signal);
+        let is_linux_ctrl = signal > 128;
+        let actual_signal = if is_linux_ctrl { signal - 128 } else { signal };
+        let sig = usize::from(actual_signal);
 
         if sig > 64 {
             return Err(Error::new(EINVAL));
         }
 
-        let sig_group = (sig - 1) / 32;
-        let sig_idx = (sig - 1) % 32;
+        let sig_group = (sig.saturating_sub(1)) / 32;
+        let sig_idx = (sig.saturating_sub(1)) % 32;
 
         let target_pid = match target {
             KillTarget::Proc(pid) => pid,
@@ -2485,10 +2486,11 @@ impl<'a> ProcScheme<'a> {
                 const LINUX_SIGNAL_VERB: usize = 0x4c49_4e58;
                 // Handle Linux default self-stop (`128 + stop_sig`) preserving
                 // exact `WSTOPSIG` (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
-                let stop_sig = if sig > 128 {
-                    let actual = sig - 128;
-                    if matches!(actual, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && is_self {
-                        Some(actual)
+                let stop_sig = if is_linux_ctrl {
+                    if matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && is_self {
+                        Some(sig)
+                    } else if sig == SIGCONT {
+                        None
                     } else {
                         return SendResult::Invalid;
                     }
@@ -2515,7 +2517,7 @@ impl<'a> ProcScheme<'a> {
                 let is_thread_directed = matches!(target, KillTarget::Thread(_));
                 let packed_sig: [usize; 2] = [
                     LINUX_SIGNAL_VERB,
-                    usize::from(sig) | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
+                    sig | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
                 ];
                 let packed_bytes: &[u8] = unsafe { plain::as_bytes(&packed_sig) };
 
@@ -2530,7 +2532,7 @@ impl<'a> ProcScheme<'a> {
                                 .write(&(ContextVerb::Unstop as usize).to_ne_bytes());
                         }
                     }
-                    if let Some(first) = target_proc.threads.first() {
+                    if !is_linux_ctrl && let Some(first) = target_proc.threads.first() {
                         let _ = first.borrow().status_hndl.write(packed_bytes);
                     }
                     return if was_stopped {
@@ -2567,6 +2569,9 @@ impl<'a> ProcScheme<'a> {
                     SendResult::Invalid
                 };
             };
+            if is_linux_ctrl {
+                return SendResult::Invalid;
+            }
             log::trace!("PCTL {:#x?}", **sig_pctl);
             log::trace!(
                 "STS {:?} NTHRD {}",

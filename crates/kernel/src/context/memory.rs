@@ -618,6 +618,14 @@ impl AddrSpaceWrapper {
             else {
                 return Ok((current, None));
             };
+            // Preflight every intersecting grant with the exact pin/extract
+            // checks used by `munmap_inner` so a pinned mapping inside the
+            // shrink range never leaves earlier pages partially removed.
+            for (_base, info) in guard.grants.conflicts(span) {
+                if info.is_pinned() || !info.can_extract(false) {
+                    return Ok((current, None));
+                }
+            }
             let mut flusher = Flusher::with_cpu_set(&self.used_by);
             let unmapped = AddrSpace::munmap_inner(
                 &mut guard.grants,

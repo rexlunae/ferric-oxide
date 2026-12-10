@@ -241,20 +241,14 @@ pub struct PendingLinuxExec {
     pub cwd_path: alloc::string::String,
 }
 
-/// Shared Linux signal-action and process-directed pending-signal table
-/// (`CLONE_SIGHAND` threads share one `Arc<RwLock<L5, LinuxSignalTable>>`,
-/// while `fork` clones it with empty pending sets and `execve` resets
-/// non-`SIG_IGN` actions to `SIG_DFL`).
+/// Shared Linux signal-action table (`CLONE_SIGHAND` threads share one
+/// `Arc<RwLock<L5, LinuxSignalTable>>`, while `fork` clones it and `execve`
+/// resets non-`SIG_IGN` actions to `SIG_DFL`).
 #[cfg(feature = "linux_abi")]
 #[derive(Clone, Debug)]
 pub struct LinuxSignalTable {
     /// Per-signal kernel actions indexed by `signum - 1` (`0..64`).
     pub actions: [ferric_linux_abi::proc::KernelSigaction; ferric_linux_abi::proc::NSIG],
-    /// Process-directed pending signal bitmask deliverable to any thread in
-    /// the thread group that does not mask the signal.
-    pub shared_pending: u64,
-    /// Sender PID for each process-directed pending signal (`1..=64`).
-    pub shared_pending_pid: [i32; ferric_linux_abi::proc::NSIG],
 }
 
 #[cfg(feature = "linux_abi")]
@@ -268,23 +262,10 @@ impl LinuxSignalTable {
                 sa_restorer: 0,
                 sa_mask: 0,
             }; ferric_linux_abi::proc::NSIG],
-            shared_pending: 0,
-            shared_pending_pid: [0; ferric_linux_abi::proc::NSIG],
         }
     }
 
-    /// Clones signal dispositions for `fork(2)`, clearing process-directed
-    /// pending signals (children do not inherit pending signals across `fork`).
-    pub fn clone_for_fork(&self) -> Self {
-        Self {
-            actions: self.actions,
-            shared_pending: 0,
-            shared_pending_pid: [0; ferric_linux_abi::proc::NSIG],
-        }
-    }
-
-    /// Resets caught handlers to `SIG_DFL` on `execve`, preserving `SIG_IGN`
-    /// and any pending signals.
+    /// Resets caught handlers to `SIG_DFL` on `execve`, preserving `SIG_IGN`.
     pub fn reset_for_exec(&mut self) {
         for act in &mut self.actions {
             if act.sa_handler != ferric_linux_abi::proc::SIG_IGN {
@@ -295,6 +276,32 @@ impl LinuxSignalTable {
                     sa_mask: 0,
                 };
             }
+        }
+    }
+}
+
+/// Thread-group-scoped process-directed pending signal queue.
+///
+/// Shared strictly among `CLONE_THREAD` members of the same Linux PID (never
+/// shared across distinct processes even when `CLONE_SIGHAND` is set without
+/// `CLONE_THREAD`), initialized eagerly before a Linux process starts, and
+/// preserved across `execve(2)`.
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Debug)]
+pub struct LinuxSharedPending {
+    /// Process-directed pending signal bitmask (`1..=64`).
+    pub pending: u64,
+    /// Sender PID for each process-directed pending signal (`1..=64`).
+    pub pending_pid: [i32; ferric_linux_abi::proc::NSIG],
+}
+
+#[cfg(feature = "linux_abi")]
+impl LinuxSharedPending {
+    /// Creates an empty thread-group pending-signal queue.
+    pub const fn new() -> Self {
+        Self {
+            pending: 0,
+            pending_pid: [0; ferric_linux_abi::proc::NSIG],
         }
     }
 }
@@ -344,6 +351,9 @@ pub struct LinuxContextState {
     /// Shared signal-disposition table (`None` means all `SIG_DFL` until first
     /// `rt_sigaction`).
     pub sigactions: Option<Arc<RwLock<L5, LinuxSignalTable>>>,
+    /// Thread-group-scoped process-directed pending signal queue, eagerly
+    /// initialized on Linux exec/fork and shared only across `CLONE_THREAD`.
+    pub shared_pending: Option<Arc<RwLock<L5, LinuxSharedPending>>>,
     /// Per-thread blocked signal mask (`rt_sigprocmask`).
     pub sigmask: u64,
     /// Per-thread pending signal bitmask (`kill`/`tgkill`/`tkill`).
@@ -385,6 +395,7 @@ impl LinuxContextState {
             root_prefix: alloc::string::String::new(),
             tid: 0,
             sigactions: None,
+            shared_pending: None,
             sigmask: 0,
             sigpending: 0,
             sigpending_pid: [0; ferric_linux_abi::proc::NSIG],
@@ -418,6 +429,7 @@ impl LinuxContextState {
             root_prefix: alloc::string::String::new(),
             tid: 0,
             sigactions: None,
+            shared_pending: Some(Arc::new(RwLock::new(LinuxSharedPending::new()))),
             sigmask: 0,
             sigpending: 0,
             sigpending_pid: [0; ferric_linux_abi::proc::NSIG],

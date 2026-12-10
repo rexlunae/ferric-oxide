@@ -27,7 +27,7 @@ use crate::{
         context::FdTbl,
         file::{FileDescription, FileDescriptor, KernelSchemeRef, LockedFileDescription},
         memory::AddrSpaceWrapper,
-        ContextLock, LinuxContextState, LinuxSignalTable, VforkWait,
+        ContextLock, LinuxContextState, LinuxSharedPending, LinuxSignalTable, VforkWait,
     },
     scheme::{proc as proc_scheme, FileHandle, OpenResult},
     sync::{CleanLockToken, RwLock},
@@ -1103,7 +1103,22 @@ pub(super) fn linux_clone(
         parent_linux
             .sigactions
             .as_ref()
-            .map(|tbl| Arc::new(RwLock::new(tbl.read(token.token()).clone_for_fork())))
+            .map(|tbl| Arc::new(RwLock::new(tbl.read(token.token()).clone())))
+    };
+
+    // Thread-group pending queue: shared strictly across `CLONE_THREAD`, fresh
+    // empty queue for every distinct child process (even with `CLONE_SIGHAND`).
+    let child_shared_pending = if is_thread {
+        if let Some(ref q) = parent_linux.shared_pending {
+            Some(Arc::clone(q))
+        } else {
+            let fresh = Arc::new(RwLock::new(LinuxSharedPending::new()));
+            let cur = context::current();
+            let mut g = cur.write(token.token());
+            Some(Arc::clone(g.linux.shared_pending.get_or_insert(fresh)))
+        }
+    } else {
+        Some(Arc::new(RwLock::new(LinuxSharedPending::new())))
     };
 
     // Prepare optional `vfork(2)` / `CLONE_VFORK` completion rendezvous.
@@ -1139,6 +1154,7 @@ pub(super) fn linux_clone(
         pending_exec: None,
         tid: child_tid,
         sigactions: child_sigactions,
+        shared_pending: child_shared_pending,
         sigmask: parent_linux.sigmask,
         sigpending: 0,
         sigpending_pid: [0; ferric_linux_abi::proc::NSIG],

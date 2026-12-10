@@ -1552,6 +1552,22 @@ void guest_main(uintptr_t *sp) {
     if (wpid != spid || wstatus != 0xffff) {
         fail(176, "wait4(WCONTINUED) after SIGCONT did not report continued status");
     }
+    if (sys2(NR_KILL, spid, 20 /* SIGTSTP */) != 0) {
+        fail(179, "kill(child, SIGTSTP) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 2 /* WUNTRACED */, 0);
+    if (wpid != spid || (wstatus & 0xff) != 0x7f || ((wstatus >> 8) & 0xff) != 20) {
+        fail(180, "wait4(WUNTRACED) after SIGTSTP did not report WSTOPSIG=SIGTSTP");
+    }
+    if (sys2(NR_KILL, spid, 18 /* SIGCONT */) != 0) {
+        fail(181, "kill(child, SIGCONT) after SIGTSTP failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 8 /* WCONTINUED */, 0);
+    if (wpid != spid || wstatus != 0xffff) {
+        fail(182, "wait4(WCONTINUED) after SIGTSTP+SIGCONT did not report continued status");
+    }
     if (sys2(NR_KILL, -spid, 15 /* SIGTERM */) != 0) {
         fail(177, "kill(-pgid, SIGTERM) to Linux process group failed");
     }
