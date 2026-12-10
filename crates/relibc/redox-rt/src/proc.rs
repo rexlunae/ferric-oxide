@@ -28,7 +28,9 @@ use goblin::elf32::{
 #[cfg(target_pointer_width = "64")]
 use goblin::elf64::{
     header::Header,
-    program_header::program_header64::{PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_NOTE, ProgramHeader},
+    program_header::program_header64::{
+        PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_NOTE, ProgramHeader,
+    },
 };
 
 use syscall::{
@@ -93,6 +95,13 @@ pub fn fexec_impl(
     // We load the executable into memory (albeit at different offsets in this executable), fix
     // some misalignments, and then switch address space.
 
+    // Take RAII ownership of `interp_override.grants_fd` before any fallible
+    // header checks so a malformed interpreter never leaks the address space fd.
+    let interp_grants_fd = match interp_override.as_ref() {
+        Some(interp) => Some(FdGuard::new(interp.grants_fd).to_upper()?),
+        None => None,
+    };
+
     let mut header_bytes = [0_u8; size_of::<Header>()];
     pread_all(&image_file, 0, &mut header_bytes)?;
     let header = Header::from_bytes(&header_bytes);
@@ -102,8 +111,8 @@ pub fn fexec_impl(
         return Err(Error::new(ENOEXEC));
     }
 
-    let grants_fd = if let Some(interp) = interp_override.as_ref() {
-        FdGuard::new(interp.grants_fd).to_upper()?
+    let grants_fd = if let Some(fd) = interp_grants_fd {
+        fd
     } else {
         let current_addrspace_fd = thread_fd.dup_into_upper(b"addrspace")?;
         current_addrspace_fd.dup_into_upper(b"empty")?
@@ -272,14 +281,12 @@ pub fn fexec_impl(
             }
             #[cfg(target_pointer_width = "64")]
             PT_NOTE if interp_override.is_none() && !has_gnu_linux_note => {
-                let note_len = usize::try_from(segment.p_filesz).unwrap_or(0).min(4096);
-                if note_len > 0 {
-                    let mut note_buf = vec![0_u8; note_len];
-                    if pread_all(&image_file, segment.p_offset, &mut note_buf).is_ok()
-                        && ferric_linux_abi::elf::note_segment_has_gnu_linux_tag(&note_buf)
-                    {
-                        has_gnu_linux_note = true;
-                    }
+                if ferric_linux_abi::elf::scan_note_segment_for_gnu_linux(
+                    segment.p_offset,
+                    segment.p_filesz,
+                    |off, buf| pread_all(&image_file, off, buf),
+                ) {
+                    has_gnu_linux_note = true;
                 }
             }
             _ => continue,
@@ -468,7 +475,11 @@ pub fn fexec_impl(
         push(AT_FERRIC_STACK_TOP)?;
     }
 
-    let linux_extra_bytes = if is_linux { 16 + 1 + exec_name.len() + 1 } else { 0 };
+    let linux_extra_bytes = if is_linux {
+        16 + 1 + exec_name.len() + 1
+    } else {
+        0
+    };
     let total_args_envs_auxvpointee_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
         + envs.iter().map(|env| env.len() + 1).sum::<usize>()
         + extrainfo.cwd.map_or(0, |s| s.len() + 1)
@@ -514,7 +525,8 @@ pub fn fexec_impl(
         if is_linux {
             use ferric_linux_abi::elf::AuxvType;
             let mut random_bytes = [0u8; 16];
-            let raw_fd = crate::sys::open_into_upper("/scheme/rand", syscall::O_RDONLY | O_CLOEXEC)?;
+            let raw_fd =
+                crate::sys::open_into_upper("/scheme/rand", syscall::O_RDONLY | O_CLOEXEC)?;
             let rand_fd = FdGuard::new(raw_fd);
             let mut filled = 0usize;
             while filled < random_bytes.len() {
@@ -622,10 +634,8 @@ pub fn fexec_impl(
     }
 
     if let Some(abi_fd) = linux_abi_fd {
-        let cfg = ferric_linux_abi::AbiConfig::new(
-            ferric_linux_abi::Abi::Linux,
-            initial_brk as u64,
-        );
+        let cfg =
+            ferric_linux_abi::AbiConfig::new(ferric_linux_abi::Abi::Linux, initial_brk as u64);
         let _ = abi_fd.write(&cfg.to_wire())?;
     }
 

@@ -384,6 +384,70 @@ pub fn note_segment_has_gnu_linux_tag(mut seg: &[u8]) -> bool {
     false
 }
 
+/// Scans a `PT_NOTE` segment incrementally using `read_at(offset, buf)` and
+/// returns `true` if any note is a `GNU\0` `NT_GNU_ABI_TAG` identifying Linux
+/// (`os == 0`).
+///
+/// Uses fixed stack buffers so arbitrarily large note segments (for example,
+/// a non-GNU note larger than 4 KiB preceding the GNU ABI note) are scanned
+/// completely without heap allocation.
+pub fn scan_note_segment_for_gnu_linux<E>(
+    seg_offset: u64,
+    seg_filesz: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> bool {
+    const HDR_LEN: usize = size_of::<Elf64NhdrWire>();
+    const DESC_LEN: usize = size_of::<GnuAbiTagDescWire>();
+
+    let Some(seg_end) = seg_offset.checked_add(seg_filesz) else {
+        return false;
+    };
+    let mut pos = seg_offset;
+    let mut hdr_buf = [0u8; HDR_LEN];
+    while pos
+        .checked_add(HDR_LEN as u64)
+        .is_some_and(|e| e <= seg_end)
+    {
+        if read_at(pos, &mut hdr_buf).is_err() {
+            break;
+        }
+        let Some(nhdr) = Elf64Nhdr::read(&hdr_buf) else {
+            break;
+        };
+        let aligned_name = u64::from(nhdr.n_namesz).next_multiple_of(4);
+        let aligned_desc = u64::from(nhdr.n_descsz).next_multiple_of(4);
+        let Some(name_off) = pos.checked_add(HDR_LEN as u64) else {
+            break;
+        };
+        let Some(desc_off) = name_off.checked_add(aligned_name) else {
+            break;
+        };
+        let Some(next_pos) = desc_off.checked_add(aligned_desc) else {
+            break;
+        };
+        if next_pos > seg_end {
+            break;
+        }
+        if nhdr.n_type == NT_GNU_ABI_TAG
+            && nhdr.n_namesz == 4
+            && (nhdr.n_descsz as usize) >= DESC_LEN
+        {
+            let mut name_buf = [0u8; 4];
+            let mut desc_buf = [0u8; DESC_LEN];
+            if read_at(name_off, &mut name_buf).is_ok()
+                && name_buf == *b"GNU\0"
+                && read_at(desc_off, &mut desc_buf).is_ok()
+                && let Some(tag) = GnuAbiTagDesc::read(&desc_buf)
+                && tag.os == GNU_ABI_OS_LINUX
+            {
+                return true;
+            }
+        }
+        pos = next_pos;
+    }
+    false
+}
+
 /// Returns `true` if `path` names a Linux dynamic linker (`ld-linux*` or
 /// `ld-musl*`).
 pub fn is_linux_interpreter(path: &str) -> bool {
@@ -775,6 +839,36 @@ mod tests {
         assert_eq!(cls.arch, Arch::Aarch64);
         assert_eq!(cls.abi, Abi::Linux);
         assert_eq!(cls.evidence, AbiEvidence::GnuLinuxNote);
+    }
+
+    #[test]
+    fn incremental_note_scan_finds_gnu_linux_tag_past_4kib() {
+        let mut seg = alloc::vec::Vec::new();
+        // Leading 4096-byte non-GNU note.
+        seg.extend_from_slice(&4u32.to_le_bytes());
+        seg.extend_from_slice(&4096u32.to_le_bytes());
+        seg.extend_from_slice(&99u32.to_le_bytes());
+        seg.extend_from_slice(b"PAD\0");
+        seg.resize(seg.len() + 4096, 0xaa);
+
+        // Trailing GNU Linux ABI note past 4 KiB.
+        seg.extend_from_slice(&4u32.to_le_bytes());
+        seg.extend_from_slice(&16u32.to_le_bytes());
+        seg.extend_from_slice(&NT_GNU_ABI_TAG.to_le_bytes());
+        seg.extend_from_slice(b"GNU\0");
+        seg.extend_from_slice(&GNU_ABI_OS_LINUX.to_le_bytes());
+        seg.extend_from_slice(&6u32.to_le_bytes());
+        seg.extend_from_slice(&12u32.to_le_bytes());
+        seg.extend_from_slice(&0u32.to_le_bytes());
+
+        let found = scan_note_segment_for_gnu_linux(0, seg.len() as u64, |off, buf| {
+            let start = usize::try_from(off).map_err(|_| ())?;
+            let end = start.checked_add(buf.len()).ok_or(())?;
+            let src = seg.get(start..end).ok_or(())?;
+            buf.copy_from_slice(src);
+            Ok::<(), ()>(())
+        });
+        assert!(found);
     }
 
     #[test]

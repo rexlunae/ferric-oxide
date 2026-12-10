@@ -440,7 +440,7 @@ fn linux_pipe2(pipefd_ptr: usize, flags: usize, token: &mut CleanLockToken) -> L
     let nonblock = flags & (O_NONBLOCK as usize) != 0;
     let dst = UserSlice::wo(pipefd_ptr, 8).map_err(map_err)?;
 
-    let (read_id, write_id) = pipe::pipe(token).map_err(map_err)?;
+    let (read_id, write_id) = pipe::pipe_pair(token).map_err(map_err)?;
     let nb_flag = if nonblock { REDOX_O_NONBLOCK as u32 } else { 0 };
     let read_desc = FileDescriptor {
         description: Arc::new(RwLock::new(FileDescription {

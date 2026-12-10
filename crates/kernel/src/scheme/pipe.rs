@@ -46,6 +46,18 @@ fn from_raw_id(id: usize) -> (bool, usize) {
 }
 
 pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
+    create_pipe(false, token)
+}
+
+/// Creates a pipe whose writer endpoint is already claimed by the caller (e.g.
+/// Linux `pipe`/`pipe2`), preventing a subsequent native `dup(read_fd, "write")`
+/// from creating an independent second writer.
+#[cfg(feature = "linux_abi")]
+pub fn pipe_pair(token: &mut CleanLockToken) -> Result<(usize, usize)> {
+    create_pipe(true, token)
+}
+
+fn create_pipe(writer_claimed: bool, token: &mut CleanLockToken) -> Result<(usize, usize)> {
     // Bit 0 is used for WRITE_NOT_READ_BIT
     let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);
 
@@ -57,7 +69,7 @@ pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
             write_condition: WaitCondition::new(),
             writer_is_alive: AtomicBool::new(true),
             reader_is_alive: AtomicBool::new(true),
-            has_run_dup: AtomicBool::new(false),
+            has_run_dup: AtomicBool::new(writer_claimed),
             fd_queue: Mutex::new(VecDeque::new()),
         })),
     );
