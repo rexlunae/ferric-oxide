@@ -75,6 +75,9 @@ jobs:
       - name: Socket header regression tests
         run: bash scripts/ferric-ci/test-socket-header.sh
 
+      - name: stdint header regression tests
+        run: CC=clang bash scripts/ferric-ci/test-stdint-header.sh
+
       # Several crates (relibc's, redoxfs's) have git dependencies (Ferric mirrors on GitHub).
       # Cargo only fetches a git dependency when its locked commit is missing from
       # ~/.cargo/git/db, so caching that directory keeps a fetch failure from failing

@@ -93,6 +93,8 @@ jobs:
         run: bash scripts/ferric-ci/test-ca-certificates.sh
       - name: Native toolchain regression tests
         run: bash scripts/ferric-ci/test-native-toolchain.sh
+      - name: stdint header regression tests
+        run: bash scripts/ferric-ci/test-stdint-header.sh
       - name: Build-tool manifest regression tests
         run: bash scripts/ferric-ci/test-build-tools-manifest.sh
       - name: Python build-tool import regression
