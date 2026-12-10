@@ -72,34 +72,14 @@ pub fn map_flags(page_flags: PageFlags<RmmA>) -> MapFlags {
     flags
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LeaseSegment {
-    start_page: usize,
-    end_page: usize,
-    refs: usize,
-}
-
-fn push_coalesced_lease(dst: &mut SmallVec<[LeaseSegment; 4]>, seg: LeaseSegment) {
-    if seg.start_page >= seg.end_page || seg.refs == 0 {
-        return;
-    }
-    if let Some(last) = dst.last_mut()
-        && last.end_page == seg.start_page
-        && last.refs == seg.refs
-    {
-        last.end_page = seg.end_page;
-    } else {
-        dst.push(seg);
-    }
-}
-
-/// Interval-coalesced per-page reference lease shared across `fork`
+/// Ordered interval-coalesced per-page reference lease shared across `fork`
 /// (`try_clone`) and partial `munmap` splits of a single scheme `MmapPrep`
 /// reservation.
 ///
-/// Storing coalesced page intervals instead of one counter per page keeps
-/// lease creation O(1) memory even for very large mappings, avoiding kernel
-/// heap growth panics under memory pressure.
+/// Storing sorted, disjoint intervals `start_page -> (end_page, refs)` in a
+/// `BTreeMap` keeps lease creation O(1) memory (avoiding kernel heap growth
+/// panics on large mappings) and keeps sparse unmaps O(k + log N) by visiting
+/// only the intervals overlapping the requested range.
 ///
 /// Ensures the backing scheme receives `kfunmap` for each page range exactly
 /// once — when the last address space holding that page unmaps it — while
@@ -107,7 +87,7 @@ fn push_coalesced_lease(dst: &mut SmallVec<[LeaseSegment; 4]>, seg: LeaseSegment
 /// surviving view was later downgraded via `mprotect(PROT_READ)`.
 #[derive(Debug)]
 pub struct FmapLease {
-    segments: spin::Mutex<SmallVec<[LeaseSegment; 4]>>,
+    segments: spin::Mutex<BTreeMap<usize, (usize, usize)>>,
     orig_writable: bool,
 }
 
@@ -116,13 +96,9 @@ impl FmapLease {
     pub fn new(base_offset: usize, page_count: usize, orig_writable: bool) -> Self {
         let start_page = base_offset / PAGE_SIZE;
         let end_page = start_page.saturating_add(page_count);
-        let mut segments = SmallVec::new();
+        let mut segments = BTreeMap::new();
         if page_count > 0 {
-            segments.push(LeaseSegment {
-                start_page,
-                end_page,
-                refs: 1,
-            });
+            segments.insert(start_page, (end_page, 1));
         }
         Self {
             segments: spin::Mutex::new(segments),
@@ -167,41 +143,43 @@ impl FmapLease {
         if req_start >= req_end {
             return SmallVec::new();
         }
-        let mut guard = self.segments.lock();
-        let mut next: SmallVec<[LeaseSegment; 4]> = SmallVec::new();
+        let mut map = self.segments.lock();
+
+        // Collect only the intervals overlapping `[req_start, req_end)`:
+        // at most one interval starting before `req_start` with `end > req_start`,
+        // plus every interval whose start falls inside `req_start..req_end`.
+        let mut overlapping: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        if let Some((&s, &(e, r))) = map.range(..req_start).next_back()
+            && e > req_start
+        {
+            overlapping.push((s, e, r));
+        }
+        for (&s, &(e, r)) in map.range(req_start..req_end) {
+            overlapping.push((s, e, r));
+        }
+        if overlapping.is_empty() {
+            return SmallVec::new();
+        }
+        for &(s, _, _) in &overlapping {
+            map.remove(&s);
+        }
+
+        let mut pieces: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
         let mut released: SmallVec<[(usize, usize); 2]> = SmallVec::new();
 
-        for seg in guard.iter().copied() {
-            if seg.end_page <= req_start || seg.start_page >= req_end {
-                push_coalesced_lease(&mut next, seg);
-                continue;
+        for (s, e, r) in overlapping {
+            if s < req_start {
+                pieces.push((s, req_start, r));
             }
-            if seg.start_page < req_start {
-                push_coalesced_lease(
-                    &mut next,
-                    LeaseSegment {
-                        start_page: seg.start_page,
-                        end_page: req_start,
-                        refs: seg.refs,
-                    },
-                );
-            }
-            let ov_start = seg.start_page.max(req_start);
-            let ov_end = seg.end_page.min(req_end);
+            let ov_start = s.max(req_start);
+            let ov_end = e.min(req_end);
             let new_refs = if acquire {
-                seg.refs.saturating_add(1)
+                r.saturating_add(1)
             } else {
-                seg.refs.saturating_sub(1)
+                r.saturating_sub(1)
             };
             if new_refs > 0 {
-                push_coalesced_lease(
-                    &mut next,
-                    LeaseSegment {
-                        start_page: ov_start,
-                        end_page: ov_end,
-                        refs: new_refs,
-                    },
-                );
+                pieces.push((ov_start, ov_end, new_refs));
             } else if let Some(last) = released.last_mut()
                 && last.1 == ov_start
             {
@@ -209,18 +187,29 @@ impl FmapLease {
             } else {
                 released.push((ov_start, ov_end));
             }
-            if seg.end_page > req_end {
-                push_coalesced_lease(
-                    &mut next,
-                    LeaseSegment {
-                        start_page: req_end,
-                        end_page: seg.end_page,
-                        refs: seg.refs,
-                    },
-                );
+            if e > req_end {
+                pieces.push((req_end, e, r));
             }
         }
-        *guard = next;
+
+        // Re-insert changed pieces and coalesce with immediate neighbors.
+        for (mut s, mut e, r) in pieces {
+            if let Some((&prev_s, &(prev_e, prev_r))) = map.range(..s).next_back()
+                && prev_e == s
+                && prev_r == r
+            {
+                map.remove(&prev_s);
+                s = prev_s;
+            }
+            if let Some((&next_s, &(next_e, next_r))) = map.range(e..).next()
+                && next_s == e
+                && next_r == r
+            {
+                map.remove(&next_s);
+                e = next_e;
+            }
+            map.insert(s, (e, r));
+        }
         released
     }
 }
