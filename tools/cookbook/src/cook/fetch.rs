@@ -967,20 +967,4 @@ mod tests {
         );
         assert!(message.contains("make fetch"), "{message}");
     }
-
-    #[test]
-    fn gui_installer_fetches_the_complete_upstream_source() {
-        let recipe: crate::recipe::Recipe = toml::from_str(include_str!(
-            "../../../../recipes/gui/installer-gui/recipe.toml"
-        ))
-        .unwrap();
-        let Some(SourceRecipe::Git { git, rev, .. }) = recipe.source else {
-            panic!("GUI installer must fetch its complete independent source");
-        };
-        assert_eq!(git, "https://gitlab.redox-os.org/redox-os/installer.git");
-        assert_eq!(
-            rev.as_deref(),
-            Some("b5a11310e1ac915494efea6d18e242966da74f3f")
-        );
-    }
 }

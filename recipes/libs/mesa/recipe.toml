@@ -8,7 +8,6 @@ template = "custom"
 dependencies = [
     "expat",
     "libdrm",
-    "liborbital",
     "llvm21",
     "zlib",
     # disabled, see https://gitlab.redox-os.org/redox-os/redox/-/work_items/1883
@@ -29,13 +28,13 @@ DYNAMIC_INIT
 #TODO: Should be CPPFLAGS but cookbook_meson isn't reading it
 export CFLAGS+=" -DHAVE_PTHREAD=1 -I${COOKBOOK_SYSROOT}/include/libdrm"
 export LLVM_CONFIG="${TARGET}-llvm-config"
-export LDFLAGS+=" -lorbital"
 
 if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
-    # TODO: Fix wayland-scanner and enable wayland platform
-    COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=enabled -Degl=enabled -Dplatforms=redox -Dvulkan-drivers=swrast)
+    # Build DRM/GBM/surfaceless EGL and software Vulkan without legacy liborbital.
+    # Enable -Dplatforms=wayland once cross wayland-scanner support is wired up.
+    COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=enabled -Degl=enabled -Dplatforms= -Dvulkan-drivers=swrast)
 else
-    # No vulkan, lavapipe or EGL which is strictly requires shared library support
+    # No vulkan, lavapipe or EGL which strictly require shared library support
     COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=disabled -Dshared-glapi=disabled -Dgbm=disabled -Dplatforms=)
 fi
 
