@@ -6,7 +6,7 @@
 
 The [General FAQ](https://www.redox-os.org/faq/) have questions and answers of/for newcomers and end-users, while this FAQ contain organization, technical questions and answers of/for developers and testers, feel free to suggest new questions and answers.
 
-(If the following questions aren't enough, ask us in the [Chat](./chat.md))
+(If the following questions aren't enough, ask us in the [Chat](./contributing.md))
 
 - [General Questions](#general-questions)
     - [Why does Redox have unsafe Rust code?](#why-does-redox-have-unsafe-rust-code)
@@ -176,7 +176,7 @@ When statically linked, the kernel ABI can't break.
 
 ### What are the CPU requirements of Redox?
 
-Read [this](./hardware-support.md#cpu-requirements) section.
+Read [this](./ferric-hardware.md) section.
 
 ### Why Redox have its own build system?
 
@@ -202,7 +202,7 @@ Read the [Software Rendering](./graphics-windowing.md#software-rendering) sectio
 
 ### What are the software and hardware requirements for development?
 
-- If you are using the Podman Build you need any Linux or Unix-like distribution supporting Podman 4.0 or newer and FUSE 3.x (if you have problems with FUSE in the host system there's [this](./advanced-podman-build.md#installing-without-fuse) workaround to run FUSE inside the Podman container instead of host system)
+- If you are using the Podman Build you need any Linux or Unix-like distribution supporting Podman 4.0 or newer and FUSE 3.x (if you have problems with FUSE in the host system there's [this](./ferric-build.md) workaround to run FUSE inside the Podman container instead of host system)
 - If you are using the Native Build a recent Ubuntu, PopOS or Fedora version is recommended
 
 The following hardware requirements are enough for fast compilation of the system and most applications, but some heavy applications may require more.
@@ -562,7 +562,7 @@ Read the [Anonymous Commits](./coding-and-building.md#anonymous-commits) section
 
 Read the following pages:
 
-- [Literate programming](./literate-programming.md)
+- [Literate programming](./best-practices.md)
 - [Writing Documentation Correctly](./writing-docs-correctly.md)
 
 ### How can I write book documentation properly?
@@ -667,4 +667,4 @@ Read the [Kernel Panic](./troubleshooting.md#kernel-panic) section.
 
 #### Some driver is not working with my hardware, what can I do?
 
-Read the [Debug Methods](./troubleshooting.md#debug-methods) section and ask us for instructions in the [Matrix chat](./chat.md).
+Read the [Debug Methods](./troubleshooting.md#debug-methods) section and ask us for instructions in the [Matrix chat](./contributing.md).

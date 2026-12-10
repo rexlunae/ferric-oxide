@@ -60,7 +60,7 @@ RISC-V is frozen until someone needs it.
 Requiring modern hardware lets the kernel rely on features such as NX, SMEP,
 SMAP, PCID, XSAVE, x2APIC and an IOMMU instead of carrying fallbacks, and use
 CET, protection keys and AVX-512 where they exist. See
-[Hardware Support](./hardware-support.md).
+[Hardware Support](./ferric-hardware.md).
 
 ## Security in depth
 

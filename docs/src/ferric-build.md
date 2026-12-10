@@ -290,7 +290,7 @@ compiler path. It is the default when selecting Podman or RISC-V.
 Without `ferric.toml`, plain Make preserves the upstream-style configuration
 and defaults. Saving `make menuconfig` opts into the Ferric catalog. Source
 recipe inputs remain local fork sources in either mode. See the inherited
-[Podman build](podman-build.md), [build-system reference](build-system-reference.md)
+[Podman build](building-redox.md), [build-system reference](build-system-reference.md)
 and [troubleshooting](troubleshooting.md) for additional Make workflows; verify
 historical source paths against [Architecture](ferric-architecture.md).
 

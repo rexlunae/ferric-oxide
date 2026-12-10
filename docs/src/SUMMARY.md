@@ -31,9 +31,6 @@
   - [Use Cases](./redox-use-cases.md)
   - [Comparing Ferric Oxide to Other OSes](./how-redox-compares.md)
   - [Influences](./influences.md)
-  - [Hardware Support](./hardware-support.md)
-  - [Important Programs](./important-programs.md)
-  - [Related Projects](./side-projects.md)
 
 # Architecture and Design
 
@@ -50,7 +47,6 @@
   - [Windowing and Graphics](./graphics-windowing.md)
   - [Security](./security.md)
   - [Features](./features.md)
-  - [Package Management](./package-management.md)
 
 - [Schemes and Resources](./schemes-resources.md)
   - [Scheme-rooted Paths](./scheme-rooted-paths.md)
@@ -64,7 +60,6 @@
 
 - [Programs and Libraries](./programs-libraries.md)
   - [Components](./components.md)
-  - [GUI](./gui.md)
   - [Shell](./shell.md)
   - [System Tools](./system-tools.md)
 
@@ -72,28 +67,19 @@
 
 - [Getting started](./getting-started.md)
   - [Building Ferric Oxide](./building-redox.md)
-  - [Running in a Virtual Machine](./running-vm.md)
-  - [Running on Real Hardware](./real-hardware.md)
-  - [Installing](./installing.md)
-  - [Trying Out the System](./trying-out-redox.md)
-  - [Tasks](./tasks.md)
-  - [Package Manager](./pkg.md)
 
 # Contributing
 
 - [Contributing](./contributing.md)
-  - [Getting in Touch](./chat.md)
 
 - [Best practices and guidelines](./best-practices.md)
-  - [Literate programming](./literate-programming.md)
   - [Writing docs correctly](./writing-docs-correctly.md)
   - [Style](./style.md)
   - [Rusting properly](./rusting-properly.md)
   - [Avoiding Panics](./avoiding-panics.md)
   - [Testing](./testing-practices.md)
 
-- [Working on GitHub](./using-redox-gitlab.md)
-  - [Repository Structure](./repository-structure.md)
+- [Repository Structure](./repository-structure.md)
   - [Creating Proper Bug Reports](./creating-proper-bug-reports.md)
   - [Creating Proper Pull Requests](./creating-proper-pull-requests.md)
   - [Filing Issues](./filing-issues.md)
@@ -101,12 +87,8 @@
 # Building and Developing
 
 - [The Build Process](./build-process.md)
-  - [Building with Podman](./podman-build.md)
-  - [Self-hosted Development](./self-hosted.md)
-  - [From Nothing To Hello World](./nothing-to-hello-world.md)
   - [Configuration Settings](./configuration-settings.md)
   - [Build System Reference](./build-system-reference.md)
-  - [Advanced Podman Build](./advanced-podman-build.md)
   - [Advanced Native Build](./advanced-build.md)
   - [Working with ARM64](./aarch64.md)
   - [Troubleshooting the Build](./troubleshooting.md)
@@ -119,9 +101,5 @@
   - [Coding and Building](./coding-and-building.md)
   - [Including Programs](./including-programs.md)
   - [Application Porting](./porting-applications.md)
-  - [Porting Case Study](./porting-case-study.md)
-  - [Continuous Integration](./ci.md)
   - [Performance](./performance.md)
   - [System Call Tracing](./syscall-debug.md)
-  - [Quick Workflow](./quick-workflow.md)
-  - [Questions and Feedback](./asking-questions.md)

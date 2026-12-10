@@ -29,7 +29,7 @@ Redox has many programs that are available for inclusion. Each program has a rec
 
 ### Setup the Redox Build Environment
 
-- Follow the steps in the [Building Redox](./podman-build.md) or [Native Build](./building-redox.md) pages to create the Redox Build Environment on your system.
+- Follow the steps in the [Building Redox](./building-redox.md) or [Native Build](./building-redox.md) pages to create the Redox Build Environment on your system.
 - Build the system as described. This will take quite a while the first time.
 - Run the system in **QEMU**.
 

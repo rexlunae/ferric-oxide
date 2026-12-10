@@ -84,7 +84,7 @@ redoxfs-clone redox.img redox-bootable.img bootloader/build/bootloader.bin
 
 It's not possible to create a UEFI-bootable disk using this option because it creates a GPT-partitioned disk, which currently is only implemented in [redox-installer](https://gitlab.redox-os.org/redox-os/installer/). A dual boot option in the same disk is also impossible if booting from BIOS firmware.
 
-Note that you need to have `boot/kernel` and `boot/initfs` in the image to make it actually bootable. You can build those from the [main build system](./podman-build.md) or the [kernel](https://gitlab.redox-os.org/redox-os/kernel) and [base](https://gitlab.redox-os.org/redox-os/base) repositories.
+Note that you need to have `boot/kernel` and `boot/initfs` in the image to make it actually bootable. You can build those from the [main build system](./building-redox.md) or the [kernel](https://gitlab.redox-os.org/redox-os/kernel) and [base](https://gitlab.redox-os.org/redox-os/base) repositories.
 
 ### Mount a disk
 

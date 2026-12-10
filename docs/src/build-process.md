@@ -9,16 +9,12 @@ Redox still order and build the packages; replacing more of that layer with
 Cargo tooling is ongoing.
 
 - [Building Ferric Oxide](./building-redox.md): the native Cargo build.
-- [Building with Podman](./podman-build.md): the optional container build.
 - [Configuration Settings](./configuration-settings.md): `ferric.toml`,
   image configurations and the Make settings underneath.
 - [Build System Reference](./build-system-reference.md): the Make targets and
   recipe commands.
 - [What the Build Does](./build-phases.md): what each step does.
-- [From Nothing To Hello World](./nothing-to-hello-world.md): a short
-  walkthrough from a fresh checkout to a program running in the guest.
-- [Working with ARM64](./aarch64.md), [Self-hosted Development](./self-hosted.md),
-  [Advanced Podman Build](./advanced-podman-build.md),
+- [Working with ARM64](./aarch64.md),
   [Advanced Native Build](./advanced-build.md) and
   [Troubleshooting the Build](./troubleshooting.md).
 

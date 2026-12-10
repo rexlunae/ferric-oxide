@@ -26,7 +26,7 @@ for the context of each Make command.)
 `./native_bootstrap.sh` first installs the build machine's packages with
 Homebrew, `apt-get` or `dnf`, then runs the same thing. The older
 `./podman_bootstrap.sh` installs Podman and other host packages instead; see
-[Building with Podman](./podman-build.md).
+[Building with Podman](./building-redox.md).
 
 ### cargo xtask build
 

@@ -17,9 +17,9 @@ Before your first contribution, read:
   documents and code involved. Despite its name, it is written for human
   contributors as much as for coding agents.
 
-The rest of this section covers [how to get in touch](./chat.md),
+The rest of this section covers [how to get in touch](./contributing.md),
 [best practices](./best-practices.md), and
-[working on GitHub](./using-redox-gitlab.md): the repository layout, bug
+[working on GitHub](./contributing.md): the repository layout, bug
 reports, issues and pull requests.
 
 Ferric Oxide is a fork of Redox OS, but the projects are separate. Contribute
