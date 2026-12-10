@@ -43,4 +43,11 @@ clang --target="${linux_target}" -ffreestanding -nostdlib -fPIE -pie -O2 -fno-st
     "${COOKBOOK_SOURCE}/dyn_guest.c" -o "${dyn_out}"
 printf '\003' | dd of="${dyn_out}" bs=1 seek=7 count=1 conv=notrunc status=none
 chmod 0755 "${dyn_out}"
+
+parity_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-abi-parity"
+clang --target="${linux_target}" -ffreestanding -nostdlib -static -O2 -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fuse-ld=lld -Wl,--build-id=none \
+    "${COOKBOOK_SOURCE}/parity.c" -o "${parity_out}"
+printf '\003' | dd of="${parity_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+chmod 0755 "${parity_out}"
 '''

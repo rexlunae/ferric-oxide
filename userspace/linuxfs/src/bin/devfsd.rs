@@ -43,6 +43,28 @@ fn redox_main() -> ExitCode {
                 .filter(|name| name != "ptmx")
                 .collect()
         }
+
+        fn drm_card_target(&mut self) -> Option<String> {
+            let preferred = ["display.virtio-gpu", "display.ihdg", "display.vesa"];
+            let schemes = list_dir_names("/scheme");
+            for name in preferred {
+                if schemes.iter().any(|s| s == name) {
+                    let target = format!("/scheme/{name}/1");
+                    if File::open(&target).is_ok() {
+                        return Some(target);
+                    }
+                }
+            }
+            for s in schemes {
+                if s.starts_with("display.") {
+                    let target = format!("/scheme/{s}/1");
+                    if File::open(&target).is_ok() {
+                        return Some(target);
+                    }
+                }
+            }
+            None
+        }
     }
 
     let scheme_name = std::env::args()

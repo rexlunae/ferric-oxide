@@ -11,7 +11,7 @@ use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior,
 use syscall::data::{Stat, StatVfs};
 use syscall::dirent::{DirEntry, DirentBuf};
 use syscall::error::{EINVAL, EOPNOTSUPP};
-use syscall::flag::{MapFlags, MunmapFlags};
+use syscall::flag::{EventFlags, MapFlags, MunmapFlags};
 use syscall::schemev2::NewFdFlags;
 use thiserror::Error;
 
@@ -103,10 +103,12 @@ impl<F: VirtualFs> SchemeSync for Adapter<F> {
         id: usize,
         buf: &mut [u8],
         offset: u64,
-        _fcntl_flags: u32,
+        fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> syscall::Result<usize> {
-        self.fs.read(id, offset, buf).map_err(map_err)
+        self.fs
+            .read_with_flags(id, offset, buf, fcntl_flags)
+            .map_err(map_err)
     }
 
     fn write(
@@ -184,6 +186,27 @@ impl<F: VirtualFs> SchemeSync for Adapter<F> {
 
     fn fsync(&mut self, id: usize, _ctx: &CallerCtx) -> syscall::Result<()> {
         self.fs.stat(id).map(|_| ()).map_err(map_err)
+    }
+
+    fn call(
+        &mut self,
+        id: usize,
+        payload: &mut [u8],
+        metadata: &[u64],
+        ctx: &CallerCtx,
+    ) -> syscall::Result<usize> {
+        self.fs
+            .call(id, payload, metadata, caller_from_ctx(ctx))
+            .map_err(map_err)
+    }
+
+    fn fevent(
+        &mut self,
+        id: usize,
+        flags: EventFlags,
+        _ctx: &CallerCtx,
+    ) -> syscall::Result<EventFlags> {
+        self.fs.fevent(id, flags).map_err(map_err)
     }
 
     fn getdents<'buf>(

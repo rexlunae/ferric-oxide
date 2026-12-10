@@ -1242,6 +1242,11 @@ fn write_linux_stat(arch: Arch, st: &Stat, statbuf_ptr: usize) -> LinuxResult {
     } else {
         st.st_blksize
     };
+    let rdev = if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
+        st.st_dev
+    } else {
+        0
+    };
     match arch {
         Arch::X86_64 => {
             let linux_st = x86_64::Stat {
@@ -1252,7 +1257,7 @@ fn write_linux_stat(arch: Arch, st: &Stat, statbuf_ptr: usize) -> LinuxResult {
                 st_uid: st.st_uid,
                 st_gid: st.st_gid,
                 _pad0: 0,
-                st_rdev: 0,
+                st_rdev: rdev,
                 st_size: st.st_size as i64,
                 st_blksize: i64::from(blksize),
                 st_blocks: st.st_blocks as i64,
@@ -1276,7 +1281,7 @@ fn write_linux_stat(arch: Arch, st: &Stat, statbuf_ptr: usize) -> LinuxResult {
                 st_nlink: st.st_nlink.max(1),
                 st_uid: st.st_uid,
                 st_gid: st.st_gid,
-                st_rdev: 0,
+                st_rdev: rdev,
                 _pad1: 0,
                 st_size: st.st_size as i64,
                 st_blksize: blksize as i32,
@@ -1411,8 +1416,16 @@ pub(super) fn linux_statx(
             tv_nsec: st.st_mtime_nsec,
             _reserved: 0,
         },
-        stx_rdev_major: 0,
-        stx_rdev_minor: 0,
+        stx_rdev_major: if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
+            (st.st_dev >> 8) as u32
+        } else {
+            0
+        },
+        stx_rdev_minor: if (st.st_mode & syscall::flag::MODE_TYPE) == syscall::flag::MODE_CHR {
+            (st.st_dev & 0xff) as u32
+        } else {
+            0
+        },
         stx_dev_major: (st.st_dev >> 8) as u32,
         stx_dev_minor: (st.st_dev & 0xff) as u32,
         stx_mnt_id: 0,

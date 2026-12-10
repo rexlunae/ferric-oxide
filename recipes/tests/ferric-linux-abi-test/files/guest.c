@@ -2856,6 +2856,175 @@ void guest_main(uintptr_t *sp) {
         (void)sys1(NR_CLOSE, seq_s);
     }
 
+    /* --- Phase L5: /dev/input/event* (evdev), /dev/dri/card0 (DRM/KMS), st_rdev --- */
+    {
+        /* Character device st_rdev reporting (/dev/null == 1:3) */
+        struct linux_stat null_st;
+        if (sys4(NR_NEWFSTATAT, -100, (long)"/dev/null", (long)&null_st, 0) != 0 ||
+            (null_st.st_mode & 0170000) != 0020000 ||
+            null_st.st_rdev != ((1ULL << 8) | 3ULL)) {
+            fail(281, "stat(/dev/null) did not report S_IFCHR with st_rdev 1:3");
+        }
+
+        /* /sys/class/input/event0/dev == "13:64\n" */
+        if (read_text_file("/sys/class/input/event0/dev", l3buf, sizeof(l3buf)) <= 0 ||
+            !cstrcontains(l3buf, "13:64")) {
+            fail(282, "/sys/class/input/event0/dev did not contain 13:64");
+        }
+
+        /* /dev/input/event0 evdev stat, EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGBIT,
+         * O_NONBLOCK empty read (-EAGAIN), write injection, ppoll POLLIN, and read */
+        long ev_rd = sys4(NR_OPENAT, -100, (long)"/dev/input/event0", 04000 | 02000000 /* O_RDONLY|O_NONBLOCK|O_CLOEXEC */, 0);
+        long ev_wr = sys4(NR_OPENAT, -100, (long)"/dev/input/event0", 2 | 02000000 /* O_RDWR|O_CLOEXEC */, 0);
+        if (ev_rd < 0 || ev_wr < 0) {
+            fail(283, "open /dev/input/event0 failed");
+        }
+        struct linux_stat ev_st;
+        if (sys2(NR_FSTAT, ev_rd, (long)&ev_st) != 0 ||
+            (ev_st.st_mode & 0170000) != 0020000 ||
+            ev_st.st_rdev != ((13ULL << 8) | 64ULL)) {
+            fail(284, "fstat(/dev/input/event0) did not report S_IFCHR 13:64");
+        }
+        uint32_t ev_ver = 0;
+        /* EVIOCGVERSION = _IOR('E', 0x01, 4) = 0x80044501 */
+        if (sys3(NR_IOCTL, ev_rd, 0x80044501UL, (long)&ev_ver) != 0 || ev_ver != 0x00010001u) {
+            fail(285, "ioctl(EVIOCGVERSION) failed or returned unexpected version");
+        }
+        struct {
+            uint16_t bustype;
+            uint16_t vendor;
+            uint16_t product;
+            uint16_t version;
+        } ev_id = {0, 0, 0, 0};
+        /* EVIOCGID = _IOR('E', 0x02, 8) = 0x80084502 */
+        if (sys3(NR_IOCTL, ev_rd, 0x80084502UL, (long)&ev_id) != 0 || ev_id.bustype != 6) {
+            fail(286, "ioctl(EVIOCGID) failed");
+        }
+        char ev_name[32] = {0};
+        /* EVIOCGNAME(32) = _IOC(_IOC_READ, 'E', 0x06, 32) = 0x80204506 */
+        if (sys3(NR_IOCTL, ev_rd, 0x80204506UL, (long)ev_name) <= 0 ||
+            !cstrcontains(ev_name, "Ferric Virtual Keyboard")) {
+            fail(287, "ioctl(EVIOCGNAME) failed or mismatched");
+        }
+        uint8_t ev_bits[4] = {0};
+        /* EVIOCGBIT(0, 4) = _IOC(_IOC_READ, 'E', 0x20, 4) = 0x80044520 */
+        if (sys3(NR_IOCTL, ev_rd, 0x80044520UL, (long)ev_bits) != 4 || (ev_bits[0] & 0x02) == 0) {
+            fail(288, "ioctl(EVIOCGBIT(0)) did not advertise EV_KEY");
+        }
+        struct {
+            int64_t tv_sec;
+            int64_t tv_usec;
+            uint16_t type;
+            uint16_t code;
+            int32_t value;
+        } in_ev = {12, 34, 1 /* EV_KEY */, 30 /* KEY_A */, 1}, out_ev = {0, 0, 0, 0, 0};
+        if (sys3(NR_READ, ev_rd, (long)&out_ev, sizeof(out_ev)) != -11 /* -EAGAIN */) {
+            fail(289, "empty /dev/input/event0 read did not return -EAGAIN");
+        }
+        if (sys3(NR_WRITE, ev_wr, (long)&in_ev, sizeof(in_ev)) != (long)sizeof(in_ev)) {
+            fail(290, "write InputEvent to /dev/input/event0 failed");
+        }
+        struct {
+            int32_t fd;
+            int16_t events;
+            int16_t revents;
+        } ev_pfd[1] = {{(int32_t)ev_rd, 0x001 /* POLLIN */, 0}};
+        struct {
+            int64_t tv_sec;
+            int64_t tv_nsec;
+        } ev_to = {0, 0};
+        if (sys5(NR_PPOLL, (long)ev_pfd, 1, (long)&ev_to, 0, 8) != 1 ||
+            (ev_pfd[0].revents & 0x001) == 0) {
+            fail(291, "ppoll on /dev/input/event0 did not report POLLIN");
+        }
+        if (sys3(NR_READ, ev_rd, (long)&out_ev, sizeof(out_ev)) != (long)sizeof(out_ev) ||
+            out_ev.type != 1 || out_ev.code != 30 || out_ev.value != 1) {
+            fail(292, "read InputEvent from /dev/input/event0 mismatch");
+        }
+        (void)sys1(NR_CLOSE, ev_rd);
+        (void)sys1(NR_CLOSE, ev_wr);
+
+        /* /dev/dri/card0 DRM/KMS ioctl + dumb buffer mmap (runs whenever a display driver is active) */
+        long drm_fd = sys4(NR_OPENAT, -100, (long)"/dev/dri/card0", 2 | 02000000 /* O_RDWR|O_CLOEXEC */, 0);
+        if (drm_fd >= 0) {
+            struct linux_stat drm_st;
+            if (sys2(NR_FSTAT, drm_fd, (long)&drm_st) != 0 ||
+                (drm_st.st_mode & 0170000) != 0020000 ||
+                (drm_st.st_rdev >> 8) != 226ULL) {
+                fail(293, "fstat(/dev/dri/card0) did not report S_IFCHR major 226");
+            }
+            char drm_name[32] = {0};
+            char drm_date[32] = {0};
+            char drm_desc[64] = {0};
+            struct {
+                int32_t major;
+                int32_t minor;
+                int32_t patchlevel;
+                int32_t _pad;
+                uint64_t name_len;
+                uint64_t name;
+                uint64_t date_len;
+                uint64_t date;
+                uint64_t desc_len;
+                uint64_t desc;
+            } dver = {0, 0, 0, 0, sizeof(drm_name), (uint64_t)(uintptr_t)drm_name,
+                      sizeof(drm_date), (uint64_t)(uintptr_t)drm_date,
+                      sizeof(drm_desc), (uint64_t)(uintptr_t)drm_desc};
+            /* DRM_IOCTL_VERSION = _IOWR('d', 0x00, 64) = 0xC0406400 */
+            if (sys3(NR_IOCTL, drm_fd, 0xC0406400UL, (long)&dver) != 0 || dver.name_len == 0) {
+                fail(294, "DRM_IOCTL_VERSION on /dev/dri/card0 failed");
+            }
+            struct {
+                uint64_t capability;
+                uint64_t value;
+            } dcap = {1 /* DRM_CAP_DUMB_BUFFER */, 0};
+            /* DRM_IOCTL_GET_CAP = _IOWR('d', 0x0C, 16) = 0xC010640C */
+            if (sys3(NR_IOCTL, drm_fd, 0xC010640CUL, (long)&dcap) != 0 || dcap.value != 1) {
+                fail(295, "DRM_IOCTL_GET_CAP(DUMB_BUFFER) did not return 1");
+            }
+            struct {
+                uint32_t height;
+                uint32_t width;
+                uint32_t bpp;
+                uint32_t flags;
+                uint32_t handle;
+                uint32_t pitch;
+                uint64_t size;
+            } cdumb = {64, 64, 32, 0, 0, 0, 0};
+            /* DRM_IOCTL_MODE_CREATE_DUMB = _IOWR('d', 0xB2, 32) = 0xC02064B2 */
+            if (sys3(NR_IOCTL, drm_fd, 0xC02064B2UL, (long)&cdumb) != 0 ||
+                cdumb.handle == 0 || cdumb.size < 64 * 64 * 4) {
+                fail(296, "DRM_IOCTL_MODE_CREATE_DUMB failed");
+            }
+            struct {
+                uint32_t handle;
+                uint32_t pad;
+                uint64_t offset;
+            } mdumb = {cdumb.handle, 0, 0};
+            /* DRM_IOCTL_MODE_MAP_DUMB = _IOWR('d', 0xB3, 16) = 0xC01064B3 */
+            if (sys3(NR_IOCTL, drm_fd, 0xC01064B3UL, (long)&mdumb) != 0 || mdumb.offset == 0) {
+                fail(297, "DRM_IOCTL_MODE_MAP_DUMB failed");
+            }
+            uint32_t *fb_px = (uint32_t *)sys6(
+                NR_MMAP, 0, (long)cdumb.size, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, drm_fd, (long)mdumb.offset
+            );
+            if ((long)fb_px < 0 && (long)fb_px >= -4095) {
+                fail(298, "mmap of DRM dumb buffer failed");
+            }
+            fb_px[0] = 0x00FF5500u;
+            if (fb_px[0] != 0x00FF5500u) {
+                fail(299, "DRM dumb buffer write/readback failed");
+            }
+            (void)sys2(NR_MUNMAP, (long)fb_px, (long)cdumb.size);
+            uint32_t ddumb_handle = cdumb.handle;
+            /* DRM_IOCTL_MODE_DESTROY_DUMB = _IOWR('d', 0xB4, 4) = 0xC00464B4 */
+            if (sys3(NR_IOCTL, drm_fd, 0xC00464B4UL, (long)&ddumb_handle) != 0) {
+                fail(300, "DRM_IOCTL_MODE_DESTROY_DUMB failed");
+            }
+            (void)sys1(NR_CLOSE, drm_fd);
+        }
+    }
+
     /* Unknown syscall must return -ENOSYS (-38) */
     if (sys1(9999, 0) != -38) {
         fail(34, "unknown syscall did not return -ENOSYS");

@@ -5,12 +5,13 @@
 //! stdout,stderr,dri,input}`. `/dev/shm` is an in-memory read-write temporary
 //! store with POSIX permission and sticky-bit unlink enforcement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
+use ferric_linux_abi::drm_evdev::{evdev, ioc};
 use syscall::data::{Stat, StatVfs};
 use syscall::flag::{
-    AT_REMOVEDIR, MapFlags, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
-    O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
+    AT_REMOVEDIR, EVENT_READ, EVENT_WRITE, EventFlags, MapFlags, O_ACCMODE, O_APPEND, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
 };
 
 use crate::vfs::{
@@ -23,6 +24,7 @@ const DEVFS_SALT: u64 = 0x4445_5646_5300_0003;
 const SHM_PAGE_SIZE: usize = 4096;
 const SHM_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const SHM_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const EVDEV_MAX_QUEUE_LEN: usize = 256;
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +48,13 @@ pub trait DevBackend {
 
     /// Lists active slave PTY entry names under `/dev/pts`.
     fn list_pts(&mut self) -> Vec<String>;
+
+    /// Returns the live DRM VT handle path (for example
+    /// `"/scheme/display.virtio-gpu/1"` or `"/scheme/display.vesa/1"`) for
+    /// `/dev/dri/card0`, or `None` when no display driver is active.
+    fn drm_card_target(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Deterministic [`DevBackend`] for host unit tests and examples.
@@ -54,6 +63,8 @@ pub struct MockDevBackend {
     counter: u8,
     /// Synthetic PTY slave names listed in `/dev/pts`.
     pub pts_entries: Vec<String>,
+    /// Optional synthetic DRM target path exposed at `/dev/dri/card0`.
+    pub drm_target: Option<String>,
 }
 
 impl Default for MockDevBackend {
@@ -61,6 +72,7 @@ impl Default for MockDevBackend {
         Self {
             counter: 0x42,
             pts_entries: vec![String::from("0"), String::from("1")],
+            drm_target: Some(String::from("/scheme/display.virtio-gpu/1")),
         }
     }
 }
@@ -76,6 +88,10 @@ impl DevBackend for MockDevBackend {
 
     fn list_pts(&mut self) -> Vec<String> {
         self.pts_entries.clone()
+    }
+
+    fn drm_card_target(&mut self) -> Option<String> {
+        self.drm_target.clone()
     }
 }
 
@@ -157,6 +173,42 @@ impl ShmInode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvdevDevice {
+    Keyboard,
+    Pointer,
+}
+
+impl EvdevDevice {
+    const fn minor(self) -> u64 {
+        match self {
+            Self::Keyboard => evdev::EVDEV_MINOR_BASE,
+            Self::Pointer => evdev::EVDEV_MINOR_BASE + 1,
+        }
+    }
+
+    const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Keyboard => b"Ferric Virtual Keyboard\0",
+            Self::Pointer => b"Ferric Virtual Pointer\0",
+        }
+    }
+
+    const fn phys(self) -> &'static [u8] {
+        match self {
+            Self::Keyboard => b"ferric/input0\0",
+            Self::Pointer => b"ferric/input1\0",
+        }
+    }
+
+    const fn product_id(self) -> u16 {
+        match self {
+            Self::Keyboard => 0x0001,
+            Self::Pointer => 0x0002,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum DevHandleKind {
     Directory(Vec<DirRecord>),
@@ -165,6 +217,14 @@ enum DevHandleKind {
     Zero,
     Full,
     Random,
+    Evdev {
+        device: EvdevDevice,
+        readable: bool,
+        writable: bool,
+        grabbed: bool,
+        clock_id: u32,
+        queue: VecDeque<evdev::InputEvent>,
+    },
     ShmFile {
         inode_id: u64,
         readable: bool,
@@ -476,6 +536,65 @@ impl<B: DevBackend> DevFs<B> {
             mode,
         ))
     }
+
+    fn open_evdev(
+        &mut self,
+        norm_path: &str,
+        raw_path: &str,
+        flags: usize,
+        device: EvdevDevice,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        if raw_path.ends_with('/') {
+            return Err(FsError::NotDirectory);
+        }
+        if (flags & O_DIRECTORY) != 0 && (flags & O_STAT) == 0 {
+            return Err(FsError::NotDirectory);
+        }
+        if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+            return Err(FsError::AlreadyExists);
+        }
+        let acc = flags & O_ACCMODE;
+        let is_stat = (flags & O_STAT) != 0;
+        let readable = !is_stat && (acc == 0 || acc == O_RDONLY || acc == (O_RDONLY | O_WRONLY));
+        let writable = !is_stat && (acc == O_WRONLY || acc == (O_RDONLY | O_WRONLY));
+        if writable && caller.uid != 0 {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(self.insert_handle(
+            norm_path.to_owned(),
+            DevHandleKind::Evdev {
+                device,
+                readable,
+                writable,
+                grabbed: false,
+                clock_id: 1, // CLOCK_MONOTONIC
+                queue: VecDeque::new(),
+            },
+            0,
+            0,
+            0o644,
+        ))
+    }
+
+    fn push_evdev_events(&mut self, device: EvdevDevice, events: &[evdev::InputEvent]) {
+        for handle in self.handles.values_mut() {
+            if let DevHandleKind::Evdev {
+                device: h_dev,
+                ref mut queue,
+                ..
+            } = handle.kind
+                && h_dev == device
+            {
+                for &ev in events {
+                    if queue.len() >= EVDEV_MAX_QUEUE_LEN {
+                        let _ = queue.pop_front();
+                    }
+                    queue.push_back(ev);
+                }
+            }
+        }
+    }
 }
 
 impl<B: DevBackend> VirtualFs for DevFs<B> {
@@ -584,23 +703,43 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             ["shm", name] => self.open_shm_file(name, flags, path, caller),
             ["dri"] => {
                 check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                let mut entries = Vec::new();
+                if self.backend.drm_card_target().is_some() {
+                    entries.push(dir_rec("/dri/card0", "card0", NodeKind::Symlink));
+                }
                 Ok(self.insert_handle(
                     String::from("/dri"),
-                    DevHandleKind::Directory(Vec::new()),
+                    DevHandleKind::Directory(entries),
                     0,
                     0,
                     0o755,
                 ))
             }
+            ["dri", "card0"] => {
+                let target = self.backend.drm_card_target().ok_or(FsError::NotFound)?;
+                self.open_symlink("/dri/card0", target, flags, path)
+            }
             ["input"] => {
                 check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                let entries = vec![
+                    dir_rec("/input/event0", "event0", NodeKind::CharDevice),
+                    dir_rec("/input/event1", "event1", NodeKind::CharDevice),
+                ];
                 Ok(self.insert_handle(
                     String::from("/input"),
-                    DevHandleKind::Directory(Vec::new()),
+                    DevHandleKind::Directory(entries),
                     0,
                     0,
                     0o755,
                 ))
+            }
+            ["input", name @ ("event0" | "event1")] => {
+                let device = if *name == "event0" {
+                    EvdevDevice::Keyboard
+                } else {
+                    EvdevDevice::Pointer
+                };
+                self.open_evdev(&format!("/input/{name}"), path, flags, device, caller)
             }
             _ => Err(FsError::NotFound),
         }
@@ -636,6 +775,49 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
     }
 
     fn read(&mut self, id: HandleId, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.read_with_flags(id, offset, buf, 0)
+    }
+
+    fn read_with_flags(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        buf: &mut [u8],
+        _fcntl_flags: u32,
+    ) -> Result<usize, FsError> {
+        let is_evdev = matches!(self.handles.get(id)?.kind, DevHandleKind::Evdev { .. });
+        if is_evdev {
+            let h = self.handles.get_mut(id)?;
+            let DevHandleKind::Evdev {
+                readable,
+                ref mut queue,
+                ..
+            } = h.kind
+            else {
+                return Err(FsError::BadHandle);
+            };
+            if !readable {
+                return Err(FsError::BadHandle);
+            }
+            if buf.len() < evdev::InputEvent::WIRE_SIZE {
+                return Err(FsError::InvalidArgument);
+            }
+            if queue.is_empty() {
+                return Err(FsError::WouldBlock);
+            }
+            let max_events = buf.len() / evdev::InputEvent::WIRE_SIZE;
+            let mut written = 0usize;
+            for _ in 0..max_events {
+                let Some(ev) = queue.pop_front() else {
+                    break;
+                };
+                let bytes = ev.to_bytes();
+                let next = written.saturating_add(evdev::InputEvent::WIRE_SIZE);
+                buf[written..next].copy_from_slice(&bytes);
+                written = next;
+            }
+            return Ok(written);
+        }
         let kind = self.handles.get(id)?.kind.clone();
         match kind {
             DevHandleKind::Directory(_) => Err(FsError::IsDirectory),
@@ -646,6 +828,7 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 Ok(buf.len())
             }
             DevHandleKind::Random => self.backend.fill_random(buf),
+            DevHandleKind::Evdev { .. } => Err(FsError::BadHandle),
             DevHandleKind::ShmFile {
                 inode_id, readable, ..
             } => {
@@ -675,6 +858,24 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             DevHandleKind::Symlink(_) => Err(FsError::BadHandle),
             DevHandleKind::Null | DevHandleKind::Zero | DevHandleKind::Random => Ok(buf.len()),
             DevHandleKind::Full => Err(FsError::NoSpace),
+            DevHandleKind::Evdev {
+                device, writable, ..
+            } => {
+                if !writable {
+                    return Err(FsError::BadHandle);
+                }
+                if buf.is_empty() || !buf.len().is_multiple_of(evdev::InputEvent::WIRE_SIZE) {
+                    return Err(FsError::InvalidArgument);
+                }
+                let mut events = Vec::with_capacity(buf.len() / evdev::InputEvent::WIRE_SIZE);
+                for chunk in buf.chunks_exact(evdev::InputEvent::WIRE_SIZE) {
+                    let arr: [u8; evdev::InputEvent::WIRE_SIZE] =
+                        chunk.try_into().map_err(|_| FsError::InvalidArgument)?;
+                    events.push(evdev::InputEvent::from_bytes(&arr));
+                }
+                self.push_evdev_events(device, &events);
+                Ok(buf.len())
+            }
             DevHandleKind::ShmFile {
                 inode_id, writable, ..
             } => {
@@ -713,6 +914,143 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         self.handles
             .get(id)
             .is_ok_and(|h| matches!(h.kind, DevHandleKind::ShmFile { .. }))
+    }
+
+    fn call(
+        &mut self,
+        id: HandleId,
+        payload: &mut [u8],
+        metadata: &[u64],
+        _caller: Caller,
+    ) -> Result<usize, FsError> {
+        let h = self.handles.get_mut(id)?;
+        let DevHandleKind::Evdev {
+            device,
+            ref mut grabbed,
+            ref mut clock_id,
+            ..
+        } = h.kind
+        else {
+            return Err(FsError::NotTty);
+        };
+        if metadata.first().copied() != Some(evdev::EVDEV_CALL_TAG) {
+            return Err(FsError::NotTty);
+        }
+        let Some(&req) = metadata.get(1) else {
+            return Err(FsError::InvalidArgument);
+        };
+        let nr = ioc::nr(req as usize);
+        match nr {
+            evdev::NR_GVERSION => {
+                if payload.len() < 4 {
+                    return Err(FsError::InvalidArgument);
+                }
+                payload[..4].copy_from_slice(&evdev::EV_VERSION.to_ne_bytes());
+                Ok(0)
+            }
+            evdev::NR_GID => {
+                if payload.len() < 8 {
+                    return Err(FsError::InvalidArgument);
+                }
+                let id_struct = evdev::InputId {
+                    bustype: evdev::BUS_VIRTUAL,
+                    vendor: 0x1AF4,
+                    product: device.product_id(),
+                    version: 0x0100,
+                };
+                payload[..8].copy_from_slice(&id_struct.to_bytes());
+                Ok(0)
+            }
+            evdev::NR_GNAME => Ok(copy_cstr_to_payload(device.name(), payload)),
+            evdev::NR_GPHYS => Ok(copy_cstr_to_payload(device.phys(), payload)),
+            evdev::NR_GUNIQ => Ok(copy_cstr_to_payload(b"\0", payload)),
+            evdev::NR_GPROP => {
+                payload.fill(0);
+                Ok(payload.len())
+            }
+            nr if (evdev::NR_GBIT_BASE..evdev::NR_GBIT_BASE + 0x20).contains(&nr) => {
+                let ev_type = u16::from(nr.saturating_sub(evdev::NR_GBIT_BASE));
+                payload.fill(0);
+                match ev_type {
+                    0 => {
+                        evdev::set_bit(payload, usize::from(evdev::EV_SYN));
+                        evdev::set_bit(payload, usize::from(evdev::EV_KEY));
+                        if device == EvdevDevice::Pointer {
+                            evdev::set_bit(payload, usize::from(evdev::EV_REL));
+                        }
+                    }
+                    evdev::EV_KEY => match device {
+                        EvdevDevice::Keyboard => {
+                            for key in 1usize..=127 {
+                                evdev::set_bit(payload, key);
+                            }
+                        }
+                        EvdevDevice::Pointer => {
+                            evdev::set_bit(payload, usize::from(evdev::BTN_LEFT));
+                            evdev::set_bit(payload, usize::from(evdev::BTN_RIGHT));
+                            evdev::set_bit(payload, usize::from(evdev::BTN_MIDDLE));
+                        }
+                    },
+                    evdev::EV_REL if device == EvdevDevice::Pointer => {
+                        evdev::set_bit(payload, usize::from(evdev::REL_X));
+                        evdev::set_bit(payload, usize::from(evdev::REL_Y));
+                        evdev::set_bit(payload, usize::from(evdev::REL_WHEEL));
+                    }
+                    _ => {}
+                }
+                Ok(payload.len())
+            }
+            nr if (evdev::NR_GABS_BASE..evdev::NR_GABS_BASE + 0x40).contains(&nr) => {
+                if payload.len() < 24 {
+                    return Err(FsError::InvalidArgument);
+                }
+                payload[..24].copy_from_slice(&evdev::InputAbsInfo::default().to_bytes());
+                Ok(0)
+            }
+            evdev::NR_GRAB => {
+                if payload.len() >= 4 {
+                    let v = i32::from_ne_bytes(
+                        payload[..4]
+                            .try_into()
+                            .map_err(|_| FsError::InvalidArgument)?,
+                    );
+                    *grabbed = v != 0;
+                }
+                Ok(0)
+            }
+            evdev::NR_SCLOCKID => {
+                if payload.len() < 4 {
+                    return Err(FsError::InvalidArgument);
+                }
+                *clock_id = u32::from_ne_bytes(
+                    payload[..4]
+                        .try_into()
+                        .map_err(|_| FsError::InvalidArgument)?,
+                );
+                Ok(0)
+            }
+            _ => Err(FsError::NotTty),
+        }
+    }
+
+    fn fevent(&mut self, id: HandleId, flags: EventFlags) -> Result<EventFlags, FsError> {
+        let h = self.handles.get(id)?;
+        let DevHandleKind::Evdev {
+            writable,
+            ref queue,
+            ..
+        } = h.kind
+        else {
+            return Err(FsError::NotPermitted);
+        };
+        let mut out = EventFlags::empty();
+        if flags.contains(EVENT_READ) && !queue.is_empty() {
+            out |= EVENT_READ;
+        }
+        if flags.contains(EVENT_WRITE) && writable {
+            out |= EVENT_WRITE;
+        }
+        Ok(out)
     }
 
     fn mmap_prep(
@@ -858,7 +1196,8 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             DevHandleKind::Null
             | DevHandleKind::Zero
             | DevHandleKind::Full
-            | DevHandleKind::Random => (
+            | DevHandleKind::Random
+            | DevHandleKind::Evdev { .. } => (
                 synthetic_inode(DEVFS_SALT, &h.path),
                 NodeKind::CharDevice,
                 0,
@@ -875,7 +1214,11 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 (shm_inode_number(*inode_id), NodeKind::Regular, sz, u, g, p)
             }
         };
-        Ok(make_stat(ino, kind, perm, uid, gid, size))
+        let mut st = make_stat(ino, kind, perm, uid, gid, size);
+        if let Some((major, minor)) = char_dev_rdev(&h.kind, &h.path) {
+            st.st_dev = (major << 8) | (minor & 0xff);
+        }
+        Ok(st)
     }
 
     fn statvfs(&self, id: HandleId) -> Result<StatVfs, FsError> {
@@ -938,6 +1281,33 @@ fn check_perm(
         return Err(FsError::PermissionDenied);
     }
     Ok(())
+}
+
+fn copy_cstr_to_payload(src: &[u8], dst: &mut [u8]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    if n < dst.len() {
+        dst[n..].fill(0);
+    } else if let Some(last) = dst.last_mut() {
+        *last = 0;
+    }
+    n
+}
+
+fn char_dev_rdev(kind: &DevHandleKind, path: &str) -> Option<(u64, u64)> {
+    match kind {
+        DevHandleKind::Null => Some((1, 3)),
+        DevHandleKind::Zero => Some((1, 5)),
+        DevHandleKind::Full => Some((1, 7)),
+        DevHandleKind::Random => Some((1, if path == "/urandom" { 9 } else { 8 })),
+        DevHandleKind::Evdev { device, .. } => Some((evdev::INPUT_MAJOR, device.minor())),
+        DevHandleKind::Directory(_) | DevHandleKind::Symlink(_) | DevHandleKind::ShmFile { .. } => {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1162,5 +1532,119 @@ mod tests {
             .expect("quota refunded");
         fs.close(fd2);
         fs.close(fd);
+    }
+
+    #[test]
+    fn evdev_and_drm_nodes_expose_linux_rdev_ioctls_and_event_queue() {
+        let mut fs = DevFs::new(MockDevBackend::default());
+        let root = Caller::root();
+        let user = Caller::new(10, 1000, 1000);
+
+        // `/dev/dri/card0` redirects to the active display VT handle when present.
+        let dri_dir = fs.open("dri", O_RDONLY | O_DIRECTORY, root).expect("dri");
+        let dri_names: Vec<String> = fs
+            .entries(dri_dir)
+            .expect("entries")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(dri_names, vec![String::from("card0")]);
+        let card = fs.open("dri/card0", O_SYMLINK, root).expect("card0 link");
+        let mut link_buf = [0u8; 64];
+        let n = fs.read(card, 0, &mut link_buf).expect("readlink");
+        assert_eq!(&link_buf[..n], b"/scheme/display.virtio-gpu/1");
+        fs.close(card);
+        fs.close(dri_dir);
+
+        // `/dev/input/event0` (keyboard, 13:64) and `event1` (pointer, 13:65).
+        assert_eq!(
+            fs.open("input/event0", O_RDWR, user)
+                .expect_err("non-root write"),
+            FsError::PermissionDenied
+        );
+        let ev_rd = fs.open("input/event0", O_RDONLY, user).expect("ev_rd");
+        let ev_wr = fs.open("input/event0", O_RDWR, root).expect("ev_wr");
+        let st = fs.stat(ev_rd).expect("stat");
+        assert_eq!(st.st_dev >> 8, evdev::INPUT_MAJOR);
+        assert_eq!(st.st_dev & 0xff, evdev::EVDEV_MINOR_BASE);
+
+        // Empty non-blocking read returns WouldBlock and fevent reports no EVENT_READ.
+        let mut raw = [0u8; 24];
+        assert_eq!(
+            fs.read_with_flags(ev_rd, 0, &mut raw, 0)
+                .expect_err("empty"),
+            FsError::WouldBlock
+        );
+        assert_eq!(
+            fs.fevent(ev_rd, EVENT_READ).expect("fevent"),
+            EventFlags::empty()
+        );
+
+        // EVIOCGVERSION, EVIOCGNAME, and EVIOCGBIT ioctls via `call`.
+        let mut ver = [0u8; 4];
+        let req_ver = u64::from(ioc::encode(
+            ioc::READ,
+            evdev::IOCTL_BASE,
+            evdev::NR_GVERSION,
+            4,
+        ));
+        assert_eq!(
+            fs.call(ev_rd, &mut ver, &[evdev::EVDEV_CALL_TAG, req_ver], user)
+                .expect("EVIOCGVERSION"),
+            0
+        );
+        assert_eq!(u32::from_ne_bytes(ver), evdev::EV_VERSION);
+
+        let mut name_buf = [0u8; 32];
+        let req_name = u64::from(ioc::encode(
+            ioc::READ,
+            evdev::IOCTL_BASE,
+            evdev::NR_GNAME,
+            32,
+        ));
+        let name_len = fs
+            .call(
+                ev_rd,
+                &mut name_buf,
+                &[evdev::EVDEV_CALL_TAG, req_name],
+                user,
+            )
+            .expect("EVIOCGNAME");
+        assert!(name_len > 0);
+        assert!(name_buf.starts_with(b"Ferric Virtual Keyboard\0"));
+
+        let mut evbits = [0u8; 4];
+        let req_bits = u64::from(ioc::encode(
+            ioc::READ,
+            evdev::IOCTL_BASE,
+            evdev::NR_GBIT_BASE,
+            4,
+        ));
+        assert_eq!(
+            fs.call(ev_rd, &mut evbits, &[evdev::EVDEV_CALL_TAG, req_bits], user)
+                .expect("EVIOCGBIT"),
+            4
+        );
+        assert_ne!(evbits[0] & (1 << evdev::EV_KEY), 0);
+
+        // Root write injects an InputEvent broadcast to open readers.
+        let sent = evdev::InputEvent {
+            tv_sec: 1,
+            tv_usec: 2,
+            type_: evdev::EV_KEY,
+            code: 30,
+            value: 1,
+        };
+        assert_eq!(
+            fs.write_with_flags(ev_wr, 0, &sent.to_bytes(), 0)
+                .expect("inject"),
+            24
+        );
+        assert_eq!(fs.fevent(ev_rd, EVENT_READ).expect("fevent"), EVENT_READ);
+        assert_eq!(fs.read_with_flags(ev_rd, 0, &mut raw, 0).expect("read"), 24);
+        assert_eq!(evdev::InputEvent::from_bytes(&raw), sent);
+
+        fs.close(ev_rd);
+        fs.close(ev_wr);
     }
 }

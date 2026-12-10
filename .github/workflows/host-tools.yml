@@ -53,6 +53,7 @@ on:
       - "recipes/tests/ferric-time-test/**"
       - "recipes/tests/ferric-trace-test/**"
       - "recipes/tests/ferric-xstate-test/**"
+      - "recipes/tests/ferric-linux-abi-test/**"
       - "recipes/tests/ferric-perf/**"
       - "recipes/data/ca-certificates/**"
       - ".github/workflows/host-tools.yml"
@@ -114,6 +115,8 @@ jobs:
         run: bash scripts/ferric-ci/test-check-oneshot-log.sh
       - name: Image runner disk preparation tests
         run: bash scripts/ferric-ci/test-prepare-image-runner.sh
+      - name: Linux ABI parity cross-test (native Linux)
+        run: bash scripts/ferric-ci/test-linux-abi-parity.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Test

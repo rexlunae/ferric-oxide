@@ -122,6 +122,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         _scheme_data: &mut Self::SchemeData,
         stat: &mut syscall::Stat,
     ) -> Result<()> {
+        stat.st_mode = syscall::MODE_CHR | 0o660;
         stat.st_dev = 226 /*DRM_MAJOR*/ << 8;
         Ok(())
     }

@@ -40,6 +40,7 @@
 extern crate alloc;
 
 pub mod arch;
+pub mod drm_evdev;
 pub mod elf;
 pub mod errno;
 pub mod fs;
