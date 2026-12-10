@@ -1,0 +1,7 @@
+[unit]
+description = "Linux ABI /run tmpfs daemon (/scheme/run)"
+
+[service]
+cmd = "/scheme/initfs/bin/ramfs"
+args = ["run"]
+type = { scheme = "run" }
