@@ -29,6 +29,7 @@ unsafe impl DrmEvent for drm_sys::drm_event_vblank {}
 #[derive(Debug)]
 pub(crate) struct DrmHandle<T: GraphicsAdapter> {
     pub(crate) vt: usize,
+    pub(crate) card_minor: u64,
     pub(crate) client_name: [u8; DRM_CLIENT_NAME_MAX_LEN as usize],
     pub(crate) unique: Option<String>,
     pub(crate) supports_universal_planes: bool,
@@ -43,9 +44,10 @@ pub(crate) struct DrmHandle<T: GraphicsAdapter> {
 }
 
 impl<T: GraphicsAdapter> DrmHandle<T> {
-    pub(crate) fn new(vt: usize) -> Self {
+    pub(crate) fn new(vt: usize, card_minor: u64) -> Self {
         DrmHandle {
             vt,
+            card_minor,
             client_name: [0; _],
             unique: None,
             supports_universal_planes: false,
@@ -127,7 +129,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
         stat: &mut syscall::Stat,
     ) -> Result<()> {
         stat.st_mode = syscall::MODE_CHR | 0o660;
-        stat.st_dev = 226 /*DRM_MAJOR*/ << 8;
+        stat.st_dev = (226 /*DRM_MAJOR*/ << 8) | (self.card_minor & 0xff);
         Ok(())
     }
 

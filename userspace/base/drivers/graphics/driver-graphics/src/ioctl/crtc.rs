@@ -6,7 +6,7 @@ use drm_sys::{
     DRM_EVENT_FLIP_COMPLETE, DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT, drm_color_lut,
     drm_event, drm_event_vblank,
 };
-use syscall::{EINVAL, Error};
+use syscall::{EACCES, EINVAL, Error};
 
 use crate::kms::connector::KmsConnector;
 use crate::kms::objects::{KmsObjectId, KmsObjects};
@@ -219,32 +219,52 @@ pub(super) fn page_flip<T: GraphicsAdapter>(
     if (data.flags() & !allowed_flags) != 0 {
         return Err(Error::new(EINVAL));
     }
+    if handle.vt != active_vt {
+        // Never report a completed flip when this handle's VT is not active on
+        // the display adapter.
+        return Err(Error::new(EACCES));
+    }
     let crtc_id = KmsObjectId(data.crtc_id());
     let crtc = objects.get_crtc(crtc_id)?;
     let fb = objects.get_framebuffer(KmsObjectId(data.fb_id()))?;
     let plane = objects.get_plane(crtc.primary_plane)?;
 
     let vt_state = vts.get_mut(&handle.vt).ok_or(Error::new(EINVAL))?;
-    let new_plane_state = &mut vt_state.plane_state[plane.plane_index as usize];
-    new_plane_state.fb = Some(fb);
-    new_plane_state.crtc_id = Some(crtc_id);
-
-    if handle.vt == active_vt {
-        adapter.set_plane(objects, plane, new_plane_state.clone(), None)?;
+    let crtc_has_mode = vt_state
+        .crtc_state
+        .get(crtc.crtc_index as usize)
+        .is_some_and(|st| st.mode.is_some());
+    let crtc_has_connector = vt_state
+        .connector_state
+        .iter()
+        .any(|c| c.crtc_id == crtc_id);
+    if !crtc_has_mode || !crtc_has_connector {
+        // Reject flips on unconfigured/disabled CRTCs before mutating plane state.
+        return Err(Error::new(EINVAL));
     }
 
+    let mut next_plane_state = vt_state.plane_state[plane.plane_index as usize].clone();
+    next_plane_state.fb = Some(fb);
+    next_plane_state.crtc_id = Some(crtc_id);
+
+    adapter.set_plane(objects, plane, next_plane_state.clone(), None)?;
+    vt_state.plane_state[plane.plane_index as usize] = next_plane_state;
+
     if (data.flags() & DRM_MODE_PAGE_FLIP_EVENT) != 0 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        // Stamp with CLOCK_MONOTONIC to match `DRM_CAP_TIMESTAMP_MONOTONIC = 1`.
+        let (tv_sec, tv_usec) = match libredox::call::clock_gettime(libredox::flag::CLOCK_MONOTONIC)
+        {
+            Ok(ts) => (ts.tv_sec as u32, (ts.tv_nsec / 1_000) as u32),
+            Err(_) => (0, 0),
+        };
         handle.push_event(drm_event_vblank {
             base: drm_event {
                 type_: DRM_EVENT_FLIP_COMPLETE,
                 length: size_of::<drm_event_vblank>() as u32,
             },
             user_data: data.user_data(),
-            tv_sec: now.as_secs() as u32,
-            tv_usec: now.subsec_micros(),
+            tv_sec,
+            tv_usec,
             sequence: data.sequence(),
             crtc_id: data.crtc_id(),
         });

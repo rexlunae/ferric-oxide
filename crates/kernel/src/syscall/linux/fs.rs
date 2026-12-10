@@ -290,8 +290,8 @@ fn route_abs_to_scheme(abs_path: &str, root_prefix: &str) -> (String, String, Op
                 fallback_file_rel(abs_path),
             ),
             Some(DevNode::Random) if rel == "urandom" => (
-                String::from("dev"),
-                String::from(rel),
+                String::from("rand"),
+                String::from("urandom"),
                 fallback_file_rel(abs_path),
             ),
             Some(DevNode::Random) => (

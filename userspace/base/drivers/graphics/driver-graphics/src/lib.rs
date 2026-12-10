@@ -415,12 +415,24 @@ impl<T: GraphicsAdapter> ResourceSync for SchemeRoot<T> {
             return Err(Error::new(EINVAL));
         }
 
-        let vt = path.parse::<usize>().map_err(|_| Error::new(EINVAL))?;
+        let mut parts = path.split('/');
+        let vt = parts
+            .next()
+            .ok_or(Error::new(EINVAL))?
+            .parse::<usize>()
+            .map_err(|_| Error::new(EINVAL))?;
+        let card_minor = match parts.next() {
+            None => 0u64,
+            Some(minor_str) => minor_str.parse::<u64>().map_err(|_| Error::new(EINVAL))?,
+        };
+        if parts.next().is_some() {
+            return Err(Error::new(EINVAL));
+        }
 
         // Ensure the VT exists such that the rest of the methods can freely access it.
         GraphicsSchemeData::get_or_create_vt(&scheme_data.objects, &mut scheme_data.vts, vt);
 
-        let handle = GraphicsResource::DrmHandle(DrmHandle::new(vt));
+        let handle = GraphicsResource::DrmHandle(DrmHandle::new(vt, card_minor));
 
         Ok(ResourceOpenResult::ThisScheme {
             data: handle,

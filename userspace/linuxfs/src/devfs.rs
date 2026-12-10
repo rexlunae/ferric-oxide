@@ -61,6 +61,16 @@ pub trait DevBackend {
     /// Returns [`FsError`] if the underlying entropy source fails.
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<usize, FsError>;
 
+    /// Mixes caller-supplied entropy into the system CSPRNG (`/dev/random`,
+    /// `/dev/urandom` root writes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the entropy sink rejects the write.
+    fn write_random(&mut self, buf: &[u8]) -> Result<usize, FsError> {
+        Ok(buf.len())
+    }
+
     /// Lists active slave PTY entry names under `/dev/pts`.
     fn list_pts(&mut self) -> Vec<String>;
 
@@ -124,6 +134,8 @@ pub struct MockDevBackend {
     pub monotonic_clock: (i64, i64),
     /// Records card indices opened via `on_drm_open`.
     pub opened_drm_cards: Vec<usize>,
+    /// Records entropy bytes written through `write_random`.
+    pub written_entropy: Vec<u8>,
 }
 
 impl Default for MockDevBackend {
@@ -131,11 +143,12 @@ impl Default for MockDevBackend {
         Self {
             counter: 0x42,
             pts_entries: vec![String::from("0"), String::from("1")],
-            drm_targets: vec![String::from("/scheme/display.virtio-gpu/2")],
+            drm_targets: vec![String::from("/scheme/display.virtio-gpu/7/0")],
             pending_inputs: Vec::new(),
             realtime_clock: (1_700_000_000, 123_456),
             monotonic_clock: (42, 654_321),
             opened_drm_cards: Vec::new(),
+            written_entropy: Vec::new(),
         }
     }
 }
@@ -146,6 +159,11 @@ impl DevBackend for MockDevBackend {
             *slot = self.counter;
             self.counter = self.counter.wrapping_add(17);
         }
+        Ok(buf.len())
+    }
+
+    fn write_random(&mut self, buf: &[u8]) -> Result<usize, FsError> {
+        self.written_entropy.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -437,17 +455,69 @@ impl OrbInputTranslator {
     }
 }
 
-/// Maps an XT/PS2 Set 1 scancode produced by Redox `inputd` to a Linux
-/// `input-event-codes.h` `KEY_*` keycode.
-fn map_orb_scancode_to_linux_key(scancode: u8) -> Option<u16> {
+/// Maps a Redox `orbclient` key identifier (`K_*` from `orbclient::event`) to
+/// the corresponding Linux `input-event-codes.h` `KEY_*` code.
+///
+/// Orbclient uses XT Set 1 numbers for the main typing block (`0x01..=0x46`
+/// except `K_PRTSC = 0x37`), reuses `0x47..=0x53` exclusively for navigation
+/// keys (`K_HOME`, `K_UP`, `K_PGUP`, `K_LEFT`, `K_RIGHT`, `K_END`, `K_DOWN`,
+/// `K_PGDN`, `K_INS`, `K_DEL`), places numpad keys in `0x70..=0x7F`, and
+/// places media keys at `0x80+`.
+#[must_use]
+pub fn map_orb_scancode_to_linux_key(scancode: u8) -> Option<u16> {
     match scancode {
-        0 => None,
-        0x01..=0x58 => Some(u16::from(scancode)),
+        // Print Screen (`K_PRTSC = 0x37` -> `KEY_SYSRQ = 99`).
+        0x37 => Some(99),
+        // Main alphanumeric, modifier, and F1..F10 block (1:1 with Linux KEY_*).
+        0x01..=0x36 | 0x38..=0x46 => Some(u16::from(scancode)),
+        // Navigation cluster (`0x47..=0x53` in Orbclient are navigation keys, not KP).
+        0x47 => Some(102), // KEY_HOME
+        0x48 => Some(103), // KEY_UP
+        0x49 => Some(104), // KEY_PAGEUP
+        0x4B => Some(105), // KEY_LEFT
+        0x4D => Some(106), // KEY_RIGHT
+        0x4F => Some(107), // KEY_END
+        0x50 => Some(108), // KEY_DOWN
+        0x51 => Some(109), // KEY_PAGEDOWN
+        0x52 => Some(110), // KEY_INSERT
+        0x53 => Some(111), // KEY_DELETE
+        // F11, F12.
+        0x57 => Some(87), // KEY_F11
+        0x58 => Some(88), // KEY_F12
+        // System / Super / Menu keys.
         0x5B => Some(125), // KEY_LEFTMETA
         0x5C => Some(126), // KEY_RIGHTMETA
         0x5D => Some(127), // KEY_COMPOSE
-        0x64 => Some(97),  // KEY_RIGHTCTRL / AltGr
-        other => Some(u16::from(other)),
+        0x5E => Some(116), // KEY_POWER
+        0x5F => Some(142), // KEY_SLEEP
+        // Right Ctrl / AltGr (`K_RIGHT_CTRL` / `K_ALT_GR = 0x64`).
+        0x64 => Some(97), // KEY_RIGHTCTRL
+        // Numpad cluster (`0x70..=0x7F` in Orbclient).
+        0x70 => Some(82), // KEY_KP0
+        0x71 => Some(79), // KEY_KP1
+        0x72 => Some(80), // KEY_KP2
+        0x73 => Some(81), // KEY_KP3
+        0x74 => Some(75), // KEY_KP4
+        0x75 => Some(76), // KEY_KP5
+        0x76 => Some(77), // KEY_KP6
+        0x77 => Some(71), // KEY_KP7
+        0x78 => Some(72), // KEY_KP8
+        0x79 => Some(73), // KEY_KP9
+        0x7A => Some(83), // KEY_KPDOT
+        0x7B => Some(74), // KEY_KPMINUS
+        0x7C => Some(78), // KEY_KPPLUS
+        0x7D => Some(55), // KEY_KPASTERISK
+        0x7E => Some(98), // KEY_KPSLASH
+        0x7F => Some(96), // KEY_KPENTER
+        // Media keys (`0x80 + scancode` in Orbclient).
+        0x90 => Some(165), // KEY_PREVIOUSSONG (K_MEDIA_REWIND)
+        0x99 => Some(163), // KEY_NEXTSONG (K_MEDIA_FAST_FORWARD)
+        0xA0 => Some(113), // KEY_MUTE (K_VOLUME_TOGGLE)
+        0xA2 => Some(164), // KEY_PLAYPAUSE (K_MEDIA_PLAY_PAUSE)
+        0xA4 => Some(166), // KEY_STOPCD (K_MEDIA_STOP)
+        0xAE => Some(114), // KEY_VOLUMEDOWN (K_VOLUME_DOWN)
+        0xB0 => Some(115), // KEY_VOLUMEUP (K_VOLUME_UP)
+        _ => None,
     }
 }
 
@@ -513,6 +583,10 @@ struct DevHandle {
     perm: u16,
 }
 
+/// Maximum normalized absolute pointer coordinate emitted by Redox input
+/// drivers (`ps2d` vmmouse and `usbhidd` both scale to `0..=65535`).
+const EVDEV_ABS_MAX: i32 = 65_535;
+
 /// Virtual `/dev` filesystem served by `devfsd`.
 pub struct DevFs<B: DevBackend> {
     backend: B,
@@ -523,6 +597,8 @@ pub struct DevFs<B: DevBackend> {
     shm_allocated_bytes: usize,
     shm_total_cap: usize,
     readable_notifications: Vec<HandleId>,
+    last_abs_x: i32,
+    last_abs_y: i32,
 }
 
 impl<B: DevBackend> DevFs<B> {
@@ -544,6 +620,8 @@ impl<B: DevBackend> DevFs<B> {
             shm_allocated_bytes: 0,
             shm_total_cap,
             readable_notifications: Vec::new(),
+            last_abs_x: 0,
+            last_abs_y: 0,
         }
     }
 
@@ -832,7 +910,10 @@ impl<B: DevBackend> DevFs<B> {
         let is_stat = (flags & O_STAT) != 0;
         let readable = !is_stat && (acc == 0 || acc == O_RDONLY || acc == (O_RDONLY | O_WRONLY));
         let writable = !is_stat && (acc == O_WRONLY || acc == (O_RDONLY | O_WRONLY));
-        if writable && caller.uid != 0 {
+        // Restrict live evdev input streams to privileged seat owners (`uid == 0`)
+        // so unrelated unprivileged processes cannot eavesdrop on physical
+        // keystrokes or inject synthetic events. `O_STAT` remains allowed.
+        if (readable || writable) && caller.uid != 0 {
             return Err(FsError::PermissionDenied);
         }
         Ok(self.insert_handle(
@@ -847,13 +928,24 @@ impl<B: DevBackend> DevFs<B> {
             },
             0,
             0,
-            0o644,
+            0o600,
         ))
     }
 
     fn push_evdev_events(&mut self, device: EvdevDevice, events: &[evdev::InputEvent]) {
         if events.is_empty() {
             return;
+        }
+        if device == EvdevDevice::Pointer {
+            for ev in events {
+                if ev.type_ == evdev::EV_ABS {
+                    if ev.code == evdev::ABS_X {
+                        self.last_abs_x = ev.value.clamp(0, EVDEV_ABS_MAX);
+                    } else if ev.code == evdev::ABS_Y {
+                        self.last_abs_y = ev.value.clamp(0, EVDEV_ABS_MAX);
+                    }
+                }
+            }
         }
         let has_grabber = self.handles.values_mut().any(|h| {
             matches!(
@@ -943,8 +1035,15 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
             ["null"] => self.open_char_device("/null", path, flags, DevHandleKind::Null),
             ["zero"] => self.open_char_device("/zero", path, flags, DevHandleKind::Zero),
             ["full"] => self.open_char_device("/full", path, flags, DevHandleKind::Full),
-            ["random"] => self.open_char_device("/random", path, flags, DevHandleKind::Random),
-            ["urandom"] => self.open_char_device("/urandom", path, flags, DevHandleKind::Random),
+            ["random"] | ["urandom"] => {
+                let acc = flags & O_ACCMODE;
+                let wants_write =
+                    (flags & O_STAT) == 0 && (acc == O_WRONLY || acc == (O_RDONLY | O_WRONLY));
+                if wants_write && caller.uid != 0 {
+                    return Err(FsError::NotPermitted);
+                }
+                self.open_char_device(&norm, path, flags, DevHandleKind::Random)
+            }
             ["tty"] => self.open_symlink("/tty", String::from("/scheme/libc/tty"), flags, path),
             ["ptmx"] => self.open_symlink("/ptmx", String::from("/scheme/pty/ptmx"), flags, path),
             ["fd"] => self.open_symlink("/fd", String::from("/proc/self/fd"), flags, path),
@@ -1027,7 +1126,7 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                     .ok_or(FsError::NotFound)?;
                 let targets = self.backend.drm_card_targets();
                 let target = targets.get(idx).cloned().ok_or(FsError::NotFound)?;
-                if (flags & O_STAT) == 0 && (flags & O_NOFOLLOW) == 0 {
+                if flags & (O_STAT | O_NOFOLLOW | O_SYMLINK) == 0 {
                     self.backend.on_drm_open(idx);
                 }
                 self.open_symlink(&format!("/dri/{card_name}"), target, flags, path)
@@ -1169,7 +1268,8 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
         match kind {
             DevHandleKind::Directory(_) => Err(FsError::IsDirectory),
             DevHandleKind::Symlink(_) => Err(FsError::BadHandle),
-            DevHandleKind::Null | DevHandleKind::Zero | DevHandleKind::Random => Ok(buf.len()),
+            DevHandleKind::Null | DevHandleKind::Zero => Ok(buf.len()),
+            DevHandleKind::Random => self.backend.write_random(buf),
             DevHandleKind::Full => Err(FsError::NoSpace),
             DevHandleKind::Evdev {
                 device, writable, ..
@@ -1295,8 +1395,10 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                     }
                     evdev::EV_KEY => match device {
                         EvdevDevice::Keyboard => {
-                            for key in 1usize..=127 {
-                                evdev::set_bit(payload, key);
+                            for scancode in 1u8..=u8::MAX {
+                                if let Some(key) = map_orb_scancode_to_linux_key(scancode) {
+                                    evdev::set_bit(payload, usize::from(key));
+                                }
                             }
                         }
                         EvdevDevice::Pointer => {
@@ -1323,7 +1425,29 @@ impl<B: DevBackend> VirtualFs for DevFs<B> {
                 if payload.len() < 24 {
                     return Err(FsError::InvalidArgument);
                 }
-                payload[..24].copy_from_slice(&evdev::InputAbsInfo::default().to_bytes());
+                let axis = u16::from(nr.saturating_sub(evdev::NR_GABS_BASE));
+                let info = if device == EvdevDevice::Pointer && axis == evdev::ABS_X {
+                    evdev::InputAbsInfo {
+                        value: self.last_abs_x,
+                        minimum: 0,
+                        maximum: EVDEV_ABS_MAX,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    }
+                } else if device == EvdevDevice::Pointer && axis == evdev::ABS_Y {
+                    evdev::InputAbsInfo {
+                        value: self.last_abs_y,
+                        minimum: 0,
+                        maximum: EVDEV_ABS_MAX,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    }
+                } else {
+                    evdev::InputAbsInfo::default()
+                };
+                payload[..24].copy_from_slice(&info.to_bytes());
                 Ok(0)
             }
             evdev::NR_GRAB => {
@@ -1893,18 +2017,30 @@ mod tests {
         let card = fs.open("dri/card0", O_SYMLINK, root).expect("card0 link");
         let mut link_buf = [0u8; 64];
         let n = fs.read(card, 0, &mut link_buf).expect("readlink");
-        assert_eq!(&link_buf[..n], b"/scheme/display.virtio-gpu/2");
+        assert_eq!(&link_buf[..n], b"/scheme/display.virtio-gpu/7/0");
+        // `O_SYMLINK` (used by `readlink`) must NOT trigger VT activation.
+        assert!(fs.backend.opened_drm_cards.is_empty());
         fs.close(card);
         fs.close(dri_dir);
 
         // `/dev/input/event0` (keyboard, 13:64) and `event1` (pointer, 13:65).
+        // Non-root opens for read or write are rejected (prevents keylogging),
+        // while `O_STAT` remains permitted.
+        assert_eq!(
+            fs.open("input/event0", O_RDONLY, user)
+                .expect_err("non-root read"),
+            FsError::PermissionDenied
+        );
         assert_eq!(
             fs.open("input/event0", O_RDWR, user)
                 .expect_err("non-root write"),
             FsError::PermissionDenied
         );
-        let ev_rd = fs.open("input/event0", O_RDONLY, user).expect("ev_rd");
-        let ev_rd_rt = fs.open("input/event0", O_RDONLY, user).expect("ev_rd_rt");
+        let ev_stat_only = fs.open("input/event0", O_STAT, user).expect("O_STAT");
+        fs.close(ev_stat_only);
+
+        let ev_rd = fs.open("input/event0", O_RDONLY, root).expect("ev_rd");
+        let ev_rd_rt = fs.open("input/event0", O_RDONLY, root).expect("ev_rd_rt");
         let ev_wr = fs.open("input/event0", O_RDWR, root).expect("ev_wr");
         let st = fs.stat(ev_rd).expect("stat");
         assert_eq!(st.st_dev >> 8, evdev::INPUT_MAJOR);
@@ -2056,12 +2192,27 @@ mod tests {
         assert_eq!(evs[0].value, 1);
         assert_eq!(evs[1].type_, evdev::EV_SYN);
 
-        // Relative pointer move + button press + scroll
+        // Explicit mapping for navigation, keypad, and media keys:
+        assert_eq!(map_orb_scancode_to_linux_key(0x48), Some(103)); // K_UP -> KEY_UP
+        assert_eq!(map_orb_scancode_to_linux_key(0x50), Some(108)); // K_DOWN -> KEY_DOWN
+        assert_eq!(map_orb_scancode_to_linux_key(0x4B), Some(105)); // K_LEFT -> KEY_LEFT
+        assert_eq!(map_orb_scancode_to_linux_key(0x4D), Some(106)); // K_RIGHT -> KEY_RIGHT
+        assert_eq!(map_orb_scancode_to_linux_key(0x78), Some(72)); // K_NUM_8 -> KEY_KP8
+        assert_eq!(map_orb_scancode_to_linux_key(0x7F), Some(96)); // K_NUM_ENTER -> KEY_KPENTER
+        assert_eq!(map_orb_scancode_to_linux_key(0xB0), Some(115)); // K_VOLUME_UP -> KEY_VOLUMEUP
+        assert_eq!(map_orb_scancode_to_linux_key(0xA2), Some(164)); // K_MEDIA_PLAY_PAUSE -> KEY_PLAYPAUSE
+
+        // Relative pointer move + absolute move + button press
         let (dev, rel) = tr.translate(11, 5, -3).expect("mouse rel");
         assert_eq!(dev, EvdevDevice::Pointer);
         assert_eq!(rel.len(), 3);
         assert_eq!((rel[0].code, rel[0].value), (evdev::REL_X, 5));
         assert_eq!((rel[1].code, rel[1].value), (evdev::REL_Y, -3));
+
+        let (dev, abs_evs) = tr.translate(2, 16_384, 32_768).expect("mouse abs");
+        assert_eq!(dev, EvdevDevice::Pointer);
+        assert_eq!((abs_evs[0].code, abs_evs[0].value), (evdev::ABS_X, 16_384));
+        assert_eq!((abs_evs[1].code, abs_evs[1].value), (evdev::ABS_Y, 32_768));
 
         let (dev, btn) = tr.translate(3, 0x05, 0).expect("left+right btn");
         assert_eq!(dev, EvdevDevice::Pointer);
@@ -2085,8 +2236,15 @@ mod tests {
         );
         let sys_cards = crate::sysfs::class_entries("drm", &schemes);
         let backend = MockDevBackend {
-            drm_targets: cards.iter().map(|c| format!("/scheme/{c}/2")).collect(),
-            pending_inputs: vec![(EvdevDevice::Keyboard, evs)],
+            drm_targets: cards
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| format!("/scheme/{c}/7/{idx}"))
+                .collect(),
+            pending_inputs: vec![
+                (EvdevDevice::Keyboard, evs),
+                (EvdevDevice::Pointer, abs_evs),
+            ],
             ..MockDevBackend::default()
         };
         let mut fs = DevFs::new(backend);
@@ -2107,17 +2265,77 @@ mod tests {
         let c1 = fs.open("dri/card1", O_SYMLINK, root).expect("card1");
         let mut link = [0u8; 64];
         let n = fs.read(c1, 0, &mut link).expect("readlink card1");
-        assert_eq!(&link[..n], b"/scheme/display.vesa/2");
+        assert_eq!(&link[..n], b"/scheme/display.vesa/7/1");
         fs.close(c1);
         fs.close(dri);
 
         let kbd = fs.open("input/event0", O_RDONLY, root).expect("kbd");
+        let ptr = fs.open("input/event1", O_RDONLY, root).expect("ptr");
+        // Verify keyboard EVIOCGBIT(EV_KEY) advertises mapped media & nav keys.
+        let mut keybits = [0u8; 32];
+        let req_keybits = u64::from(ioc::encode(
+            ioc::READ,
+            evdev::IOCTL_BASE,
+            evdev::NR_GBIT_BASE + evdev::EV_KEY as u8,
+            32,
+        ));
+        assert_eq!(
+            fs.call(
+                kbd,
+                &mut keybits,
+                &[evdev::EVDEV_CALL_TAG, req_keybits],
+                root
+            )
+            .expect("EVIOCGBIT(EV_KEY)"),
+            32
+        );
+        assert_ne!(keybits[103 / 8] & (1 << (103 % 8)), 0); // KEY_UP
+        assert_ne!(keybits[164 / 8] & (1 << (164 % 8)), 0); // KEY_PLAYPAUSE
+
         fs.poll_external_events();
-        assert!(fs.drain_readable_notifications().contains(&kbd));
+        let notes = fs.drain_readable_notifications();
+        assert!(notes.contains(&kbd));
+        assert!(notes.contains(&ptr));
+
+        // Verify pointer EVIOCGABS(ABS_X) exposes 0..=65535 and tracks last value.
+        let mut abs_x_buf = [0u8; 24];
+        let req_abs_x = u64::from(ioc::encode(
+            ioc::READ,
+            evdev::IOCTL_BASE,
+            evdev::NR_GABS_BASE + evdev::ABS_X as u8,
+            24,
+        ));
+        assert_eq!(
+            fs.call(
+                ptr,
+                &mut abs_x_buf,
+                &[evdev::EVDEV_CALL_TAG, req_abs_x],
+                root
+            )
+            .expect("EVIOCGABS(ABS_X)"),
+            0
+        );
+        let abs_val = i32::from_ne_bytes(abs_x_buf[0..4].try_into().expect("val"));
+        let abs_min = i32::from_ne_bytes(abs_x_buf[4..8].try_into().expect("min"));
+        let abs_max = i32::from_ne_bytes(abs_x_buf[8..12].try_into().expect("max"));
+        assert_eq!((abs_val, abs_min, abs_max), (16_384, 0, EVDEV_ABS_MAX));
+
+        // Verify /dev/urandom root write forwards entropy and non-root write fails.
+        assert_eq!(
+            fs.open("urandom", O_WRONLY, Caller::new(42, 1000, 1000))
+                .expect_err("non-root urandom write"),
+            FsError::NotPermitted
+        );
+        let ur = fs.open("urandom", O_WRONLY, root).expect("root urandom");
+        assert_eq!(fs.write(ur, 0, b"seed").expect("write entropy"), 4);
+        assert_eq!(fs.backend.written_entropy, b"seed");
+        fs.close(ur);
+
         let mut raw = [0u8; 48];
         assert_eq!(fs.read_with_flags(kbd, 0, &mut raw, 0).expect("read"), 48);
         let ev0 = evdev::InputEvent::from_bytes(raw[0..24].try_into().expect("ev0"));
         assert_eq!((ev0.type_, ev0.code, ev0.value), (evdev::EV_KEY, 30, 1));
+        fs.close(ptr);
         fs.close(kbd);
     }
 }

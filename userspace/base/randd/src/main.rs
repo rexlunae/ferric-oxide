@@ -83,6 +83,7 @@ fn create_rdrand_seed() -> [u8; SEED_BYTES] {
 /// Contains information about an open file
 struct OpenFileInfo {
     o_flags: usize,
+    is_urandom: bool,
 }
 
 impl OpenFileInfo {
@@ -155,7 +156,8 @@ impl RandScheme {
     fn open_inner(&mut self, path: &str, flags: usize, ctx: &CallerCtx) -> Result<OpenResult> {
         // We are only allowing
         // reads/writes from /scheme/rand/ and /scheme/rand/urandom - the root directory on its own is passed as an empty slice
-        if path != "" && path != "/urandom" {
+        let is_urandom = matches!(path, "urandom" | "/urandom");
+        if !path.is_empty() && !is_urandom {
             return Err(Error::new(ENOENT));
         }
 
@@ -163,7 +165,10 @@ impl RandScheme {
             return Err(Error::new(EEXIST));
         }
 
-        let open_file_info = OpenFileInfo { o_flags: flags };
+        let open_file_info = OpenFileInfo {
+            o_flags: flags,
+            is_urandom,
+        };
 
         if (open_file_info.o_flag_set(O_WRONLY) || open_file_info.o_flag_set(O_RDWR))
             && ctx.uid != 0
@@ -259,8 +264,19 @@ impl SchemeSync for RandScheme {
         FpathWriter::with(buf, "rand", |_| Ok(()))
     }
 
-    fn fstat(&mut self, _file: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
-        stat.st_dev = (1 << 8) | 8;
+    fn fstat(&mut self, file: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
+        let minor = if self
+            .handles
+            .get(file)
+            .ok()
+            .and_then(Handle::as_file)
+            .is_some_and(|info| info.is_urandom)
+        {
+            9
+        } else {
+            8
+        };
+        stat.st_dev = (1 << 8) | minor;
         stat.st_mode = 0o644 | MODE_CHR;
         stat.st_uid = 0;
         stat.st_gid = 0;

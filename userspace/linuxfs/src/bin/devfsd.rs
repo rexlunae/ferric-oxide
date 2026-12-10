@@ -21,8 +21,8 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "redox")]
 fn redox_main() -> ExitCode {
-    use std::fs::File;
-    use std::io::Read as _;
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read as _, Write as _};
 
     use ferric_linux_abi::drm_evdev::evdev;
     use ferric_linuxfs::devfs::{
@@ -58,12 +58,16 @@ fn redox_main() -> ExitCode {
                 }
                 return;
             }
+            // Open the dedicated Linux seat VT (`consumer_linux` -> VT 7) so
+            // starting `devfsd` before `fbcond` never claims VT 2 from the
+            // native login console (`config/minimal.toml` runs `inputd -A 2`).
             if let Ok(fd) = libredox::Fd::open(
-                "/scheme/input/consumer",
+                "/scheme/input/consumer_linux",
                 libredox::flag::O_RDONLY | libredox::flag::O_NONBLOCK | libredox::flag::O_CLOEXEC,
                 0,
             ) {
                 self.input_consumer = Some(fd);
+                self.seat_vt = Some(7);
                 self.refresh_seat_target();
             }
         }
@@ -90,6 +94,15 @@ fn redox_main() -> ExitCode {
             Ok(buf.len())
         }
 
+        fn write_random(&mut self, buf: &[u8]) -> Result<usize, FsError> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open("/scheme/rand")
+                .map_err(|_| FsError::NotPermitted)?;
+            file.write_all(buf).map_err(|_| FsError::InvalidArgument)?;
+            Ok(buf.len())
+        }
+
         fn list_pts(&mut self) -> Vec<String> {
             list_dir_names("/scheme/pty")
                 .into_iter()
@@ -101,10 +114,10 @@ fn redox_main() -> ExitCode {
             self.ensure_input_consumer();
             let schemes = list_dir_names("/scheme");
             let cards = enumerate_drm_cards(&schemes);
-            let vt = self.seat_vt.unwrap_or(1);
+            let vt = self.seat_vt.unwrap_or(7);
             let mut out = Vec::with_capacity(cards.len());
-            for card in cards {
-                let target = format!("/scheme/{card}/{vt}");
+            for (idx, card) in cards.into_iter().enumerate() {
+                let target = format!("/scheme/{card}/{vt}/{idx}");
                 if self.seat_vt.is_some() || File::open(&target).is_ok() {
                     out.push(target);
                 }

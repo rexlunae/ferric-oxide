@@ -2880,6 +2880,25 @@ void guest_main(uintptr_t *sp) {
             urand_st.st_rdev != ((1ULL << 8) | 9ULL)) {
             fail(281, "stat(/dev/urandom) did not report st_rdev 1:9");
         }
+        /* Privileged write to /dev/urandom reseeds randd directly */
+        long urand_fd = sys4(NR_OPENAT, -100, (long)"/dev/urandom", 1 | 02000000 /* O_WRONLY|O_CLOEXEC */, 0);
+        if (urand_fd < 0 || sys3(NR_WRITE, urand_fd, (long)"ferric-seed", 11) != 11) {
+            fail(281, "write(/dev/urandom) reseed failed");
+        }
+        (void)sys1(NR_CLOSE, urand_fd);
+
+        /* /dev/input/event1 pointer EVIOCGABS(ABS_X) must report 0..=65535 */
+        long ptr_fd = sys4(NR_OPENAT, -100, (long)"/dev/input/event1", 04000 | 02000000, 0);
+        if (ptr_fd < 0) {
+            fail(282, "open /dev/input/event1 failed");
+        }
+        int32_t abs_x_info[6] = {0};
+        /* EVIOCGABS(0) = _IOR('E', 0x40, 24) = 0x80184540 */
+        if (sys3(NR_IOCTL, ptr_fd, 0x80184540UL, (long)abs_x_info) != 0 ||
+            abs_x_info[1] != 0 || abs_x_info[2] != 65535) {
+            fail(282, "EVIOCGABS(ABS_X) did not report 0..=65535");
+        }
+        (void)sys1(NR_CLOSE, ptr_fd);
 
         /* /sys/class/input/event0/dev == "13:64\n" */
         if (read_text_file("/sys/class/input/event0/dev", l3buf, sizeof(l3buf)) <= 0 ||
@@ -3159,7 +3178,8 @@ void guest_main(uintptr_t *sp) {
                 8, 8, 8, 8, 0, 0, 0, 0
             };
             /* DRM_IOCTL_MODE_GETRESOURCES = _IOWR('d', 0xA0, 64) = 0xC04064A0 */
-            if (sys3(NR_IOCTL, drm_fd, 0xC04064A0UL, (long)&cres) == 0 && cres.count_crtcs > 0) {
+            if (sys3(NR_IOCTL, drm_fd, 0xC04064A0UL, (long)&cres) == 0 &&
+                cres.count_crtcs > 0 && cres.count_connectors > 0) {
                 struct {
                     uint32_t fb_id;
                     uint32_t width;
@@ -3178,23 +3198,99 @@ void guest_main(uintptr_t *sp) {
                         uint32_t reserved;
                         uint64_t user_data;
                     } flip = {crtc_ids[0], addfb.fb_id, 1 /* DRM_MODE_PAGE_FLIP_EVENT */, 0, 0x1122334455667788ULL};
-                    /* DRM_IOCTL_MODE_PAGE_FLIP = _IOWR('d', 0xB0, 24) = 0xC01864B0 */
-                    if (sys3(NR_IOCTL, drm_fd, 0xC01864B0UL, (long)&flip) != 0) {
-                        fail(299, "DRM_IOCTL_MODE_PAGE_FLIP failed");
+                    /* Unconfigured CRTC must reject MODE_PAGE_FLIP with -EINVAL (-22) */
+                    long uncfg_flip = sys3(NR_IOCTL, drm_fd, 0xC01864B0UL, (long)&flip);
+                    if (uncfg_flip != -22 /* -EINVAL */ && uncfg_flip != -13 /* -EACCES */) {
+                        fail(299, "MODE_PAGE_FLIP on unconfigured CRTC did not fail cleanly");
                     }
+                    /* Probe connector modes, configure CRTC via MODE_SETCRTC, then flip
+                     * and check CLOCK_MONOTONIC timestamp bracket. */
+                    uint8_t mode_buf[68 * 4] = {0};
+                    uint32_t enc_buf[4] = {0};
+                    uint32_t prop_buf[8] = {0};
+                    uint64_t pval_buf[8] = {0};
                     struct {
-                        uint32_t type;
-                        uint32_t length;
-                        uint64_t user_data;
-                        uint32_t tv_sec;
-                        uint32_t tv_usec;
-                        uint32_t sequence;
-                        uint32_t crtc_id;
-                    } vbl = {0, 0, 0, 0, 0, 0, 0};
-                    if (sys3(NR_READ, drm_fd, (long)&vbl, sizeof(vbl)) != (long)sizeof(vbl) ||
-                        vbl.type != 2 /* DRM_EVENT_FLIP_COMPLETE */ ||
-                        vbl.user_data != 0x1122334455667788ULL) {
-                        fail(299, "DRM_EVENT_FLIP_COMPLETE readback failed");
+                        uint64_t encoders_ptr;
+                        uint64_t modes_ptr;
+                        uint64_t props_ptr;
+                        uint64_t prop_values_ptr;
+                        uint32_t count_modes;
+                        uint32_t count_props;
+                        uint32_t count_encoders;
+                        uint32_t encoder_id;
+                        uint32_t connector_id;
+                        uint32_t connector_type;
+                        uint32_t connector_type_id;
+                        uint32_t connection;
+                        uint32_t mm_width;
+                        uint32_t mm_height;
+                        uint32_t subpixel;
+                        uint32_t pad;
+                    } gconn = {
+                        (uint64_t)(uintptr_t)enc_buf,
+                        (uint64_t)(uintptr_t)mode_buf,
+                        (uint64_t)(uintptr_t)prop_buf,
+                        (uint64_t)(uintptr_t)pval_buf,
+                        4, 8, 4, 0, conn_ids[0], 0, 0, 0, 0, 0, 0, 0
+                    };
+                    /* DRM_IOCTL_MODE_GETCONNECTOR = _IOWR('d', 0xA7, 80) = 0xC05064A7 */
+                    if (sys3(NR_IOCTL, drm_fd, 0xC05064A7UL, (long)&gconn) == 0 && gconn.count_modes > 0) {
+                        struct {
+                            uint64_t set_connectors_ptr;
+                            uint32_t count_connectors;
+                            uint32_t crtc_id;
+                            uint32_t fb_id;
+                            uint32_t x;
+                            uint32_t y;
+                            uint32_t gamma_size;
+                            uint32_t mode_valid;
+                            uint8_t mode[68];
+                        } scrtc;
+                        for (size_t i = 0; i < sizeof(scrtc); i++) {
+                            ((uint8_t *)&scrtc)[i] = 0;
+                        }
+                        scrtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conn_ids[0];
+                        scrtc.count_connectors = 1;
+                        scrtc.crtc_id = crtc_ids[0];
+                        scrtc.fb_id = addfb.fb_id;
+                        scrtc.mode_valid = 1;
+                        for (size_t i = 0; i < 68; i++) {
+                            scrtc.mode[i] = mode_buf[i];
+                        }
+                        /* DRM_IOCTL_MODE_SETCRTC = _IOWR('d', 0xA2, 104) = 0xC06864A2 */
+                        if (sys3(NR_IOCTL, drm_fd, 0xC06864A2UL, (long)&scrtc) == 0) {
+                            struct {
+                                int64_t tv_sec;
+                                int64_t tv_nsec;
+                            } t_before = {0, 0}, t_after = {0, 0};
+                            (void)sys2(NR_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, (long)&t_before);
+                            long flip_rc = sys3(NR_IOCTL, drm_fd, 0xC01864B0UL, (long)&flip);
+                            if (flip_rc == 0) {
+                                struct {
+                                    uint32_t type;
+                                    uint32_t length;
+                                    uint64_t user_data;
+                                    uint32_t tv_sec;
+                                    uint32_t tv_usec;
+                                    uint32_t sequence;
+                                    uint32_t crtc_id;
+                                } vbl = {0, 0, 0, 0, 0, 0, 0};
+                                if (sys3(NR_READ, drm_fd, (long)&vbl, sizeof(vbl)) != (long)sizeof(vbl) ||
+                                    vbl.type != 2 /* DRM_EVENT_FLIP_COMPLETE */ ||
+                                    vbl.user_data != 0x1122334455667788ULL) {
+                                    fail(299, "DRM_EVENT_FLIP_COMPLETE readback failed");
+                                }
+                                (void)sys2(NR_CLOCK_GETTIME, 1 /* CLOCK_MONOTONIC */, (long)&t_after);
+                                uint64_t ev_us = (uint64_t)vbl.tv_sec * 1000000ULL + (uint64_t)vbl.tv_usec;
+                                uint64_t lo_us = (uint64_t)t_before.tv_sec * 1000000ULL + (uint64_t)(t_before.tv_nsec / 1000);
+                                uint64_t hi_us = (uint64_t)t_after.tv_sec * 1000000ULL + (uint64_t)(t_after.tv_nsec / 1000) + 1000ULL;
+                                if (ev_us + 1000ULL < lo_us || ev_us > hi_us) {
+                                    fail(299, "DRM flip completion timestamp outside CLOCK_MONOTONIC bracket");
+                                }
+                            } else if (flip_rc != -13 /* -EACCES on inactive VT */) {
+                                fail(299, "DRM_IOCTL_MODE_PAGE_FLIP returned unexpected error");
+                            }
+                        }
                     }
                     uint32_t rm_id = addfb.fb_id;
                     (void)sys3(NR_IOCTL, drm_fd, 0xC00464AFUL, (long)&rm_id);
