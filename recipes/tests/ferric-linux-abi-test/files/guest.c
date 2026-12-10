@@ -2690,6 +2690,27 @@ void guest_main(uintptr_t *sp) {
             }
             (void)sys1(NR_CLOSE, hsp[0]);
             (void)sys1(NR_CLOSE, hsp[1]);
+            /* Conversely, SOCK_DGRAM peer shutdown(SHUT_WR) must NOT produce a spurious EPOLLOUT|EPOLLET edge */
+            int dgsp[2] = {-1, -1};
+            if (sys4(NR_SOCKETPAIR, 1, 2 | 02000000 /* SOCK_DGRAM|SOCK_CLOEXEC */, 0, (long)dgsp) != 0) {
+                fail(267, "SOCK_DGRAM socketpair for shutdown(SHUT_WR) test failed");
+            }
+            struct linux_epoll_event ev_dg;
+            ev_dg.events = 0x004u | 0x80000000u; /* EPOLLOUT | EPOLLET */
+            ev_dg.data = 0xddddULL;
+            if (sys4(NR_EPOLL_CTL, ep_iso, 1, dgsp[0], (long)&ev_dg) != 0 ||
+                sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8) != 1 ||
+                iso_out[0].data != 0xddddULL) {
+                fail(267, "initial EPOLLOUT|EPOLLET on SOCK_DGRAM socketpair failed");
+            }
+            if (sys2(NR_SHUTDOWN, dgsp[1], 1 /* SHUT_WR */) != 0) {
+                fail(267, "SOCK_DGRAM shutdown(SHUT_WR) failed");
+            }
+            if (sys6(NR_EPOLL_PWAIT, ep_iso, (long)iso_out, 4, 0, 0, 8) != 0) {
+                fail(267, "SOCK_DGRAM shutdown(SHUT_WR) delivered spurious EPOLLOUT|EPOLLET edge");
+            }
+            (void)sys1(NR_CLOSE, dgsp[0]);
+            (void)sys1(NR_CLOSE, dgsp[1]);
             (void)sys1(NR_CLOSE, pa[0]);
             (void)sys1(NR_CLOSE, pa[1]);
             (void)sys1(NR_CLOSE, pb[0]);

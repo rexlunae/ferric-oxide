@@ -111,9 +111,13 @@ pub fn scheme_event_epochs(
 }
 
 /// Registers an active `epoll` watch on non-`LinuxIpc` `(scheme, number)`.
-pub fn register_scheme_watch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
+///
+/// Takes a level-1 lock token so callers update `SCHEME_EVENT_EPOCHS` inside
+/// the same `EpollState` lock critical section as `st.interests` mutations,
+/// preventing concurrent `epoll_pwait` / `EPOLL_CTL_DEL` races.
+pub fn register_scheme_watch(scheme: SchemeId, number: usize, token: LockToken<'_, L1>) {
     if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
-        let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
+        let mut map = SCHEME_EVENT_EPOCHS.lock(token);
         let entry = map.entry((scheme, number)).or_insert((0, 0, 0));
         entry.2 = entry.2.saturating_add(1);
     }
@@ -121,9 +125,12 @@ pub fn register_scheme_watch(scheme: SchemeId, number: usize, token: &mut CleanL
 
 /// Unregisters an `epoll` watch on non-`LinuxIpc` `(scheme, number)`, removing
 /// the epoch entry when no watches remain.
-pub fn unregister_scheme_watch(scheme: SchemeId, number: usize, token: &mut CleanLockToken) {
+///
+/// Takes a level-1 lock token so callers update `SCHEME_EVENT_EPOCHS` inside
+/// the same `EpollState` lock critical section as `st.interests` removal.
+pub fn unregister_scheme_watch(scheme: SchemeId, number: usize, token: LockToken<'_, L1>) {
     if scheme != GlobalSchemes::LinuxIpc.scheme_id() {
-        let mut map = SCHEME_EVENT_EPOCHS.lock(token.token());
+        let mut map = SCHEME_EVENT_EPOCHS.lock(token);
         if let Some(entry) = map.get_mut(&(scheme, number)) {
             entry.2 = entry.2.saturating_sub(1);
             if entry.2 == 0 {
@@ -1285,7 +1292,7 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
     let IpcObject::UnixSocket(ref sock_arc) = *obj else {
         return Err(Error::new(syscall::error::ENOTSOCK));
     };
-    let peer_opt = {
+    let (sock_type, peer_opt) = {
         let mut st = sock_arc.state.lock(token.token());
         match how {
             sock::SHUT_RD => st.shut_rd = true,
@@ -1296,7 +1303,7 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
             }
             _ => return Err(Error::new(EINVAL)),
         }
-        st.peer.clone()
+        (st.sock_type, st.peer.clone())
     };
     if matches!(how, sock::SHUT_WR | sock::SHUT_RDWR)
         && let Some(peer) = peer_opt
@@ -1305,7 +1312,12 @@ pub fn unix_shutdown(id: usize, how: i32, token: &mut CleanLockToken) -> Result<
             let mut pst = peer.state.lock(token.token());
             pst.peer_closed = true;
             pst.in_epoch = pst.in_epoch.saturating_add(1);
-            pst.out_epoch = pst.out_epoch.saturating_add(1);
+            // Linux reports an EPOLLOUT edge on peer `SHUT_WR` for stream and
+            // sequenced-packet pairs, but not for datagram pairs (whose peer
+            // remains writable without a state change on write-only shutdown).
+            if how == sock::SHUT_RDWR || sock_type != sock::SOCK_DGRAM {
+                pst.out_epoch = pst.out_epoch.saturating_add(1);
+            }
         }
         notify_object(peer.id, EVENT_READ, token);
     }
@@ -2023,19 +2035,13 @@ impl KernelScheme for LinuxIpcScheme {
             return Ok(());
         };
         if let IpcObject::Epoll(ref ep_m) = *obj {
-            let watched: Vec<(SchemeId, usize)> = {
-                let mut st = ep_m.lock(token.token());
-                let keys = st
-                    .interests
-                    .values()
-                    .filter_map(|i| i.scheme_key)
-                    .collect();
-                st.interests.clear();
-                keys
-            };
-            for (s, n) in watched {
-                unregister_scheme_watch(s, n, token);
+            let (mut st, mut subtoken) = ep_m.lock(token.token()).into_split();
+            for interest in st.interests.values() {
+                if let Some((s, n)) = interest.scheme_key {
+                    unregister_scheme_watch(s, n, subtoken.token());
+                }
             }
+            st.interests.clear();
         }
         if let IpcObject::UnixSocket(ref sock_arc) = *obj {
             let (bound_key, bound_vfs_desc, peer_opt, queued_fds, accepted_ids) = {
