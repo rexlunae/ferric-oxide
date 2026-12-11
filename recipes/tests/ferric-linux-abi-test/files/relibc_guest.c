@@ -372,6 +372,11 @@ int main(int argc, char **argv) {
     if (futimens(fd, ts) != 0) die("futimens");
     if (utimensat(AT_FDCWD, fpath, ts, 0) != 0) die("utimensat");
     if (utimensat(AT_FDCWD, "", NULL, AT_EMPTY_PATH) != 0) die("utimensat AT_FDCWD AT_EMPTY_PATH");
+    struct stat cwd_st;
+    if (fstatat(AT_FDCWD, "", &cwd_st, AT_EMPTY_PATH) != 0 ||
+        cwd_st.st_mtim.tv_nsec < 0 || cwd_st.st_mtim.tv_nsec >= 1000000000L) {
+        die("fstatat AT_FDCWD AT_EMPTY_PATH");
+    }
     if (ftruncate(fd, 4096) != 0) die("ftruncate /tmp file");
     void *fmp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fmp == MAP_FAILED) die("mmap /tmp file");

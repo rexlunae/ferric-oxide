@@ -189,9 +189,12 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         return -1;
     }
 
-    let mut linker = unsafe { (*tcb.linker_ptr).lock() };
-    let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
-    linker.unload(obj);
+    let to_drop = {
+        let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+        let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
+        linker.unload(obj)
+    };
+    drop(to_drop);
     0
 }
 

@@ -341,10 +341,16 @@ impl Linker {
     }
 
     /// Completes a `dl_iterate_phdr` pass after the caller has dropped its
-    /// snapshot `Vec<Arc<DSO>>`, finalizing any deferred `dlclose` unloads
-    /// once no active iteration snapshots remain.
-    pub fn end_phdr_iter(&mut self) {
+    /// snapshot `Vec<Arc<DSO>>`, detaching any deferred `dlclose` unloads once
+    /// no active iteration snapshots remain.
+    ///
+    /// Returns detached `Arc<DSO>` handles for the caller to drop **after**
+    /// releasing the linker mutex so library destructors (`DSO::drop`) can
+    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking.
+    #[must_use]
+    pub fn end_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
         self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
+        let mut to_drop = Vec::new();
         if self.phdr_iter_depth == 0 {
             let pending = core::mem::take(&mut self.deferred_unloads);
             for id in pending {
@@ -353,10 +359,11 @@ impl Linker {
                     && Arc::strong_count(dso) == 1
                 {
                     let obj = Arc::clone(dso);
-                    self.unload(obj);
+                    self.detach_unloaded(obj, &mut to_drop);
                 }
             }
         }
+        to_drop
     }
 
     pub fn load_library(
@@ -456,9 +463,15 @@ impl Linker {
         })
     }
 
-    pub fn unload(&mut self, obj: Arc<DSO>) {
+    /// Detaches `obj` (and any dependencies that become unreferenced) from the
+    /// linker tables and returns the owning `Arc<DSO>` handles so the caller
+    /// can drop them (running `DT_FINI`/`DT_FINI_ARRAY` destructors) after
+    /// releasing the linker mutex.
+    #[must_use]
+    pub fn unload(&mut self, obj: Arc<DSO>) -> Vec<Arc<DSO>> {
+        let mut to_drop = Vec::new();
         if !obj.dlopened {
-            return;
+            return to_drop;
         }
 
         if self.phdr_iter_depth > 0 {
@@ -468,6 +481,15 @@ impl Linker {
             if !self.deferred_unloads.contains(&obj.id) {
                 self.deferred_unloads.push(obj.id);
             }
+            return to_drop;
+        }
+
+        self.detach_unloaded(obj, &mut to_drop);
+        to_drop
+    }
+
+    fn detach_unloaded(&mut self, obj: Arc<DSO>, to_drop: &mut Vec<Arc<DSO>>) {
+        if !obj.dlopened {
             return;
         }
 
@@ -495,15 +517,13 @@ impl Linker {
                 if let Some(name) = self.name_to_object_id_map.get(*dep)
                     && let Some(object_name) = self.objects.get(name)
                 {
-                    self.unload(object_name.clone());
+                    self.detach_unloaded(object_name.clone(), to_drop);
                 }
             }
             self.name_to_object_id_map.remove(&obj.name);
             assert!(Arc::strong_count(&obj) == 1);
-            drop(obj);
+            to_drop.push(obj);
         }
-
-        // obj is dropped here.
     }
 
     pub fn fini(&self) {

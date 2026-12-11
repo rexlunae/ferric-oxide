@@ -464,14 +464,19 @@ pub(super) fn linux_path_of_description(
     Ok(fpath_to_linux_in_root(&raw, &root_prefix))
 }
 
-/// Opens the target of an `AT_EMPTY_PATH` operation: the current working
-/// directory when `dirfd == AT_FDCWD`, or the descriptor identified by `dirfd`.
+/// Opens the target of an `AT_EMPTY_PATH` operation: the retained working
+/// directory handle (or normalized cached cwd) when `dirfd == AT_FDCWD`, or the
+/// descriptor identified by `dirfd`.
 fn open_empty_path_target(
     dirfd: i32,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<LockedFileDescription>> {
     if dirfd == AT_FDCWD {
-        open_linux_description(AT_FDCWD, ".", REDOX_O_STAT, 0, token)
+        let (_, cwd_fd_opt, cached_cwd, _, _) = current_ns_cwd(token);
+        if let Some(cwd_fd) = cwd_fd_opt {
+            return file_description(cwd_fd, token).map_err(map_err);
+        }
+        open_linux_description(AT_FDCWD, &cached_cwd, REDOX_O_STAT, 0, token)
     } else {
         let fd = super::lower_fd(dirfd as usize)?;
         file_description(fd, token).map_err(map_err)
@@ -2735,7 +2740,7 @@ pub(super) fn linux_utimensat(
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let times = read_utimens_pair(times_ptr)?;
+    let mut times = read_utimens_pair(times_ptr)?;
     let desc = if path_ptr == 0 {
         if flags != 0 {
             return Err(LinuxErrno::EINVAL);
@@ -2754,6 +2759,48 @@ pub(super) fn linux_utimensat(
             open_linux_description(dirfd, &path, open_flags, 0, token)?
         }
     };
+
+    // Resolve `UTIME_NOW` and `UTIME_OMIT` in the kernel before forwarding to
+    // filesystem schemes (`RedoxFS` directory updates write raw seconds/nanos
+    // without interpreting Linux sentinels).
+    let [atime, mtime] = &mut times;
+    let atime_omit = i64::from(atime.tv_nsec) == UTIME_OMIT;
+    let mtime_omit = i64::from(mtime.tv_nsec) == UTIME_OMIT;
+    if atime_omit && mtime_omit {
+        release_description(desc, token);
+        return Ok(0);
+    }
+    if i64::from(atime.tv_nsec) == UTIME_NOW || i64::from(mtime.tv_nsec) == UTIME_NOW {
+        let now = TimeSpec::from_nanos(crate::time::realtime(token));
+        if i64::from(atime.tv_nsec) == UTIME_NOW {
+            *atime = now;
+        }
+        if i64::from(mtime.tv_nsec) == UTIME_NOW {
+            *mtime = now;
+        }
+    }
+    if atime_omit || mtime_omit {
+        let st = match kstat_from_description(&desc, token) {
+            Ok(st) => st,
+            Err(err) => {
+                release_description(desc, token);
+                return Err(err);
+            }
+        };
+        if atime_omit {
+            *atime = TimeSpec {
+                tv_sec: st.stat.st_atime as i64,
+                tv_nsec: st.stat.st_atime_nsec as i32,
+            };
+        }
+        if mtime_omit {
+            *mtime = TimeSpec {
+                tv_sec: st.stat.st_mtime as i64,
+                tv_nsec: st.stat.st_mtime_nsec as i32,
+            };
+        }
+    }
+
     let res = description_op(desc, token, |scheme, _, d, token| {
         scheme.futimens_kernel(d.number, &times, token)
     });
