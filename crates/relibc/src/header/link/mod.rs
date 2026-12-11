@@ -62,7 +62,7 @@ extern "C" fn phdr_iter_cleanup(arg: *mut c_void) {
     // re-check deferred dependencies whose local-scope references just dropped.
     while !to_drop.is_empty() {
         drop(to_drop);
-        to_drop = unsafe { (*state.linker_ptr).lock().drain_deferred_unloads() };
+        to_drop = unsafe { (*state.linker_ptr).lock().finish_drop_and_drain() };
     }
 }
 

@@ -2760,6 +2760,14 @@ pub(super) fn linux_utimensat(
         }
     };
 
+    if times
+        .iter()
+        .all(|time| i64::from(time.tv_nsec) == UTIME_OMIT)
+    {
+        release_description(desc, token);
+        return Ok(0);
+    }
+
     let res = description_op(desc, token, |scheme, _, d, token| {
         scheme.futimens_kernel(d.number, &times, token)
     });

@@ -204,7 +204,7 @@ pub trait Resource<D: Disk> {
                 TimeChange::At {
                     seconds,
                     nanoseconds,
-                } => Some((seconds.max(0) as u64, nanoseconds)),
+                } => Some((seconds as u64, nanoseconds)),
             }
         };
 

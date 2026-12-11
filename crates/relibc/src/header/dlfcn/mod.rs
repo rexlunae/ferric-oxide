@@ -196,7 +196,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     };
     while !to_drop.is_empty() {
         drop(to_drop);
-        to_drop = unsafe { (*tcb.linker_ptr).lock().drain_deferred_unloads() };
+        to_drop = unsafe { (*tcb.linker_ptr).lock().finish_drop_and_drain() };
     }
     0
 }
