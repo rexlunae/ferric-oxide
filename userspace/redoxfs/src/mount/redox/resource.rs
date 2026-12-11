@@ -197,25 +197,34 @@ pub trait Resource<D: Disk> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let resolve = |change: TimeChange| -> Option<(u64, u32)> {
+        // RedoxFS stores timestamps as unsigned seconds since the Unix epoch;
+        // reject pre-1970 timestamps with EINVAL rather than clamping or
+        // wrapping into unsigned values that break chronological comparisons
+        // and host FUSE `SystemTime` conversions.
+        let resolve = |change: TimeChange| -> Result<Option<(u64, u32)>> {
             match change {
-                TimeChange::Now => Some((now.as_secs(), now.subsec_nanos())),
-                TimeChange::Omit => None,
+                TimeChange::Now => Ok(Some((now.as_secs(), now.subsec_nanos()))),
+                TimeChange::Omit => Ok(None),
                 TimeChange::At {
                     seconds,
                     nanoseconds,
-                } => Some((seconds as u64, nanoseconds)),
+                } => {
+                    let secs = u64::try_from(seconds).map_err(|_| Error::new(EINVAL))?;
+                    Ok(Some((secs, nanoseconds)))
+                }
             }
         };
+        let resolved_atime = resolve(accessed)?;
+        let resolved_mtime = resolve(modified)?;
 
         let mut node_changed = false;
-        if let Some(new_mtime) = resolve(modified) {
+        if let Some(new_mtime) = resolved_mtime {
             if node.data().mtime() != new_mtime {
                 node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
                 node_changed = true;
             }
         }
-        if let Some(new_atime) = resolve(accessed) {
+        if let Some(new_atime) = resolved_atime {
             if node.data().atime() != new_atime {
                 node.data_mut().set_atime(new_atime.0, new_atime.1);
                 node_changed = true;
