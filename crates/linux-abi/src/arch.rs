@@ -132,6 +132,16 @@ pub mod x86_64 {
         pub const BIND: usize = 49;
         /// `listen(2)`.
         pub const LISTEN: usize = 50;
+        /// `getsockname(2)`.
+        pub const GETSOCKNAME: usize = 51;
+        /// `getpeername(2)`.
+        pub const GETPEERNAME: usize = 52;
+        /// `socketpair(2)`.
+        pub const SOCKETPAIR: usize = 53;
+        /// `setsockopt(2)`.
+        pub const SETSOCKOPT: usize = 54;
+        /// `getsockopt(2)`.
+        pub const GETSOCKOPT: usize = 55;
         /// `clone(2)`.
         pub const CLONE: usize = 56;
         /// `fork(2)`.
@@ -228,6 +238,8 @@ pub mod x86_64 {
         pub const TKILL: usize = 200;
         /// `futex(2)`.
         pub const FUTEX: usize = 202;
+        /// `epoll_create(2)` (legacy).
+        pub const EPOLL_CREATE: usize = 213;
         /// `getdents64(2)`.
         pub const GETDENTS64: usize = 217;
         /// `set_tid_address(2)`.
@@ -272,6 +284,20 @@ pub mod x86_64 {
         pub const GET_ROBUST_LIST: usize = 274;
         /// `epoll_pwait(2)`.
         pub const EPOLL_PWAIT: usize = 281;
+        /// `signalfd(2)` (legacy).
+        pub const SIGNALFD: usize = 282;
+        /// `timerfd_create(2)`.
+        pub const TIMERFD_CREATE: usize = 283;
+        /// `eventfd(2)` (legacy).
+        pub const EVENTFD: usize = 284;
+        /// `timerfd_settime(2)`.
+        pub const TIMERFD_SETTIME: usize = 286;
+        /// `timerfd_gettime(2)`.
+        pub const TIMERFD_GETTIME: usize = 287;
+        /// `accept4(2)`.
+        pub const ACCEPT4: usize = 288;
+        /// `signalfd4(2)`.
+        pub const SIGNALFD4: usize = 289;
         /// `eventfd2(2)`.
         pub const EVENTFD2: usize = 290;
         /// `epoll_create1(2)`.
@@ -478,6 +504,8 @@ pub mod aarch64 {
         pub const PWRITE64: usize = 68;
         /// `ppoll(2)`.
         pub const PPOLL: usize = 73;
+        /// `signalfd4(2)`.
+        pub const SIGNALFD4: usize = 74;
         /// `readlinkat(2)`.
         pub const READLINKAT: usize = 78;
         /// `newfstatat(2)`.
@@ -488,6 +516,12 @@ pub mod aarch64 {
         pub const FSYNC: usize = 82;
         /// `fdatasync(2)`.
         pub const FDATASYNC: usize = 83;
+        /// `timerfd_create(2)`.
+        pub const TIMERFD_CREATE: usize = 85;
+        /// `timerfd_settime(2)`.
+        pub const TIMERFD_SETTIME: usize = 86;
+        /// `timerfd_gettime(2)`.
+        pub const TIMERFD_GETTIME: usize = 87;
         /// `_exit(2)`.
         pub const EXIT: usize = 93;
         /// `exit_group(2)`.
@@ -560,6 +594,8 @@ pub mod aarch64 {
         pub const GETTID: usize = 178;
         /// `socket(2)`.
         pub const SOCKET: usize = 198;
+        /// `socketpair(2)`.
+        pub const SOCKETPAIR: usize = 199;
         /// `bind(2)`.
         pub const BIND: usize = 200;
         /// `listen(2)`.
@@ -568,10 +604,18 @@ pub mod aarch64 {
         pub const ACCEPT: usize = 202;
         /// `connect(2)`.
         pub const CONNECT: usize = 203;
+        /// `getsockname(2)`.
+        pub const GETSOCKNAME: usize = 204;
+        /// `getpeername(2)`.
+        pub const GETPEERNAME: usize = 205;
         /// `sendto(2)`.
         pub const SENDTO: usize = 206;
         /// `recvfrom(2)`.
         pub const RECVFROM: usize = 207;
+        /// `setsockopt(2)`.
+        pub const SETSOCKOPT: usize = 208;
+        /// `getsockopt(2)`.
+        pub const GETSOCKOPT: usize = 209;
         /// `shutdown(2)`.
         pub const SHUTDOWN: usize = 210;
         /// `sendmsg(2)`.
@@ -594,6 +638,8 @@ pub mod aarch64 {
         pub const MPROTECT: usize = 226;
         /// `madvise(2)`.
         pub const MADVISE: usize = 233;
+        /// `accept4(2)`.
+        pub const ACCEPT4: usize = 242;
         /// `wait4(2)`.
         pub const WAIT4: usize = 260;
         /// `prlimit64(2)`.
@@ -927,14 +973,40 @@ pub enum LinuxSyscall {
     ClockGetres,
     /// `epoll_create1(2)`.
     EpollCreate1,
+    /// `epoll_create(2)` (`x86_64` legacy).
+    EpollCreate,
     /// `epoll_ctl(2)`.
     EpollCtl,
     /// `epoll_wait(2)` (`x86_64` legacy).
     EpollWait,
     /// `epoll_pwait(2)`.
     EpollPwait,
+    /// `eventfd(2)` (`x86_64` legacy).
+    Eventfd,
     /// `eventfd2(2)`.
     Eventfd2,
+    /// `signalfd(2)` (`x86_64` legacy).
+    Signalfd,
+    /// `signalfd4(2)`.
+    Signalfd4,
+    /// `timerfd_create(2)`.
+    TimerfdCreate,
+    /// `timerfd_settime(2)`.
+    TimerfdSettime,
+    /// `timerfd_gettime(2)`.
+    TimerfdGettime,
+    /// `socketpair(2)`.
+    Socketpair,
+    /// `accept4(2)`.
+    Accept4,
+    /// `getsockname(2)`.
+    Getsockname,
+    /// `getpeername(2)`.
+    Getpeername,
+    /// `setsockopt(2)`.
+    Setsockopt,
+    /// `getsockopt(2)`.
+    Getsockopt,
     /// `prlimit64(2)`.
     Prlimit64,
     /// `getrandom(2)`.
@@ -998,6 +1070,11 @@ impl LinuxSyscall {
             n::SHUTDOWN => Some(Self::Shutdown),
             n::BIND => Some(Self::Bind),
             n::LISTEN => Some(Self::Listen),
+            n::GETSOCKNAME => Some(Self::Getsockname),
+            n::GETPEERNAME => Some(Self::Getpeername),
+            n::SOCKETPAIR => Some(Self::Socketpair),
+            n::SETSOCKOPT => Some(Self::Setsockopt),
+            n::GETSOCKOPT => Some(Self::Getsockopt),
             n::CLONE => Some(Self::Clone),
             n::FORK => Some(Self::Fork),
             n::VFORK => Some(Self::Vfork),
@@ -1046,6 +1123,7 @@ impl LinuxSyscall {
             n::GETTID => Some(Self::Gettid),
             n::TKILL => Some(Self::Tkill),
             n::FUTEX => Some(Self::Futex),
+            n::EPOLL_CREATE => Some(Self::EpollCreate),
             n::GETDENTS64 => Some(Self::Getdents64),
             n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
             n::CLOCK_GETTIME => Some(Self::ClockGettime),
@@ -1068,6 +1146,13 @@ impl LinuxSyscall {
             n::SET_ROBUST_LIST => Some(Self::SetRobustList),
             n::GET_ROBUST_LIST => Some(Self::GetRobustList),
             n::EPOLL_PWAIT => Some(Self::EpollPwait),
+            n::SIGNALFD => Some(Self::Signalfd),
+            n::TIMERFD_CREATE => Some(Self::TimerfdCreate),
+            n::EVENTFD => Some(Self::Eventfd),
+            n::TIMERFD_SETTIME => Some(Self::TimerfdSettime),
+            n::TIMERFD_GETTIME => Some(Self::TimerfdGettime),
+            n::ACCEPT4 => Some(Self::Accept4),
+            n::SIGNALFD4 => Some(Self::Signalfd4),
             n::EVENTFD2 => Some(Self::Eventfd2),
             n::EPOLL_CREATE1 => Some(Self::EpollCreate1),
             n::DUP3 => Some(Self::Dup3),
@@ -1120,11 +1205,15 @@ impl LinuxSyscall {
             n::PREAD64 => Some(Self::Pread64),
             n::PWRITE64 => Some(Self::Pwrite64),
             n::PPOLL => Some(Self::Ppoll),
+            n::SIGNALFD4 => Some(Self::Signalfd4),
             n::READLINKAT => Some(Self::ReadlinkAt),
             n::NEWFSTATAT => Some(Self::NewFstatAt),
             n::FSTAT => Some(Self::Fstat),
             n::FSYNC => Some(Self::Fsync),
             n::FDATASYNC => Some(Self::Fdatasync),
+            n::TIMERFD_CREATE => Some(Self::TimerfdCreate),
+            n::TIMERFD_SETTIME => Some(Self::TimerfdSettime),
+            n::TIMERFD_GETTIME => Some(Self::TimerfdGettime),
             n::EXIT => Some(Self::Exit),
             n::EXIT_GROUP => Some(Self::ExitGroup),
             n::WAITID => Some(Self::Waitid),
@@ -1161,12 +1250,17 @@ impl LinuxSyscall {
             n::GETEGID => Some(Self::Getegid),
             n::GETTID => Some(Self::Gettid),
             n::SOCKET => Some(Self::Socket),
+            n::SOCKETPAIR => Some(Self::Socketpair),
             n::BIND => Some(Self::Bind),
             n::LISTEN => Some(Self::Listen),
             n::ACCEPT => Some(Self::Accept),
             n::CONNECT => Some(Self::Connect),
+            n::GETSOCKNAME => Some(Self::Getsockname),
+            n::GETPEERNAME => Some(Self::Getpeername),
             n::SENDTO => Some(Self::Sendto),
             n::RECVFROM => Some(Self::Recvfrom),
+            n::SETSOCKOPT => Some(Self::Setsockopt),
+            n::GETSOCKOPT => Some(Self::Getsockopt),
             n::SHUTDOWN => Some(Self::Shutdown),
             n::SENDMSG => Some(Self::Sendmsg),
             n::RECVMSG => Some(Self::Recvmsg),
@@ -1178,6 +1272,7 @@ impl LinuxSyscall {
             n::MMAP => Some(Self::Mmap),
             n::MPROTECT => Some(Self::Mprotect),
             n::MADVISE => Some(Self::Madvise),
+            n::ACCEPT4 => Some(Self::Accept4),
             n::WAIT4 => Some(Self::Wait4),
             n::PRLIMIT64 => Some(Self::Prlimit64),
             n::RENAMEAT2 => Some(Self::RenameAt2),

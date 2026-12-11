@@ -9,6 +9,7 @@
 
 mod exec;
 mod fs;
+mod ipc;
 mod proc;
 mod signal;
 
@@ -282,6 +283,67 @@ fn dispatch_inner(
             let dst = UserSlice::wo(a0, bytes.len()).map_err(map_err)?;
             dst.copy_from_slice(&bytes).map_err(map_err)?;
             Ok(0)
+        }
+        LinuxSyscall::EpollCreate => {
+            if (a0 as i32) <= 0 {
+                return Err(LinuxErrno::EINVAL);
+            }
+            ipc::linux_epoll_create1(0, token)
+        }
+        LinuxSyscall::EpollCreate1 => ipc::linux_epoll_create1(a0 as u32, token),
+        LinuxSyscall::EpollCtl => {
+            ipc::linux_epoll_ctl(arch, lower_fd(a0)?, a1 as i32, a2 as i32, a3, token)
+        }
+        LinuxSyscall::EpollWait => {
+            ipc::linux_epoll_pwait(arch, lower_fd(a0)?, a1, a2 as i32, a3 as i32, 0, 0, token)
+        }
+        LinuxSyscall::EpollPwait => ipc::linux_epoll_pwait(
+            arch,
+            lower_fd(a0)?,
+            a1,
+            a2 as i32,
+            a3 as i32,
+            a4,
+            a5,
+            token,
+        ),
+        LinuxSyscall::Poll => ipc::linux_poll(a0, a1, a2 as i32, token),
+        LinuxSyscall::Ppoll => ipc::linux_ppoll(a0, a1, a2, a3, a4, token),
+        LinuxSyscall::Eventfd => ipc::linux_eventfd2(a0 as u32, 0, token),
+        LinuxSyscall::Eventfd2 => ipc::linux_eventfd2(a0 as u32, a1 as u32, token),
+        LinuxSyscall::TimerfdCreate => ipc::linux_timerfd_create(a0 as i32, a1 as u32, token),
+        LinuxSyscall::TimerfdSettime => {
+            ipc::linux_timerfd_settime(lower_fd(a0)?, a1 as u32, a2, a3, token)
+        }
+        LinuxSyscall::TimerfdGettime => ipc::linux_timerfd_gettime(lower_fd(a0)?, a1, token),
+        LinuxSyscall::Signalfd => ipc::linux_signalfd4(a0 as i32, a1, a2, 0, token),
+        LinuxSyscall::Signalfd4 => ipc::linux_signalfd4(a0 as i32, a1, a2, a3 as u32, token),
+        LinuxSyscall::MemfdCreate => ipc::linux_memfd_create(a0, a1 as u32, token),
+        LinuxSyscall::Socket => ipc::linux_socket(a0 as i32, a1 as u32, a2 as i32, token),
+        LinuxSyscall::Socketpair => {
+            ipc::linux_socketpair(a0 as i32, a1 as u32, a2 as i32, a3, token)
+        }
+        LinuxSyscall::Bind => ipc::linux_bind(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Listen => ipc::linux_listen(lower_fd(a0)?, a1 as i32, token),
+        LinuxSyscall::Accept => ipc::linux_accept4(lower_fd(a0)?, a1, a2, 0, token),
+        LinuxSyscall::Accept4 => ipc::linux_accept4(lower_fd(a0)?, a1, a2, a3 as u32, token),
+        LinuxSyscall::Connect => ipc::linux_connect(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Sendto => {
+            ipc::linux_sendto(lower_fd(a0)?, a1, a2, a3 as u32, a4, a5, token)
+        }
+        LinuxSyscall::Recvfrom => {
+            ipc::linux_recvfrom(lower_fd(a0)?, a1, a2, a3 as u32, a4, a5, token)
+        }
+        LinuxSyscall::Sendmsg => ipc::linux_sendmsg(lower_fd(a0)?, a1, a2 as u32, token),
+        LinuxSyscall::Recvmsg => ipc::linux_recvmsg(lower_fd(a0)?, a1, a2 as u32, token),
+        LinuxSyscall::Shutdown => ipc::linux_shutdown(lower_fd(a0)?, a1 as i32, token),
+        LinuxSyscall::Getsockname => ipc::linux_getsockname(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Getpeername => ipc::linux_getpeername(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::Getsockopt => {
+            ipc::linux_getsockopt(lower_fd(a0)?, a1 as i32, a2 as i32, a3, a4, token)
+        }
+        LinuxSyscall::Setsockopt => {
+            ipc::linux_setsockopt(lower_fd(a0)?, a1 as i32, a2 as i32, a3, a4, token)
         }
         LinuxSyscall::Getrandom => linux_getrandom(a0, a1, a2),
         LinuxSyscall::Exit => {
@@ -644,6 +706,12 @@ fn linux_dup2(
 }
 
 fn linux_fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken) -> LinuxResult {
+    if matches!(
+        cmd as i32,
+        ferric_linux_abi::ipc::memfd::F_ADD_SEALS | ferric_linux_abi::ipc::memfd::F_GET_SEALS
+    ) {
+        return ipc::linux_fcntl_seals(fd, cmd as i32, arg, token);
+    }
     let cmd = FcntlCmd::from_raw(cmd).ok_or(LinuxErrno::EINVAL)?;
     match cmd {
         FcntlCmd::DupFd => linux_dup_min(fd, arg, false, token),

@@ -366,4 +366,9 @@ pub fn trigger_locked(
             ) {}
         }
     }
+
+    // Wake any Linux `epoll_wait` / `poll` waiters blocked on `LinuxIpc` and
+    // record the per-descriptor directional edge epoch for `EPOLLET`.
+    #[cfg(feature = "linux_abi")]
+    crate::scheme::linux_ipc::notify_scheme_event(scheme, number, flags, token);
 }

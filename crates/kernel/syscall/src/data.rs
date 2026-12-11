@@ -472,6 +472,8 @@ pub enum GlobalSchemes {
     Ring = 15,
     /// Ferric Oxide: `kernel.pcache`, the shared page cache (ferric-pcache's `abi::SCHEME_ID`).
     Pcache = 16,
+    /// Ferric Oxide: `kernel.linux_ipc`, Linux ABI eventfd/timerfd/signalfd/memfd/epoll/AF_UNIX.
+    LinuxIpc = 17,
 }
 impl GlobalSchemes {
     pub fn try_from_raw(raw: u8) -> Option<Self> {
@@ -492,6 +494,7 @@ impl GlobalSchemes {
             14 => Some(Self::Trace),
             15 => Some(Self::Ring),
             16 => Some(Self::Pcache),
+            17 => Some(Self::LinuxIpc),
             _ => None,
         }
     }
@@ -513,6 +516,7 @@ impl GlobalSchemes {
             Self::Trace => "kernel.trace",
             Self::Ring => "kernel.ring",
             Self::Pcache => "kernel.pcache",
+            Self::LinuxIpc => "kernel.linux_ipc",
         }
     }
 }

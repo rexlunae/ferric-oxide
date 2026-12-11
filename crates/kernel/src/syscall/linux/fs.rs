@@ -1225,7 +1225,7 @@ pub(super) fn linux_openat(
     }
 }
 
-fn stat_from_description(
+pub(super) fn stat_from_description(
     desc: &Arc<LockedFileDescription>,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Stat> {

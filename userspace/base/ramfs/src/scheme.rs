@@ -29,8 +29,8 @@ use syscall::flag::{
 };
 use syscall::schemev2::NewFdFlags;
 use syscall::{
-    Error, FmoveFdFlags, FobtainFdFlags, Result, Stat, StatVfs, StdFsCallMeta, TimeSpec, MODE_DIR,
-    MODE_FILE, MODE_PERM, MODE_TYPE,
+    Error, FmoveFdFlags, FobtainFdFlags, Result, Stat, StatVfs, StdFsCallMeta, TimeSpec, MODE_CHR,
+    MODE_DIR, MODE_FILE, MODE_PERM, MODE_SOCK, MODE_SYMLINK, MODE_TYPE,
 };
 use zerocopy::TryFromBytes;
 
@@ -913,7 +913,7 @@ impl SchemeSync for Scheme<'_> {
         let file = self
             .filesystem
             .files
-            .get_mut(&inode)
+            .get(&inode)
             .ok_or(Error::new(EBADFD))?;
 
         let FileData::Directory(ref dir) = file.data else {
@@ -921,10 +921,23 @@ impl SchemeSync for Scheme<'_> {
         };
 
         for (i, (dent_name, Inode(dent_inode))) in dir.iter().enumerate().skip(offset) {
+            let kind = match self
+                .filesystem
+                .files
+                .get(dent_inode)
+                .map(|f| f.mode & MODE_TYPE)
+            {
+                Some(MODE_DIR) => DirentKind::Directory,
+                Some(MODE_FILE) => DirentKind::Regular,
+                Some(MODE_SYMLINK) => DirentKind::Symlink,
+                Some(MODE_SOCK) => DirentKind::Socket,
+                Some(MODE_CHR) => DirentKind::CharDev,
+                _ => DirentKind::Unspecified,
+            };
             if let Err(err) = buf.entry(DirEntry {
                 inode: *dent_inode as u64,
                 name: dent_name,
-                kind: DirentKind::Unspecified,
+                kind,
                 next_opaque_id: i as u64 + 1,
             }) {
                 if err.errno == EINVAL && i > offset {

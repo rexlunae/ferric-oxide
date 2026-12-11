@@ -323,7 +323,7 @@ impl<D: Disk> Resource<D> for DirResource {
                             Node::MODE_DIR => DirentKind::Directory,
                             Node::MODE_FILE => DirentKind::Regular,
                             Node::MODE_SYMLINK => DirentKind::Symlink,
-                            //TODO: more types?
+                            Node::MODE_SOCK => DirentKind::Socket,
                             _ => DirentKind::Unspecified,
                         },
                     });

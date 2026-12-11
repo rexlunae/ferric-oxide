@@ -401,6 +401,7 @@ fn queue_process_signal_inner(
             woke = true;
         }
     }
+    crate::scheme::linux_ipc::notify_signal_event(token);
     true
 }
 
@@ -465,6 +466,7 @@ pub fn queue_signal_from_procmgr(
     if unblocked {
         crate::context::wakeup_context(target, cpu, &mut token.downgrade());
     }
+    crate::scheme::linux_ipc::notify_signal_event(token);
     Ok(())
 }
 
