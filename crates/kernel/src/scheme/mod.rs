@@ -922,6 +922,17 @@ pub trait KernelScheme: Send + Sync + 'static {
         Err(Error::new(EBADF))
     }
 
+    /// Reads filesystem geometry into a kernel `StatVfs` for Linux `statfs(2)` /
+    /// `fstatfs(2)`.
+    #[cfg(feature = "linux_abi")]
+    fn fstatvfs_kernel(
+        &self,
+        _id: usize,
+        _token: &mut CleanLockToken,
+    ) -> Result<syscall::data::StatVfs> {
+        Err(Error::new(EOPNOTSUPP))
+    }
+
     /// Reads up to `buf.len().min(PAGE_SIZE)` bytes into kernel memory for
     /// Linux ABI symlink resolution (`readlinkat`).
     #[cfg(feature = "linux_abi")]

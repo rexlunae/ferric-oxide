@@ -347,8 +347,13 @@ impl<'a> Scheme<'a> {
         Ok(())
     }
 
-    fn open_existing(&mut self, path: &str, flags: usize, uid: u32, gid: u32) -> Result<Inode> {
-        let inode = self.filesystem.resolve(path, uid, gid)?;
+    fn open_existing_inode(
+        &mut self,
+        inode: usize,
+        flags: usize,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Inode> {
         let file = self
             .filesystem
             .files
@@ -387,6 +392,11 @@ impl<'a> Scheme<'a> {
         file.open_handles += 1;
 
         Ok(Inode(inode))
+    }
+
+    fn open_existing(&mut self, path: &str, flags: usize, uid: u32, gid: u32) -> Result<Inode> {
+        let inode = self.filesystem.resolve(path, uid, gid)?;
+        self.open_existing_inode(inode, flags, uid, gid)
     }
 
     fn handle_connect(&mut self, id: usize, payload: &mut [u8]) -> Result<usize> {
@@ -483,7 +493,23 @@ impl SchemeSync for Scheme<'_> {
         fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
-        if self.handles.get(dirfd)?.as_inode()? != Filesystem::ROOT_INODE {
+        let dir_inode = self.handles.get(dirfd)?.as_inode()?;
+        if path.is_empty() && dir_inode != Filesystem::ROOT_INODE {
+            if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
+                return Err(Error::new(EEXIST));
+            }
+            let inode = self
+                .open_existing_inode(dir_inode, flags | fcntl_flags as usize, ctx.uid, ctx.gid)?
+                .0;
+            let new_id = self
+                .handles
+                .insert(Handle::Inode(inode, Access::from_flags(flags)));
+            return Ok(OpenResult::ThisScheme {
+                number: new_id,
+                flags: NewFdFlags::POSITIONED | NewFdFlags::from_bits_retain(APPENDS),
+            });
+        }
+        if dir_inode != Filesystem::ROOT_INODE {
             return Err(Error::new(EACCES));
         }
 

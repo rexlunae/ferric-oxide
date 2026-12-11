@@ -1,0 +1,1166 @@
+//! Clean-room `/dev` (`devfs`) virtual filesystem derived from `null(4)`,
+//! `zero(4)`, `full(4)`, `random(4)`, `ptmx(4)`, and `tmpfs(5)`.
+//!
+//! Serves `/dev/{null,zero,full,random,urandom,tty,ptmx,pts/*,shm/*,fd,stdin,
+//! stdout,stderr,dri,input}`. `/dev/shm` is an in-memory read-write temporary
+//! store with POSIX permission and sticky-bit unlink enforcement.
+
+use std::collections::BTreeMap;
+
+use syscall::data::{Stat, StatVfs};
+use syscall::flag::{
+    AT_REMOVEDIR, MapFlags, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
+    O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
+};
+
+use crate::vfs::{
+    Caller, DirRecord, FsError, HandleId, HandleTable, NodeKind, VirtualFs,
+    check_readonly_open_flags, join_relative_path, make_stat, normalize_scheme_path, read_slice_at,
+    synthetic_inode,
+};
+
+const DEVFS_SALT: u64 = 0x4445_5646_5300_0003;
+const SHM_PAGE_SIZE: usize = 4096;
+const SHM_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const SHM_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy, Debug)]
+struct AlignedPage([u8; SHM_PAGE_SIZE]);
+
+impl Default for AlignedPage {
+    fn default() -> Self {
+        Self([0u8; SHM_PAGE_SIZE])
+    }
+}
+
+/// Host/Redox backend supplying randomness and PTY enumeration to [`DevFs`].
+pub trait DevBackend {
+    /// Fills `buf` with cryptographically strong random bytes (`/dev/random`,
+    /// `/dev/urandom`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the underlying entropy source fails.
+    fn fill_random(&mut self, buf: &mut [u8]) -> Result<usize, FsError>;
+
+    /// Lists active slave PTY entry names under `/dev/pts`.
+    fn list_pts(&mut self) -> Vec<String>;
+}
+
+/// Deterministic [`DevBackend`] for host unit tests and examples.
+#[derive(Clone, Debug)]
+pub struct MockDevBackend {
+    counter: u8,
+    /// Synthetic PTY slave names listed in `/dev/pts`.
+    pub pts_entries: Vec<String>,
+}
+
+impl Default for MockDevBackend {
+    fn default() -> Self {
+        Self {
+            counter: 0x42,
+            pts_entries: vec![String::from("0"), String::from("1")],
+        }
+    }
+}
+
+impl DevBackend for MockDevBackend {
+    fn fill_random(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
+        for slot in buf.iter_mut() {
+            *slot = self.counter;
+            self.counter = self.counter.wrapping_add(17);
+        }
+        Ok(buf.len())
+    }
+
+    fn list_pts(&mut self) -> Vec<String> {
+        self.pts_entries.clone()
+    }
+}
+
+#[derive(Debug)]
+struct ShmInode {
+    uid: u32,
+    gid: u32,
+    perm: u16,
+    pages: Vec<AlignedPage>,
+    page_map_counts: Vec<usize>,
+    len: usize,
+    open_handles: usize,
+    unlinked: bool,
+}
+
+impl ShmInode {
+    fn allocated_bytes(&self) -> usize {
+        self.pages.len().saturating_mul(SHM_PAGE_SIZE)
+    }
+
+    fn has_active_maps(&self) -> bool {
+        self.page_map_counts.iter().any(|&c| c > 0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let Ok(start) = usize::try_from(offset) else {
+            return 0;
+        };
+        if start >= self.len || buf.is_empty() {
+            return 0;
+        }
+        let avail = self.len.saturating_sub(start).min(buf.len());
+        let mut done = 0usize;
+        while done < avail {
+            let pos = start.saturating_add(done);
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(avail.saturating_sub(done));
+            let Some(page) = self.pages.get(page_idx) else {
+                break;
+            };
+            buf[done..done + chunk].copy_from_slice(&page.0[page_off..page_off + chunk]);
+            done = done.saturating_add(chunk);
+        }
+        done
+    }
+
+    fn write_bytes_in_bounds(&mut self, start: usize, buf: &[u8]) {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = start.saturating_add(done);
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(buf.len().saturating_sub(done));
+            if let Some(page) = self.pages.get_mut(page_idx) {
+                page.0[page_off..page_off + chunk].copy_from_slice(&buf[done..done + chunk]);
+            }
+            done = done.saturating_add(chunk);
+        }
+    }
+
+    fn zero_range(&mut self, start: usize, end: usize) {
+        let mut pos = start;
+        while pos < end {
+            let page_idx = pos / SHM_PAGE_SIZE;
+            let page_off = pos % SHM_PAGE_SIZE;
+            let chunk = SHM_PAGE_SIZE
+                .saturating_sub(page_off)
+                .min(end.saturating_sub(pos));
+            if let Some(page) = self.pages.get_mut(page_idx) {
+                page.0[page_off..page_off + chunk].fill(0);
+            }
+            pos = pos.saturating_add(chunk);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DevHandleKind {
+    Directory(Vec<DirRecord>),
+    Symlink(String),
+    Null,
+    Zero,
+    Full,
+    Random,
+    ShmFile {
+        inode_id: u64,
+        readable: bool,
+        writable: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct DevHandle {
+    path: String,
+    kind: DevHandleKind,
+    uid: u32,
+    gid: u32,
+    perm: u16,
+}
+
+/// Virtual `/dev` filesystem served by `devfsd`.
+pub struct DevFs<B: DevBackend> {
+    backend: B,
+    handles: HandleTable<DevHandle>,
+    shm_names: BTreeMap<String, u64>,
+    shm_inodes: BTreeMap<u64, ShmInode>,
+    next_shm_inode: u64,
+    shm_allocated_bytes: usize,
+    shm_total_cap: usize,
+}
+
+impl<B: DevBackend> DevFs<B> {
+    /// Creates a new [`DevFs`] backed by `backend`.
+    #[must_use]
+    pub fn new(backend: B) -> Self {
+        Self::with_shm_quota(backend, SHM_MAX_TOTAL_BYTES)
+    }
+
+    /// Creates a new [`DevFs`] with an explicit total `/dev/shm` byte quota.
+    #[must_use]
+    pub fn with_shm_quota(backend: B, shm_total_cap: usize) -> Self {
+        Self {
+            backend,
+            handles: HandleTable::new(),
+            shm_names: BTreeMap::new(),
+            shm_inodes: BTreeMap::new(),
+            next_shm_inode: 1,
+            shm_allocated_bytes: 0,
+            shm_total_cap,
+        }
+    }
+
+    fn reclaim_shm_if_unused(&mut self, inode_id: u64) {
+        let should_drop = self.shm_inodes.get(&inode_id).is_some_and(|inode| {
+            inode.unlinked && inode.open_handles == 0 && !inode.has_active_maps()
+        });
+        if should_drop && let Some(removed) = self.shm_inodes.remove(&inode_id) {
+            self.shm_allocated_bytes = self
+                .shm_allocated_bytes
+                .saturating_sub(removed.allocated_bytes());
+        }
+    }
+
+    fn trim_unmapped_shm_pages(&mut self, inode_id: u64) {
+        let Some(inode) = self.shm_inodes.get_mut(&inode_id) else {
+            return;
+        };
+        if inode.has_active_maps() {
+            return;
+        }
+        let needed_pages = inode.len.div_ceil(SHM_PAGE_SIZE);
+        if needed_pages < inode.pages.len() {
+            let old_bytes = inode.allocated_bytes();
+            inode.pages.truncate(needed_pages);
+            inode.page_map_counts.truncate(needed_pages);
+            let new_bytes = inode.allocated_bytes();
+            self.shm_allocated_bytes = self
+                .shm_allocated_bytes
+                .saturating_sub(old_bytes.saturating_sub(new_bytes));
+            let tail_end = needed_pages.saturating_mul(SHM_PAGE_SIZE);
+            if inode.len < tail_end {
+                inode.zero_range(inode.len, tail_end);
+            }
+        }
+    }
+
+    fn ensure_shm_pages(&mut self, inode_id: u64, needed_pages: usize) -> Result<(), FsError> {
+        let needed_bytes = needed_pages
+            .checked_mul(SHM_PAGE_SIZE)
+            .ok_or(FsError::NoSpace)?;
+        if needed_bytes > SHM_MAX_FILE_BYTES {
+            return Err(FsError::NoSpace);
+        }
+        let Some(inode) = self.shm_inodes.get(&inode_id) else {
+            return Err(FsError::NotFound);
+        };
+        let cur_pages = inode.pages.len();
+        if needed_pages <= cur_pages {
+            return Ok(());
+        }
+        if inode.has_active_maps() {
+            return Err(FsError::Busy);
+        }
+        let delta_bytes = needed_pages
+            .saturating_sub(cur_pages)
+            .saturating_mul(SHM_PAGE_SIZE);
+        let next_total = self
+            .shm_allocated_bytes
+            .checked_add(delta_bytes)
+            .ok_or(FsError::NoSpace)?;
+        if next_total > self.shm_total_cap {
+            return Err(FsError::NoSpace);
+        }
+        let inode = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        inode.pages.resize(needed_pages, AlignedPage::default());
+        inode.page_map_counts.resize(needed_pages, 0);
+        self.shm_allocated_bytes = next_total;
+        Ok(())
+    }
+
+    fn resize_shm_inode(&mut self, inode_id: u64, new_len: usize) -> Result<(), FsError> {
+        if new_len > SHM_MAX_FILE_BYTES {
+            return Err(FsError::NoSpace);
+        }
+        let needed_pages = new_len.div_ceil(SHM_PAGE_SIZE);
+        self.ensure_shm_pages(inode_id, needed_pages)?;
+        let inode = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        let old_len = inode.len;
+        if new_len < old_len {
+            if inode.has_active_maps() {
+                // Keep backing pages pinned at their existing addresses while mapped;
+                // `munmap` trims and refunds excess pages once the last mapping ends.
+                inode.zero_range(new_len, old_len);
+            } else {
+                let old_bytes = inode.allocated_bytes();
+                inode.pages.truncate(needed_pages);
+                inode.page_map_counts.truncate(needed_pages);
+                let new_bytes = inode.allocated_bytes();
+                self.shm_allocated_bytes = self
+                    .shm_allocated_bytes
+                    .saturating_sub(old_bytes.saturating_sub(new_bytes));
+                let tail_end = needed_pages.saturating_mul(SHM_PAGE_SIZE);
+                if new_len < tail_end {
+                    inode.zero_range(new_len, tail_end);
+                }
+            }
+        }
+        inode.len = new_len;
+        Ok(())
+    }
+
+    fn insert_handle(
+        &mut self,
+        path: String,
+        kind: DevHandleKind,
+        uid: u32,
+        gid: u32,
+        perm: u16,
+    ) -> HandleId {
+        self.handles.insert(DevHandle {
+            path,
+            kind,
+            uid,
+            gid,
+            perm,
+        })
+    }
+
+    fn open_char_device(
+        &mut self,
+        path: &str,
+        raw_path: &str,
+        flags: usize,
+        dev: DevHandleKind,
+    ) -> Result<HandleId, FsError> {
+        let is_stat = (flags & O_STAT) != 0;
+        let wants_dir = (flags & O_DIRECTORY) != 0 || raw_path.ends_with('/');
+        if wants_dir {
+            return Err(FsError::NotDirectory);
+        }
+        if !is_stat && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+            return Err(FsError::AlreadyExists);
+        }
+        Ok(self.insert_handle(path.to_owned(), dev, 0, 0, 0o666))
+    }
+
+    fn open_symlink(
+        &mut self,
+        path: &str,
+        target: String,
+        flags: usize,
+        raw_path: &str,
+    ) -> Result<HandleId, FsError> {
+        check_readonly_open_flags(NodeKind::Symlink, flags, raw_path)?;
+        Ok(self.insert_handle(path.to_owned(), DevHandleKind::Symlink(target), 0, 0, 0o777))
+    }
+
+    fn reopen_shm_inode(
+        &mut self,
+        inode_id: u64,
+        path: String,
+        flags: usize,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        let is_stat = (flags & O_STAT) != 0;
+        let wants_dir = (flags & O_DIRECTORY) != 0;
+        if wants_dir {
+            return Err(FsError::NotDirectory);
+        }
+        let accmode = flags & O_ACCMODE;
+        let readable =
+            !is_stat && (accmode == O_RDONLY || accmode == (O_RDONLY | O_WRONLY) || accmode == 0);
+        let writable = !is_stat && (accmode == O_WRONLY || accmode == (O_RDONLY | O_WRONLY));
+        let trunc = (flags & O_TRUNC) != 0;
+
+        let (uid, gid, perm) = {
+            let existing = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
+            if !is_stat {
+                check_perm(
+                    existing.uid,
+                    existing.gid,
+                    existing.perm,
+                    caller,
+                    readable,
+                    writable,
+                )?;
+            }
+            (existing.uid, existing.gid, existing.perm)
+        };
+        if !is_stat && trunc && writable {
+            self.resize_shm_inode(inode_id, 0)?;
+        }
+        if let Some(existing) = self.shm_inodes.get_mut(&inode_id) {
+            existing.open_handles = existing.open_handles.saturating_add(1);
+        }
+        Ok(self.insert_handle(
+            path,
+            DevHandleKind::ShmFile {
+                inode_id,
+                readable,
+                writable,
+            },
+            uid,
+            gid,
+            perm,
+        ))
+    }
+
+    fn open_shm_file(
+        &mut self,
+        name: &str,
+        flags: usize,
+        raw_path: &str,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        if name.is_empty() || name.contains('/') {
+            return Err(FsError::NotFound);
+        }
+        let is_stat = (flags & O_STAT) != 0;
+        let wants_dir = (flags & O_DIRECTORY) != 0 || raw_path.ends_with('/');
+        if wants_dir {
+            return Err(FsError::NotDirectory);
+        }
+        let accmode = flags & O_ACCMODE;
+        let readable =
+            !is_stat && (accmode == O_RDONLY || accmode == (O_RDONLY | O_WRONLY) || accmode == 0);
+        let writable = !is_stat && (accmode == O_WRONLY || accmode == (O_RDONLY | O_WRONLY));
+        let create = (flags & O_CREAT) != 0;
+        let excl = (flags & O_EXCL) != 0;
+
+        if let Some(&inode_id) = self.shm_names.get(name) {
+            if create && excl {
+                return Err(FsError::AlreadyExists);
+            }
+            return self.reopen_shm_inode(inode_id, format!("/shm/{name}"), flags, caller);
+        }
+
+        if !create {
+            return Err(FsError::NotFound);
+        }
+        let mode = ((flags & 0o777) as u16).max(0o600);
+        let inode_id = self.next_shm_inode;
+        self.next_shm_inode = self.next_shm_inode.saturating_add(1);
+        self.shm_names.insert(name.to_owned(), inode_id);
+        self.shm_inodes.insert(
+            inode_id,
+            ShmInode {
+                uid: caller.uid,
+                gid: caller.gid,
+                perm: mode,
+                pages: Vec::new(),
+                page_map_counts: Vec::new(),
+                len: 0,
+                open_handles: 1,
+                unlinked: false,
+            },
+        );
+        Ok(self.insert_handle(
+            format!("/shm/{name}"),
+            DevHandleKind::ShmFile {
+                inode_id,
+                readable,
+                writable,
+            },
+            caller.uid,
+            caller.gid,
+            mode,
+        ))
+    }
+}
+
+impl<B: DevBackend> VirtualFs for DevFs<B> {
+    fn scheme_name(&self) -> &str {
+        "dev"
+    }
+
+    fn open_root(&mut self) -> Result<HandleId, FsError> {
+        self.open("/", 0, Caller::root())
+    }
+
+    fn open(&mut self, path: &str, flags: usize, caller: Caller) -> Result<HandleId, FsError> {
+        let norm = normalize_scheme_path(path)?;
+        if norm == "/" {
+            check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+            let entries = vec![
+                dir_rec("/dri", "dri", NodeKind::Directory),
+                dir_rec("/fd", "fd", NodeKind::Symlink),
+                dir_rec("/full", "full", NodeKind::CharDevice),
+                dir_rec("/input", "input", NodeKind::Directory),
+                dir_rec("/null", "null", NodeKind::CharDevice),
+                dir_rec("/ptmx", "ptmx", NodeKind::Symlink),
+                dir_rec("/pts", "pts", NodeKind::Directory),
+                dir_rec("/random", "random", NodeKind::CharDevice),
+                dir_rec("/shm", "shm", NodeKind::Directory),
+                dir_rec("/stderr", "stderr", NodeKind::Symlink),
+                dir_rec("/stdin", "stdin", NodeKind::Symlink),
+                dir_rec("/stdout", "stdout", NodeKind::Symlink),
+                dir_rec("/tty", "tty", NodeKind::Symlink),
+                dir_rec("/urandom", "urandom", NodeKind::CharDevice),
+                dir_rec("/zero", "zero", NodeKind::CharDevice),
+            ];
+            return Ok(self.insert_handle(
+                String::from("/"),
+                DevHandleKind::Directory(entries),
+                0,
+                0,
+                0o755,
+            ));
+        }
+
+        let segs: Vec<&str> = norm.trim_start_matches('/').split('/').collect();
+        match segs.as_slice() {
+            ["null"] => self.open_char_device("/null", path, flags, DevHandleKind::Null),
+            ["zero"] => self.open_char_device("/zero", path, flags, DevHandleKind::Zero),
+            ["full"] => self.open_char_device("/full", path, flags, DevHandleKind::Full),
+            ["random"] => self.open_char_device("/random", path, flags, DevHandleKind::Random),
+            ["urandom"] => self.open_char_device("/urandom", path, flags, DevHandleKind::Random),
+            ["tty"] => self.open_symlink("/tty", String::from("/scheme/libc/tty"), flags, path),
+            ["ptmx"] => self.open_symlink("/ptmx", String::from("/scheme/pty/ptmx"), flags, path),
+            ["fd"] => self.open_symlink("/fd", String::from("/proc/self/fd"), flags, path),
+            ["fd", rest @ ..] => {
+                // Redirect `/dev/fd/<n>` across schemes to `/proc/self/fd/<n>`.
+                let target = format!("/proc/self/fd/{}", rest.join("/"));
+                self.open_symlink(&norm, target, flags, path)
+            }
+            ["stdin"] => self.open_symlink("/stdin", String::from("/proc/self/fd/0"), flags, path),
+            ["stdout"] => {
+                self.open_symlink("/stdout", String::from("/proc/self/fd/1"), flags, path)
+            }
+            ["stderr"] => {
+                self.open_symlink("/stderr", String::from("/proc/self/fd/2"), flags, path)
+            }
+            ["pts"] => {
+                check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                let entries = self
+                    .backend
+                    .list_pts()
+                    .into_iter()
+                    .map(|name| dir_rec(&format!("/pts/{name}"), &name, NodeKind::Symlink))
+                    .collect();
+                Ok(self.insert_handle(
+                    String::from("/pts"),
+                    DevHandleKind::Directory(entries),
+                    0,
+                    0,
+                    0o755,
+                ))
+            }
+            ["pts", name] => {
+                let target = format!("/scheme/pty/{name}");
+                self.open_symlink(&format!("/pts/{name}"), target, flags, path)
+            }
+            ["shm"] => {
+                if (flags & O_NOFOLLOW) != 0 && (flags & O_SYMLINK) != 0 {
+                    // Opening a directory with O_SYMLINK still yields the directory.
+                }
+                check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                let entries = self
+                    .shm_names
+                    .iter()
+                    .map(|(name, &inode_id)| DirRecord {
+                        ino: shm_inode_number(inode_id),
+                        name: name.clone(),
+                        kind: NodeKind::Regular,
+                    })
+                    .collect();
+                Ok(self.insert_handle(
+                    String::from("/shm"),
+                    DevHandleKind::Directory(entries),
+                    0,
+                    0,
+                    0o1777,
+                ))
+            }
+            ["shm", name] => self.open_shm_file(name, flags, path, caller),
+            ["dri"] => {
+                check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                Ok(self.insert_handle(
+                    String::from("/dri"),
+                    DevHandleKind::Directory(Vec::new()),
+                    0,
+                    0,
+                    0o755,
+                ))
+            }
+            ["input"] => {
+                check_readonly_open_flags(NodeKind::Directory, flags, path)?;
+                Ok(self.insert_handle(
+                    String::from("/input"),
+                    DevHandleKind::Directory(Vec::new()),
+                    0,
+                    0,
+                    0o755,
+                ))
+            }
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    fn open_relative(
+        &mut self,
+        dirfd: HandleId,
+        path: &str,
+        flags: usize,
+        caller: Caller,
+    ) -> Result<HandleId, FsError> {
+        if path.is_empty() {
+            let h = self.handles.get(dirfd)?.clone();
+            if let DevHandleKind::ShmFile { inode_id, .. } = h.kind {
+                return self.reopen_shm_inode(inode_id, h.path, flags, caller);
+            }
+        }
+        let base = self.path(dirfd)?.to_owned();
+        let joined = join_relative_path(&base, path)?;
+        self.open(&joined, flags, caller)
+    }
+
+    fn close(&mut self, id: HandleId) {
+        if let Some(removed) = self.handles.remove(id)
+            && let DevHandleKind::ShmFile { inode_id, .. } = removed.kind
+        {
+            if let Some(inode) = self.shm_inodes.get_mut(&inode_id) {
+                inode.open_handles = inode.open_handles.saturating_sub(1);
+            }
+            self.reclaim_shm_if_unused(inode_id);
+        }
+    }
+
+    fn read(&mut self, id: HandleId, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        match kind {
+            DevHandleKind::Directory(_) => Err(FsError::IsDirectory),
+            DevHandleKind::Symlink(target) => Ok(read_slice_at(target.as_bytes(), offset, buf)),
+            DevHandleKind::Null => Ok(0),
+            DevHandleKind::Zero | DevHandleKind::Full => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            DevHandleKind::Random => self.backend.fill_random(buf),
+            DevHandleKind::ShmFile {
+                inode_id, readable, ..
+            } => {
+                if !readable {
+                    return Err(FsError::BadHandle);
+                }
+                let file = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
+                Ok(file.read_at(offset, buf))
+            }
+        }
+    }
+
+    fn write(&mut self, id: HandleId, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.write_with_flags(id, offset, buf, 0)
+    }
+
+    fn write_with_flags(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        buf: &[u8],
+        fcntl_flags: u32,
+    ) -> Result<usize, FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        match kind {
+            DevHandleKind::Directory(_) => Err(FsError::IsDirectory),
+            DevHandleKind::Symlink(_) => Err(FsError::BadHandle),
+            DevHandleKind::Null | DevHandleKind::Zero | DevHandleKind::Random => Ok(buf.len()),
+            DevHandleKind::Full => Err(FsError::NoSpace),
+            DevHandleKind::ShmFile {
+                inode_id, writable, ..
+            } => {
+                if !writable {
+                    return Err(FsError::BadHandle);
+                }
+                let cur_len = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?.len;
+                let start = if (fcntl_flags as usize & O_APPEND) != 0 {
+                    cur_len
+                } else {
+                    usize::try_from(offset).map_err(|_| FsError::NoSpace)?
+                };
+                let end = start.checked_add(buf.len()).ok_or(FsError::NoSpace)?;
+                if end > SHM_MAX_FILE_BYTES {
+                    return Err(FsError::NoSpace);
+                }
+                let needed_pages = end.div_ceil(SHM_PAGE_SIZE);
+                self.ensure_shm_pages(inode_id, needed_pages)?;
+                let file = self
+                    .shm_inodes
+                    .get_mut(&inode_id)
+                    .ok_or(FsError::NotFound)?;
+                if start > file.len {
+                    file.zero_range(file.len, start);
+                }
+                file.write_bytes_in_bounds(start, buf);
+                if end > file.len {
+                    file.len = end;
+                }
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn supports_append(&self, id: HandleId) -> bool {
+        self.handles
+            .get(id)
+            .is_ok_and(|h| matches!(h.kind, DevHandleKind::ShmFile { .. }))
+    }
+
+    fn mmap_prep(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        size: usize,
+        flags: MapFlags,
+    ) -> Result<usize, FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        let DevHandleKind::ShmFile {
+            inode_id,
+            readable,
+            writable,
+        } = kind
+        else {
+            return Err(FsError::Unsupported);
+        };
+        if size == 0 || !offset.is_multiple_of(SHM_PAGE_SIZE as u64) {
+            return Err(FsError::InvalidArgument);
+        }
+        if !readable {
+            return Err(FsError::PermissionDenied);
+        }
+        if flags.contains(MapFlags::MAP_SHARED) && flags.contains(MapFlags::PROT_WRITE) && !writable
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        let off_usize = usize::try_from(offset).map_err(|_| FsError::InvalidArgument)?;
+        let end = off_usize
+            .checked_add(size)
+            .ok_or(FsError::InvalidArgument)?;
+        let start_page = off_usize / SHM_PAGE_SIZE;
+        let end_page = end.div_ceil(SHM_PAGE_SIZE);
+        self.ensure_shm_pages(inode_id, end_page)?;
+        let file = self
+            .shm_inodes
+            .get_mut(&inode_id)
+            .ok_or(FsError::NotFound)?;
+        for count in &mut file.page_map_counts[start_page..end_page] {
+            *count = count.saturating_add(1);
+        }
+        let base_addr = file.pages.as_ptr() as usize;
+        base_addr
+            .checked_add(off_usize)
+            .ok_or(FsError::InvalidArgument)
+    }
+
+    fn munmap(&mut self, id: HandleId, offset: u64, size: usize) -> Result<(), FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        if let DevHandleKind::ShmFile { inode_id, .. } = kind {
+            if size > 0
+                && let Ok(off_usize) = usize::try_from(offset)
+                && let Some(end) = off_usize.checked_add(size)
+                && let Some(file) = self.shm_inodes.get_mut(&inode_id)
+            {
+                let start_page = off_usize / SHM_PAGE_SIZE;
+                let end_page = end.div_ceil(SHM_PAGE_SIZE).min(file.page_map_counts.len());
+                if start_page < end_page {
+                    for count in &mut file.page_map_counts[start_page..end_page] {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            self.trim_unmapped_shm_pages(inode_id);
+            self.reclaim_shm_if_unused(inode_id);
+        }
+        Ok(())
+    }
+
+    fn truncate(&mut self, id: HandleId, len: u64) -> Result<(), FsError> {
+        let kind = self.handles.get(id)?.kind.clone();
+        match kind {
+            DevHandleKind::ShmFile {
+                inode_id, writable, ..
+            } => {
+                if !writable {
+                    return Err(FsError::InvalidArgument);
+                }
+                let new_len = usize::try_from(len).map_err(|_| FsError::NoSpace)?;
+                self.resize_shm_inode(inode_id, new_len)
+            }
+            _ => Err(FsError::ReadOnly),
+        }
+    }
+
+    fn unlink(
+        &mut self,
+        dirfd: HandleId,
+        path: &str,
+        flags: usize,
+        caller: Caller,
+    ) -> Result<(), FsError> {
+        let base = self.path(dirfd)?.to_owned();
+        let full = join_relative_path(&base, path)?;
+        let Some(name) = full.strip_prefix("/shm/") else {
+            return Err(FsError::ReadOnly);
+        };
+        if name.is_empty() || name.contains('/') {
+            return Err(FsError::NotFound);
+        }
+        let &inode_id = self.shm_names.get(name).ok_or(FsError::NotFound)?;
+        if (flags & AT_REMOVEDIR) != 0 {
+            return Err(FsError::NotDirectory);
+        }
+        let file = self.shm_inodes.get(&inode_id).ok_or(FsError::NotFound)?;
+        // `/dev/shm` carries the sticky bit (0o1777): only root or the file
+        // owner may unlink an entry.
+        if caller.uid != 0 && caller.uid != file.uid {
+            return Err(FsError::NotPermitted);
+        }
+        self.shm_names.remove(name);
+        if let Some(inode) = self.shm_inodes.get_mut(&inode_id) {
+            inode.unlinked = true;
+        }
+        self.reclaim_shm_if_unused(inode_id);
+        Ok(())
+    }
+
+    fn path(&self, id: HandleId) -> Result<&str, FsError> {
+        Ok(&self.handles.get(id)?.path)
+    }
+
+    fn stat(&self, id: HandleId) -> Result<Stat, FsError> {
+        let h = self.handles.get(id)?;
+        let (ino, kind, size, uid, gid, perm) = match &h.kind {
+            DevHandleKind::Directory(_) => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::Directory,
+                0,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
+            DevHandleKind::Symlink(target) => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::Symlink,
+                target.len() as u64,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
+            DevHandleKind::Null
+            | DevHandleKind::Zero
+            | DevHandleKind::Full
+            | DevHandleKind::Random => (
+                synthetic_inode(DEVFS_SALT, &h.path),
+                NodeKind::CharDevice,
+                0,
+                h.uid,
+                h.gid,
+                h.perm,
+            ),
+            DevHandleKind::ShmFile { inode_id, .. } => {
+                let f = self.shm_inodes.get(inode_id);
+                let sz = f.map_or(0, |f| f.len as u64);
+                let u = f.map_or(h.uid, |f| f.uid);
+                let g = f.map_or(h.gid, |f| f.gid);
+                let p = f.map_or(h.perm, |f| f.perm);
+                (shm_inode_number(*inode_id), NodeKind::Regular, sz, u, g, p)
+            }
+        };
+        Ok(make_stat(ino, kind, perm, uid, gid, size))
+    }
+
+    fn statvfs(&self, id: HandleId) -> Result<StatVfs, FsError> {
+        let _ = self.handles.get(id)?;
+        let total_blocks = (self.shm_total_cap as u64) / (SHM_PAGE_SIZE as u64);
+        let used_blocks = (self.shm_allocated_bytes as u64).div_ceil(SHM_PAGE_SIZE as u64);
+        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        Ok(StatVfs {
+            f_bsize: SHM_PAGE_SIZE as u32,
+            f_blocks: total_blocks,
+            f_bfree: free_blocks,
+            f_bavail: free_blocks,
+        })
+    }
+
+    fn entries(&self, id: HandleId) -> Result<Vec<DirRecord>, FsError> {
+        let h = self.handles.get(id)?;
+        match &h.kind {
+            DevHandleKind::Directory(entries) => Ok(entries.clone()),
+            _ => Err(FsError::NotDirectory),
+        }
+    }
+}
+
+fn shm_inode_number(inode_id: u64) -> u64 {
+    DEVFS_SALT ^ inode_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn dir_rec(full_path: &str, name: &str, kind: NodeKind) -> DirRecord {
+    DirRecord {
+        ino: synthetic_inode(DEVFS_SALT, full_path),
+        name: name.to_owned(),
+        kind,
+    }
+}
+
+fn check_perm(
+    uid: u32,
+    gid: u32,
+    perm: u16,
+    caller: Caller,
+    want_read: bool,
+    want_write: bool,
+) -> Result<(), FsError> {
+    if caller.uid == 0 {
+        return Ok(());
+    }
+    let shift = if caller.uid == uid {
+        6
+    } else if caller.gid == gid {
+        3
+    } else {
+        0
+    };
+    let bits = (perm >> shift) & 0o7;
+    if want_read && (bits & 0o4) == 0 {
+        return Err(FsError::PermissionDenied);
+    }
+    if want_write && (bits & 0o2) == 0 {
+        return Err(FsError::PermissionDenied);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syscall::flag::O_RDWR;
+
+    #[test]
+    fn null_zero_full_and_random_behave_per_spec() {
+        let mut fs = DevFs::new(MockDevBackend::default());
+        let caller = Caller::new(10, 1000, 1000);
+
+        let null_fd = fs.open("null", O_RDWR, caller).expect("null");
+        let mut buf = [0xaa; 4];
+        assert_eq!(fs.read(null_fd, 0, &mut buf).expect("read null"), 0);
+        assert_eq!(fs.write(null_fd, 0, b"hello").expect("write null"), 5);
+
+        let zero_fd = fs.open("zero", O_RDWR, caller).expect("zero");
+        assert_eq!(fs.read(zero_fd, 0, &mut buf).expect("read zero"), 4);
+        assert_eq!(buf, [0; 4]);
+        assert_eq!(fs.write(zero_fd, 0, b"drop").expect("write zero"), 4);
+
+        let full_fd = fs.open("full", O_RDWR, caller).expect("full");
+        buf = [0xff; 4];
+        assert_eq!(fs.read(full_fd, 0, &mut buf).expect("read full"), 4);
+        assert_eq!(buf, [0; 4]);
+        assert_eq!(
+            fs.write(full_fd, 0, b"x").expect_err("enospc"),
+            FsError::NoSpace
+        );
+
+        let rand_fd = fs.open("urandom", O_RDONLY, caller).expect("urandom");
+        assert_eq!(fs.read(rand_fd, 0, &mut buf).expect("read rand"), 4);
+        assert_ne!(buf, [0; 4]);
+    }
+
+    #[test]
+    fn shm_supports_create_write_truncate_and_sticky_unlink() {
+        let mut fs = DevFs::new(MockDevBackend::default());
+        let alice = Caller::new(10, 1000, 1000);
+        let bob = Caller::new(11, 2000, 2000);
+
+        let fd = fs
+            .open("shm/wayland-0", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("create shm");
+        assert_eq!(fs.write(fd, 0, b"shm-payload").expect("write"), 11);
+
+        let mut out = [0u8; 16];
+        let n = fs.read(fd, 0, &mut out).expect("read");
+        assert_eq!(&out[..n], b"shm-payload");
+
+        fs.truncate(fd, 3).expect("truncate");
+        assert_eq!(fs.stat(fd).expect("stat").st_size, 3);
+
+        // Bob cannot open or unlink Alice's 0600 file in sticky /dev/shm.
+        assert_eq!(
+            fs.open("shm/wayland-0", O_RDONLY, bob).expect_err("eacces"),
+            FsError::PermissionDenied
+        );
+        let root = fs.open("/", O_RDONLY | O_DIRECTORY, bob).expect("root");
+        assert_eq!(
+            fs.unlink(root, "shm/wayland-0", 0, bob).expect_err("eperm"),
+            FsError::NotPermitted
+        );
+
+        // Alice can unlink her own entry.
+        fs.unlink(root, "shm/wayland-0", 0, alice).expect("unlink");
+        assert_eq!(
+            fs.open("shm/wayland-0", O_RDONLY, alice).expect_err("gone"),
+            FsError::NotFound
+        );
+    }
+
+    #[test]
+    fn fd_and_stdio_symlinks_redirect_to_proc_self_fd() {
+        let mut fs = DevFs::new(MockDevBackend::default());
+        let caller = Caller::root();
+
+        let stdin = fs
+            .open("stdin", O_SYMLINK | O_RDONLY, caller)
+            .expect("stdin");
+        let mut buf = [0u8; 32];
+        let n = fs.read(stdin, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"/proc/self/fd/0");
+
+        let fd3 = fs.open("fd/3", O_SYMLINK | O_RDONLY, caller).expect("fd/3");
+        let n = fs.read(fd3, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"/proc/self/fd/3");
+
+        assert_eq!(
+            fs.open("stdin", O_RDONLY, caller).expect_err("exdev"),
+            FsError::CrossSchemeSymlink
+        );
+    }
+
+    #[test]
+    fn shm_append_rmdir_stale_fd_quota_and_mmap_prep_work() {
+        let mut fs = DevFs::with_shm_quota(MockDevBackend::default(), 2 * SHM_PAGE_SIZE);
+        let alice = Caller::new(10, 1000, 1000);
+        let bob = Caller::new(11, 2000, 2000);
+
+        // O_APPEND appends at end instead of overwriting offset 0.
+        let fd_a = fs
+            .open("shm/app", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("create app");
+        assert!(fs.supports_append(fd_a));
+        assert_eq!(fs.write_with_flags(fd_a, 0, b"abc", 0).expect("w1"), 3);
+        assert_eq!(
+            fs.write_with_flags(fd_a, 0, b"X", O_APPEND as u32)
+                .expect("w2"),
+            1
+        );
+        let mut buf = [0u8; 8];
+        let n = fs.read(fd_a, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"abcX");
+
+        // AT_REMOVEDIR rejects regular shm files with ENOTDIR and preserves file.
+        let root = fs.open("/", O_RDONLY | O_DIRECTORY, alice).expect("root");
+        assert_eq!(
+            fs.unlink(root, "shm/app", AT_REMOVEDIR, alice)
+                .expect_err("enotdir"),
+            FsError::NotDirectory
+        );
+        assert_eq!(fs.stat(fd_a).expect("still exists").st_size, 4);
+
+        // Stale descriptor isolation: unlink + recreate by Bob does NOT expose
+        // Bob's file to Alice's old descriptor.
+        fs.unlink(root, "shm/app", 0, alice).expect("unlink");
+        let fd_b = fs
+            .open("shm/app", O_RDWR | O_CREAT | O_EXCL | 0o600, bob)
+            .expect("bob create");
+        assert_eq!(fs.write(fd_b, 0, b"secret").expect("bob write"), 6);
+        let n = fs.read(fd_a, 0, &mut buf).expect("alice still reads old");
+        assert_eq!(&buf[..n], b"abcX");
+        assert_ne!(
+            fs.stat(fd_a).expect("stat a").st_ino,
+            fs.stat(fd_b).expect("stat b").st_ino
+        );
+
+        // Global quota cap: two files already use 2 pages (8 KiB); a third fails with NoSpace.
+        let fd_c = fs
+            .open("shm/over", O_RDWR | O_CREAT | O_EXCL | 0o600, bob)
+            .expect("over");
+        assert_eq!(
+            fs.truncate(fd_c, 4096).expect_err("quota"),
+            FsError::NoSpace
+        );
+        // Closing Alice's unlinked descriptor frees its backing page.
+        fs.close(fd_a);
+        fs.truncate(fd_c, 4096).expect("freed quota");
+
+        // MAP_SHARED mmap_prep returns a page-aligned backing address and
+        // rejects writable shared mappings on read-only handles.
+        let addr = fs
+            .mmap_prep(
+                fd_c,
+                0,
+                4096,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+            )
+            .expect("mmap_prep");
+        assert_eq!(addr % SHM_PAGE_SIZE, 0);
+        let ro = fs.open("shm/over", O_RDONLY, bob).expect("ro");
+        assert_eq!(
+            fs.mmap_prep(
+                ro,
+                0,
+                4096,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE
+            )
+            .expect_err("eacces"),
+            FsError::PermissionDenied
+        );
+        fs.munmap(fd_c, 0, 4096).expect("munmap");
+        fs.close(ro);
+        fs.close(fd_b);
+        fs.close(fd_c);
+    }
+
+    #[test]
+    fn shm_partial_unmap_pins_remaining_pages_and_final_unmap_refunds_quota() {
+        let mut fs = DevFs::with_shm_quota(MockDevBackend::default(), 2 * SHM_PAGE_SIZE);
+        let alice = Caller::new(10, 1000, 1000);
+
+        let fd = fs
+            .open("shm/two", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("create");
+        fs.truncate(fd, (2 * SHM_PAGE_SIZE) as u64)
+            .expect("grow 2p");
+
+        // Map both pages, then partially unmap only page 0.
+        let _addr = fs
+            .mmap_prep(
+                fd,
+                0,
+                2 * SHM_PAGE_SIZE,
+                MapFlags::MAP_SHARED | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+            )
+            .expect("map 2p");
+        fs.munmap(fd, 0, SHM_PAGE_SIZE).expect("unmap page 0");
+
+        // Page 1 is still mapped, so resizing beyond 2 pages must stay Busy.
+        assert_eq!(
+            fs.truncate(fd, (3 * SHM_PAGE_SIZE) as u64)
+                .expect_err("busy"),
+            FsError::Busy
+        );
+
+        // Truncate logical length to 0 while still mapped, then unmap page 1.
+        fs.truncate(fd, 0).expect("shrink to 0 while mapped");
+        assert_eq!(fs.statvfs(fd).expect("statvfs").f_bfree, 0);
+        fs.munmap(fd, SHM_PAGE_SIZE as u64, SHM_PAGE_SIZE)
+            .expect("unmap page 1");
+
+        // Final unmap trims backing pages to logical length (0) and refunds full quota
+        // even while the file remains linked.
+        assert_eq!(fs.statvfs(fd).expect("statvfs after unmap").f_bfree, 2);
+        let fd2 = fs
+            .open("shm/other", O_RDWR | O_CREAT | O_EXCL | 0o600, alice)
+            .expect("other");
+        fs.truncate(fd2, (2 * SHM_PAGE_SIZE) as u64)
+            .expect("quota refunded");
+        fs.close(fd2);
+        fs.close(fd);
+    }
+}

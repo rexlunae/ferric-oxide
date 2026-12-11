@@ -187,7 +187,8 @@ tlb_stats = ["dep:ferric-trace"]
 # Ferric Oxide: /scheme/sys/proc, per-process introspection (kernel.sys_proc).
 sys_proc = ["dep:ferric-procinfo"]
 # Ferric Oxide: Tier 1 Linux ABI syscall personality for x86_64 and aarch64 (kernel.linux_abi).
-linux_abi = ["dep:ferric-linux-abi", "dep:ferric-hwrand"]
+# Implies `sys_proc` so `/scheme/sys/proc` is always available to `procfsd`.
+linux_abi = ["sys_proc", "dep:ferric-linux-abi", "dep:ferric-hwrand"]
 
 [profile.dev]
 # Avoids having to define the eh_personality lang item and reduces kernel size

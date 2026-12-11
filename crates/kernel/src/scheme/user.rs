@@ -1412,10 +1412,31 @@ impl UserInner {
             base_offset: map.offset,
         };
 
+        let mut abort_flags = MunmapFlags::empty();
+        abort_flags.set(
+            MunmapFlags::NEEDS_SYNC,
+            map.flags.contains(MapFlags::MAP_SHARED | MapFlags::PROT_WRITE),
+        );
+
         let mut lock_token = token.token();
         let src = match base_page_opt {
             Some(base_addr) => Some({
                 if base_addr % PAGE_SIZE != 0 {
+                    let abort_ctx = context::current().read(token.token()).caller_ctx();
+                    let _ = self.call(
+                        abort_ctx,
+                        Vec::new(),
+                        Opcode::Munmap,
+                        [
+                            file as u64,
+                            unaligned_size as u64,
+                            abort_flags.bits() as u64,
+                            map.offset as u64,
+                        ],
+                        &mut PageSpan::empty(),
+                        token,
+                        DEF_ALLOW_DIRECT_SWITCH,
+                    );
                     return Err(Error::new(EINVAL));
                 }
                 let addr_space_lock = &src_address_space;
@@ -1439,7 +1460,7 @@ impl UserInner {
         // we've checked Arc::ptr_eq(&src_address_space, &dst_addr_space) before,
         // but it's difficult to apply src.arquire_rewrite
         let mut clean_token = unsafe { CleanLockToken::new() };
-        let dst_base = {
+        let mmap_res = {
             dst_addr_space.acquire_write(clean_token.downgrade()).mmap(
                 &dst_addr_space,
                 dst_base,
@@ -1457,7 +1478,30 @@ impl UserInner {
                         flusher,
                     )
                 },
-            )?
+            )
+        };
+        let dst_base = match mmap_res {
+            Ok(base) => base,
+            Err(err) => {
+                // Undo the scheme's `MmapPrep` reservation when installing the
+                // grant fails (e.g. `MAP_FIXED_NOREPLACE` conflict or OOM).
+                let abort_ctx = context::current().read(token.token()).caller_ctx();
+                let _ = self.call(
+                    abort_ctx,
+                    Vec::new(),
+                    Opcode::Munmap,
+                    [
+                        file as u64,
+                        unaligned_size as u64,
+                        abort_flags.bits() as u64,
+                        map.offset as u64,
+                    ],
+                    &mut PageSpan::empty(),
+                    token,
+                    DEF_ALLOW_DIRECT_SWITCH,
+                );
+                return Err(err);
+            }
         };
 
         handle_notify_files(notify_files, token);
@@ -2519,6 +2563,37 @@ impl KernelScheme for UserScheme {
             Ok(_) => {
                 address.release_copy_to(&mut st, stat_len, token)?;
                 st.st_dev = self.inner.scheme_id.get() as u64;
+                Ok(st)
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn fstatvfs_kernel(
+        &self,
+        file: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<syscall::data::StatVfs> {
+        let mut st = syscall::data::StatVfs::default();
+        let st_len = size_of::<syscall::data::StatVfs>();
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(st_len, token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Fstatvfs,
+            [file, address.base(), address.len()],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(_) => {
+                address.release_copy_to(&mut st, st_len, token)?;
                 Ok(st)
             }
             Err(err) => {

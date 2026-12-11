@@ -72,10 +72,153 @@ pub fn map_flags(page_flags: PageFlags<RmmA>) -> MapFlags {
     flags
 }
 
+/// Ordered interval-coalesced per-page reference lease shared across `fork`
+/// (`try_clone`) and partial `munmap` splits of a single scheme `MmapPrep`
+/// reservation.
+///
+/// Storing sorted, disjoint intervals `start_page -> (end_page, refs)` in a
+/// `BTreeMap` keeps lease creation O(1) memory (avoiding kernel heap growth
+/// panics on large mappings) and keeps sparse unmaps O(k + log N) by visiting
+/// only the intervals overlapping the requested range.
+///
+/// Ensures the backing scheme receives `kfunmap` for each page range exactly
+/// once — when the last address space holding that page unmaps it — while
+/// preserving whether the original reservation was shared-writable even if a
+/// surviving view was later downgraded via `mprotect(PROT_READ)`.
+#[derive(Debug)]
+pub struct FmapLease {
+    segments: spin::Mutex<BTreeMap<usize, (usize, usize)>>,
+    orig_writable: bool,
+}
+
+impl FmapLease {
+    /// Creates a new lease covering `page_count` pages starting at byte `base_offset`.
+    pub fn new(base_offset: usize, page_count: usize, orig_writable: bool) -> Self {
+        let start_page = base_offset / PAGE_SIZE;
+        let end_page = start_page.saturating_add(page_count);
+        let mut segments = BTreeMap::new();
+        if page_count > 0 {
+            segments.insert(start_page, (end_page, 1));
+        }
+        Self {
+            segments: spin::Mutex::new(segments),
+            orig_writable,
+        }
+    }
+
+    /// Returns whether the original mapping reservation was shared-writable.
+    pub fn orig_writable(&self) -> bool {
+        self.orig_writable
+    }
+
+    /// Increments the per-page lease count for `page_count` pages starting at
+    /// file page `first_page`.
+    pub fn acquire_range(&self, first_page: usize, page_count: usize) {
+        let _ = self.adjust_range(first_page, page_count, true);
+    }
+
+    /// Decrements the per-page lease count for `page_count` pages starting at
+    /// file page `first_page` and returns every contiguous `(byte_offset, byte_len)`
+    /// slice whose count just dropped to zero.
+    pub fn release_range(&self, first_page: usize, page_count: usize) -> Vec<(usize, usize)> {
+        self.adjust_range(first_page, page_count, false)
+            .into_iter()
+            .map(|(start, end)| {
+                (
+                    start.saturating_mul(PAGE_SIZE),
+                    end.saturating_sub(start).saturating_mul(PAGE_SIZE),
+                )
+            })
+            .collect()
+    }
+
+    fn adjust_range(
+        &self,
+        first_page: usize,
+        page_count: usize,
+        acquire: bool,
+    ) -> SmallVec<[(usize, usize); 2]> {
+        let req_start = first_page;
+        let req_end = first_page.saturating_add(page_count);
+        if req_start >= req_end {
+            return SmallVec::new();
+        }
+        let mut map = self.segments.lock();
+
+        // Collect only the intervals overlapping `[req_start, req_end)`:
+        // at most one interval starting before `req_start` with `end > req_start`,
+        // plus every interval whose start falls inside `req_start..req_end`.
+        let mut overlapping: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        if let Some((&s, &(e, r))) = map.range(..req_start).next_back()
+            && e > req_start
+        {
+            overlapping.push((s, e, r));
+        }
+        for (&s, &(e, r)) in map.range(req_start..req_end) {
+            overlapping.push((s, e, r));
+        }
+        if overlapping.is_empty() {
+            return SmallVec::new();
+        }
+        for &(s, _, _) in &overlapping {
+            map.remove(&s);
+        }
+
+        let mut pieces: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+        let mut released: SmallVec<[(usize, usize); 2]> = SmallVec::new();
+
+        for (s, e, r) in overlapping {
+            if s < req_start {
+                pieces.push((s, req_start, r));
+            }
+            let ov_start = s.max(req_start);
+            let ov_end = e.min(req_end);
+            let new_refs = if acquire {
+                r.saturating_add(1)
+            } else {
+                r.saturating_sub(1)
+            };
+            if new_refs > 0 {
+                pieces.push((ov_start, ov_end, new_refs));
+            } else if let Some(last) = released.last_mut()
+                && last.1 == ov_start
+            {
+                last.1 = ov_end;
+            } else {
+                released.push((ov_start, ov_end));
+            }
+            if e > req_end {
+                pieces.push((req_end, e, r));
+            }
+        }
+
+        // Re-insert changed pieces and coalesce with immediate neighbors.
+        for (mut s, mut e, r) in pieces {
+            if let Some((&prev_s, &(prev_e, prev_r))) = map.range(..s).next_back()
+                && prev_e == s
+                && prev_r == r
+            {
+                map.remove(&prev_s);
+                s = prev_s;
+            }
+            if let Some((&next_s, &(next_e, next_r))) = map.range(e..).next()
+                && next_s == e
+                && next_r == r
+            {
+                map.remove(&next_s);
+                e = next_e;
+            }
+            map.insert(s, (e, r));
+        }
+        released
+    }
+}
+
 pub struct UnmapResult {
     pub file_desc: Option<GrantFileRef>,
     pub size: usize,
     pub flags: MunmapFlags,
+    pub extra_ranges: Vec<(usize, usize)>,
 }
 pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 
@@ -97,8 +240,24 @@ impl UnmapResult {
             (desc.scheme_ref.upgrade(), desc.number)
         };
 
-        let funmap_result = scheme_res
-            .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
+        let mut funmap_result: Result<()> = Ok(());
+        if self.size > 0 || !self.extra_ranges.is_empty() {
+            match scheme_res {
+                Ok(scheme) => {
+                    if self.size > 0 {
+                        funmap_result =
+                            scheme.kfunmap(number, base_offset, self.size, self.flags, token);
+                    }
+                    for (off, sz) in self.extra_ranges {
+                        let r = scheme.kfunmap(number, off, sz, self.flags, token);
+                        if funmap_result.is_ok() {
+                            funmap_result = r;
+                        }
+                    }
+                }
+                Err(err) => funmap_result = Err(err),
+            }
+        }
 
         if let Ok(fd) = Arc::try_unwrap(description) {
             fd.into_inner().try_close(token)?;
@@ -322,20 +481,28 @@ impl AddrSpaceWrapper {
                 )?),
                 Provider::Allocated {
                     ref cow_file_ref,
+                    ref cow_lease,
                     phys_contiguous: false,
-                } => Some(Grant::copy_mappings(
-                    grant_base,
-                    grant_base,
-                    grant_info.page_count,
-                    grant_info.flags,
-                    this_mapper,
-                    &mut new.inner.get_mut().table.utable,
-                    &mut this_flusher,
-                    &mut NopFlusher,
-                    CopyMappingsMode::Owned {
-                        cow_file_ref: cow_file_ref.clone(),
-                    },
-                )?),
+                } => {
+                    let copied = Grant::copy_mappings(
+                        grant_base,
+                        grant_base,
+                        grant_info.page_count,
+                        grant_info.flags,
+                        this_mapper,
+                        &mut new.inner.get_mut().table.utable,
+                        &mut this_flusher,
+                        &mut NopFlusher,
+                        CopyMappingsMode::Owned {
+                            cow_file_ref: cow_file_ref.clone(),
+                            cow_lease: cow_lease.clone(),
+                        },
+                    )?;
+                    if let (Some(file_ref), Some(lease)) = (cow_file_ref, cow_lease) {
+                        lease.acquire_range(file_ref.base_offset / PAGE_SIZE, grant_info.page_count);
+                    }
+                    Some(copied)
+                }
                 // TODO: Merge Allocated and AllocatedShared, and make CopyMappingsMode a field?
                 Provider::AllocatedShared {
                     is_pinned_userscheme_borrow: false,
@@ -366,6 +533,30 @@ impl AddrSpaceWrapper {
                     &mut NopFlusher,
                     false,
                 )?),
+                Provider::FmapBorrowed {
+                    ref file_ref,
+                    ref lease,
+                    ..
+                } if grant_info.mapped => {
+                    let copied = Grant::copy_mappings(
+                        grant_base,
+                        grant_base,
+                        grant_info.page_count,
+                        grant_info.flags,
+                        this_mapper,
+                        &mut new.inner.get_mut().table.utable,
+                        &mut this_flusher,
+                        &mut NopFlusher,
+                        CopyMappingsMode::FmapBorrowed {
+                            file_ref: file_ref.clone(),
+                            lease: lease.clone(),
+                        },
+                    )?;
+                    if let Some(lease) = lease {
+                        lease.acquire_range(file_ref.base_offset / PAGE_SIZE, grant_info.page_count);
+                    }
+                    Some(copied)
+                }
                 Provider::FmapBorrowed { .. } => None,
             };
             // Ferric Oxide: the journal names each grant the copy leaves out (`mm.clone_skip`).
@@ -1023,6 +1214,7 @@ impl AddrSpaceWrapper {
                     provider,
                     Provider::Allocated {
                         cow_file_ref: None,
+                        cow_lease: None,
                         phys_contiguous: false,
                     } | Provider::AllocatedShared {
                         is_pinned_userscheme_borrow: false,
@@ -1809,6 +2001,7 @@ pub enum Provider {
     /// mapped with MAP_LAZY. All frames must have an available PageInfo.
     Allocated {
         cow_file_ref: Option<GrantFileRef>,
+        cow_lease: Option<Arc<FmapLease>>,
         phys_contiguous: bool,
     },
 
@@ -1839,6 +2032,7 @@ pub enum Provider {
     /// PageInfo, or treated as PhysBorrowed if any frame lacks a PageInfo.
     FmapBorrowed {
         file_ref: GrantFileRef,
+        lease: Option<Arc<FmapLease>>,
         pin_refcount: usize,
     },
 }
@@ -1868,6 +2062,7 @@ impl Grant {
                 mapped: true,
                 provider: Provider::Allocated {
                     cow_file_ref: None,
+                    cow_lease: None,
                     phys_contiguous: false,
                 },
             },
@@ -2047,6 +2242,7 @@ impl Grant {
                 mapped: true,
                 provider: Provider::Allocated {
                     cow_file_ref: None,
+                    cow_lease: None,
                     phys_contiguous: true,
                 },
             },
@@ -2104,6 +2300,7 @@ impl Grant {
                 } else {
                     Provider::Allocated {
                         cow_file_ref: None,
+                        cow_lease: None,
                         phys_contiguous: false,
                     }
                 },
@@ -2171,6 +2368,11 @@ impl Grant {
                         return Err(Error::new(EOPNOTSUPP));
                     }
                 }
+                let cow_lease = Some(Arc::new(FmapLease::new(
+                    file_ref.base_offset,
+                    span.count,
+                    false,
+                )));
                 let mut src_flusher = Flusher::with_cpu_set(&src.addr_space_lock.used_by);
                 return Self::copy_mappings(
                     src.src_base,
@@ -2183,6 +2385,7 @@ impl Grant {
                     flusher,
                     CopyMappingsMode::Owned {
                         cow_file_ref: Some(file_ref),
+                        cow_lease,
                     },
                 )
                 .map_err(|_| Error::new(ENOMEM));
@@ -2334,6 +2537,11 @@ impl Grant {
             drop(src_flusher);
         }
 
+        let lease = Some(Arc::new(FmapLease::new(
+            file_ref.base_offset,
+            span.count,
+            new_flags.has_write(),
+        )));
         Ok(Self {
             base: span.base,
             info: GrantInfo {
@@ -2342,6 +2550,7 @@ impl Grant {
                 flags: new_flags,
                 provider: Provider::FmapBorrowed {
                     file_ref,
+                    lease,
                     pin_refcount: 0,
                 },
             },
@@ -2500,161 +2709,233 @@ impl Grant {
         dst_flusher: &mut impl GenericFlusher,
         mode: CopyMappingsMode,
     ) -> Result<Grant, Enomem> {
-        let (allows_writable, rk) = match mode {
-            CopyMappingsMode::Owned { .. } => (false, RefKind::Cow),
-            CopyMappingsMode::Borrowed => (true, RefKind::Shared),
+        let (allows_writable, rk, is_fmap_borrowed) = match mode {
+            CopyMappingsMode::Owned { .. } => (false, RefKind::Cow, false),
+            CopyMappingsMode::Borrowed => (true, RefKind::Shared, false),
+            CopyMappingsMode::FmapBorrowed { .. } => (true, RefKind::Shared, true),
         };
 
         // TODO: Page table iterator
-        for page_idx in 0..page_count {
-            let src_page = src_base.next_by(page_idx);
-            let dst_page = dst_base.next_by(page_idx).start_address();
+        let copy_res: Result<(), usize> = 'pages: {
+            for page_idx in 0..page_count {
+                let src_page = src_base.next_by(page_idx);
+                let dst_page = dst_base.next_by(page_idx).start_address();
 
-            let src_frame = match rk {
-                RefKind::Cow => {
-                    let Some((_, phys, flush)) = (unsafe {
-                        src_mapper.remap_with(src_page.start_address(), |flags| flags.write(false))
-                    }) else {
-                        // Page is not mapped, let the page fault handler take care of that (initializing
-                        // it to zero).
-                        //
-                        // TODO: If eager, allocate zeroed page if writable, or use *the* zeroed page (also
-                        // for read-only)?
-                        continue;
-                    };
-                    unsafe {
-                        flush.ignore();
-                    }
-                    let frame = Frame::containing(phys);
-                    src_flusher.queue(
-                        Some(src_page),
-                        frame,
-                        None,
-                        TlbShootdownActions::REVOKE_WRITE,
-                    );
-                    frame
-                }
-                RefKind::Shared => {
-                    if let Some((phys, _)) = src_mapper.translate(src_page.start_address()) {
-                        Frame::containing(phys)
-                    } else {
-                        // TODO: Omit the unnecessary subsequent add_ref call.
-                        let must_be_zero = true;
-                        let new_frame =
-                            init_frame(RefCount::One, must_be_zero).expect("TODO: handle OOM");
-                        let src_flush = unsafe {
+                let (src_frame, src_pte_flags) = match rk {
+                    RefKind::Cow => {
+                        // SAFETY: caller holds the source address space lock; revoking write
+                        // permission for CoW is flushed on `src_flusher` before the lock drops.
+                        let Some((_, phys)) = (unsafe {
                             src_mapper
-                                .map_phys(src_page.start_address(), new_frame.base(), flags, 0)
-                                .expect("TODO: handle OOM")
+                                .remap_with(src_page.start_address(), |flags| flags.write(false))
+                                .map(|(f, phys, flush)| {
+                                    flush.ignore();
+                                    (f, phys)
+                                })
+                        }) else {
+                            // Page is not mapped, let the page fault handler take care of that (initializing
+                            // it to zero).
+                            //
+                            // TODO: If eager, allocate zeroed page if writable, or use *the* zeroed page (also
+                            // for read-only)?
+                            continue;
                         };
-                        unsafe {
-                            src_flush.ignore();
-                        }
+                        let frame = Frame::containing(phys);
                         src_flusher.queue(
                             Some(src_page),
-                            new_frame,
+                            frame,
                             None,
-                            TlbShootdownActions::NEW_MAPPING,
+                            TlbShootdownActions::REVOKE_WRITE,
                         );
-
-                        new_frame
+                        (frame, flags)
                     }
-                }
-            };
-
-            let src_frame = {
-                let src_page_info = get_page_info(src_frame)
-                    .expect("allocated page was not present in the global page array");
-
-                match src_page_info.add_ref(rk) {
-                    Ok(()) => src_frame,
-                    Err(AddRefError::CowToShared) => {
-                        let CowResult {
-                            new_frame,
-                            old_frame,
-                        } = cow(src_frame, src_page_info, rk).map_err(|_| Enomem)?;
-                        if let Some(old_frame) = old_frame {
-                            src_flusher.queue(
-                                Some(src_page),
-                                old_frame,
-                                None,
-                                TlbShootdownActions::FREE,
-                            );
-                        }
-
-                        // TODO: Flusher
-                        unsafe {
-                            if let Some((_flags, phys, flush)) = src_mapper
-                                .remap_with_full(src_page.start_address(), |_, f| {
-                                    Some((new_frame.base(), f))
-                                })
-                            {
-                                // TODO: flush.ignore() is correct, but seems to be amplifying a
-                                // userspace race condition
-                                //
-                                //flush.ignore();
-                                crate::tlb_stats::flush_page(flush);
-
-                                // FIXME: Is MOVE correct?
+                    RefKind::Shared if is_fmap_borrowed => {
+                        let Some((phys, pte_flags)) = src_mapper.translate(src_page.start_address())
+                        else {
+                            continue;
+                        };
+                        (Frame::containing(phys), pte_flags)
+                    }
+                    RefKind::Shared => {
+                        if let Some((phys, pte_flags)) =
+                            src_mapper.translate(src_page.start_address())
+                        {
+                            (Frame::containing(phys), pte_flags)
+                        } else {
+                            // TODO: Omit the unnecessary subsequent add_ref call.
+                            let must_be_zero = true;
+                            let Ok(new_frame) = init_frame(RefCount::One, must_be_zero) else {
+                                break 'pages Err(page_idx);
+                            };
+                            // SAFETY: caller holds the source address space lock and `src_page`
+                            // is unmapped; any intermediate tables unlinked on failure are freed
+                            // after shootdown via `queue_undone_borrow(src_flusher)`.
+                            let mapped = unsafe {
+                                src_mapper
+                                    .map_phys_or_unlink(
+                                        src_page.start_address(),
+                                        new_frame.base(),
+                                        flags,
+                                        &mut queue_undone_borrow(src_flusher),
+                                    )
+                                    .map(|flush| flush.ignore())
+                            };
+                            if mapped.is_none() {
                                 src_flusher.queue(
                                     Some(src_page),
-                                    Frame::containing(phys),
+                                    new_frame,
                                     None,
-                                    TlbShootdownActions::MOVE,
+                                    TlbShootdownActions::FREE,
                                 );
+                                break 'pages Err(page_idx);
                             }
-                        }
-
-                        new_frame
-                    }
-                    // Cannot be shared and CoW simultaneously.
-                    Err(AddRefError::SharedToCow) => {
-                        // The call to cow() later implicitly removes one ref, so add it here
-                        // first, even if Shared.
-                        if src_page_info.add_ref(RefKind::Shared) == Err(AddRefError::RcOverflow) {
-                            return Err(Enomem);
-                        }
-
-                        // TODO: Copy in place, or use a zeroed page?
-                        let CowResult {
-                            new_frame,
-                            old_frame,
-                        } = cow(src_frame, src_page_info, rk).map_err(|_| Enomem)?;
-                        if let Some(old_frame) = old_frame {
                             src_flusher.queue(
                                 Some(src_page),
-                                old_frame,
+                                new_frame,
                                 None,
-                                TlbShootdownActions::FREE,
+                                TlbShootdownActions::NEW_MAPPING,
                             );
+
+                            (new_frame, flags)
                         }
-                        new_frame
                     }
-                    Err(AddRefError::RcOverflow) => return Err(Enomem),
+                };
+
+                let src_frame = if let Some(src_page_info) = get_page_info(src_frame) {
+                    match src_page_info.add_ref(rk) {
+                        Ok(()) => src_frame,
+                        Err(AddRefError::CowToShared) => {
+                            let Ok(CowResult {
+                                new_frame,
+                                old_frame,
+                            }) = cow(src_frame, src_page_info, rk)
+                            else {
+                                break 'pages Err(page_idx);
+                            };
+                            if let Some(old_frame) = old_frame {
+                                src_flusher.queue(
+                                    Some(src_page),
+                                    old_frame,
+                                    None,
+                                    TlbShootdownActions::FREE,
+                                );
+                            }
+
+                            // SAFETY: caller holds the source address space lock; remapping to
+                            // the copied frame flushes the local PTE immediately and queues
+                            // shootdown on `src_flusher`.
+                            unsafe {
+                                if let Some((_flags, phys, flush)) = src_mapper
+                                    .remap_with_full(src_page.start_address(), |_, f| {
+                                        Some((new_frame.base(), f))
+                                    })
+                                {
+                                    crate::tlb_stats::flush_page(flush);
+
+                                    src_flusher.queue(
+                                        Some(src_page),
+                                        Frame::containing(phys),
+                                        None,
+                                        TlbShootdownActions::MOVE,
+                                    );
+                                }
+                            }
+
+                            new_frame
+                        }
+                        // Cannot be shared and CoW simultaneously.
+                        Err(AddRefError::SharedToCow) => {
+                            // The call to cow() later implicitly removes one ref, so add it here
+                            // first, even if Shared.
+                            if src_page_info.add_ref(RefKind::Shared) == Err(AddRefError::RcOverflow)
+                            {
+                                break 'pages Err(page_idx);
+                            }
+
+                            let Ok(CowResult {
+                                new_frame,
+                                old_frame,
+                            }) = cow(src_frame, src_page_info, rk)
+                            else {
+                                break 'pages Err(page_idx);
+                            };
+                            if let Some(old_frame) = old_frame {
+                                src_flusher.queue(
+                                    Some(src_page),
+                                    old_frame,
+                                    None,
+                                    TlbShootdownActions::FREE,
+                                );
+                            }
+                            new_frame
+                        }
+                        Err(AddRefError::RcOverflow) => break 'pages Err(page_idx),
+                    }
+                } else if is_fmap_borrowed {
+                    // Device/MMIO frames borrowed from a scheme (e.g. PCI BARs) have no
+                    // allocator `PageInfo`; preserve their physical frame without refcounting.
+                    src_frame
+                } else {
+                    panic!("allocated page was not present in the global page array");
+                };
+
+                let dst_page_flags = if is_fmap_borrowed {
+                    flags
+                        .write(flags.has_write() && allows_writable)
+                        .uncacheable(src_pte_flags.has_flag(RmmA::ENTRY_FLAG_UNCACHEABLE))
+                        .device_memory(src_pte_flags.has_flag(RmmA::ENTRY_FLAG_DEVICE_MEMORY))
+                        .write_combining(src_pte_flags.has_flag(RmmA::ENTRY_FLAG_WRITE_COMBINING))
+                } else {
+                    flags.write(flags.has_write() && allows_writable)
+                };
+
+                // SAFETY: caller holds the destination address space lock and the destination
+                // span is unmapped; any partially allocated tables on OOM are unlinked and
+                // freed via `queue_undone_borrow(dst_flusher)`.
+                let mapped = unsafe {
+                    dst_mapper
+                        .map_phys_or_unlink(
+                            dst_page,
+                            src_frame.base(),
+                            dst_page_flags,
+                            &mut queue_undone_borrow(dst_flusher),
+                        )
+                        .map(|flush| flush.ignore())
+                };
+                if mapped.is_none() {
+                    // Release the reference acquired for `src_frame` (no-op for device frames).
+                    dst_flusher.queue(
+                        Some(dst_base.next_by(page_idx)),
+                        src_frame,
+                        None,
+                        TlbShootdownActions::FREE,
+                    );
+                    break 'pages Err(page_idx);
                 }
-            };
 
-            let Some(map_result) = (unsafe {
-                dst_mapper.map_phys(
-                    dst_page,
-                    src_frame.base(),
-                    flags.write(flags.has_write() && allows_writable),
-                    // TODO: huge pages?
-                    0,
-                )
-            }) else {
-                break;
-            };
-            unsafe {
-                map_result.ignore();
+                dst_flusher.queue(
+                    Some(dst_base.next_by(page_idx)),
+                    src_frame,
+                    None,
+                    TlbShootdownActions::NEW_MAPPING,
+                );
             }
+            Ok(())
+        };
 
-            dst_flusher.queue(
-                Some(dst_base.next_by(page_idx)),
-                src_frame,
-                None,
-                TlbShootdownActions::NEW_MAPPING,
-            );
+        if let Err(mapped_count) = copy_res {
+            // Undo all mappings installed before the failure so `copy_mappings`
+            // is strictly all-or-nothing and never leaks frame refs or page tables.
+            // SAFETY: caller holds the destination address space lock and owns all
+            // entries installed in `[dst_base, dst_base + mapped_count)` above.
+            unsafe {
+                dst_mapper.unmap_span_deferring_tables(
+                    dst_base.start_address(),
+                    mapped_count,
+                    &mut queue_undone_borrow(dst_flusher),
+                );
+            }
+            return Err(Enomem);
         }
 
         Ok(Grant {
@@ -2664,12 +2945,21 @@ impl Grant {
                 flags,
                 mapped: true,
                 provider: match mode {
-                    CopyMappingsMode::Owned { cow_file_ref } => Provider::Allocated {
+                    CopyMappingsMode::Owned {
                         cow_file_ref,
+                        cow_lease,
+                    } => Provider::Allocated {
+                        cow_file_ref,
+                        cow_lease,
                         phys_contiguous: false,
                     },
                     CopyMappingsMode::Borrowed => Provider::AllocatedShared {
                         is_pinned_userscheme_borrow: false,
+                    },
+                    CopyMappingsMode::FmapBorrowed { file_ref, lease } => Provider::FmapBorrowed {
+                        file_ref,
+                        lease,
+                        pin_refcount: 0,
                     },
                 },
             },
@@ -2933,14 +3223,69 @@ impl Grant {
             is_fmap_shared.unwrap_or(false) && self.info.flags.has_write(),
         );
 
-        UnmapResult {
-            size: self.info.page_count * PAGE_SIZE,
-            file_desc: match provider {
-                Provider::Allocated { cow_file_ref, .. } => cow_file_ref,
-                Provider::FmapBorrowed { file_ref, .. } => Some(file_ref),
-                _ => None,
+        let release_leased = |mut file_ref: GrantFileRef,
+                              lease: Option<Arc<FmapLease>>,
+                              page_count: usize|
+         -> UnmapResult {
+            let mut flags = munmap_flags;
+            if let Some(lease) = lease {
+                if lease.orig_writable() {
+                    flags.insert(MunmapFlags::NEEDS_SYNC);
+                }
+                let mut released =
+                    lease.release_range(file_ref.base_offset / PAGE_SIZE, page_count);
+                if let Some((first_off, first_sz)) = released.first().copied() {
+                    file_ref.base_offset = first_off;
+                    let extra_ranges = released.split_off(1);
+                    UnmapResult {
+                        size: first_sz,
+                        file_desc: Some(file_ref),
+                        flags,
+                        extra_ranges,
+                    }
+                } else {
+                    // Other forked address spaces still map every page in this
+                    // slice: drop our description Arc without calling `kfunmap`.
+                    UnmapResult {
+                        size: 0,
+                        file_desc: Some(file_ref),
+                        flags,
+                        extra_ranges: Vec::new(),
+                    }
+                }
+            } else {
+                UnmapResult {
+                    size: page_count.saturating_mul(PAGE_SIZE),
+                    file_desc: Some(file_ref),
+                    flags,
+                    extra_ranges: Vec::new(),
+                }
+            }
+        };
+
+        match provider {
+            Provider::Allocated {
+                cow_file_ref: Some(file_ref),
+                cow_lease,
+                ..
+            } => release_leased(file_ref, cow_lease, self.info.page_count),
+            Provider::Allocated {
+                cow_file_ref: None, ..
+            } => UnmapResult {
+                size: self.info.page_count.saturating_mul(PAGE_SIZE),
+                file_desc: None,
+                flags: munmap_flags,
+                extra_ranges: Vec::new(),
             },
-            flags: munmap_flags,
+            Provider::FmapBorrowed {
+                file_ref, lease, ..
+            } => release_leased(file_ref, lease, self.info.page_count),
+            _ => UnmapResult {
+                size: self.info.page_count.saturating_mul(PAGE_SIZE),
+                file_desc: None,
+                flags: munmap_flags,
+                extra_ranges: Vec::new(),
+            },
         }
     }
 
@@ -2982,17 +3327,25 @@ impl Grant {
                         is_pinned_userscheme_borrow: false,
                     },
                     Provider::Allocated {
-                        ref cow_file_ref, ..
+                        ref cow_file_ref,
+                        ref cow_lease,
+                        ..
                     } => Provider::Allocated {
                         cow_file_ref: cow_file_ref.clone(),
+                        cow_lease: cow_lease.clone(),
                         phys_contiguous: false,
                     },
                     Provider::AllocatedShared { .. } => Provider::AllocatedShared {
                         is_pinned_userscheme_borrow: false,
                     },
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed { base },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        ref lease,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: file_ref.clone(),
+                        lease: lease.clone(),
                         pin_refcount: 0,
                     },
                 },
@@ -3028,6 +3381,7 @@ impl Grant {
                         cow_file_ref: None, ..
                     } => Provider::Allocated {
                         cow_file_ref: None,
+                        cow_lease: None,
                         phys_contiguous: false,
                     },
                     Provider::AllocatedShared { .. } => Provider::AllocatedShared {
@@ -3035,12 +3389,14 @@ impl Grant {
                     },
                     Provider::Allocated {
                         cow_file_ref: Some(ref file_ref),
+                        ref cow_lease,
                         ..
                     } => Provider::Allocated {
                         cow_file_ref: Some(GrantFileRef {
                             base_offset: file_ref.base_offset + this_span.count * PAGE_SIZE,
                             description: Arc::clone(&file_ref.description),
                         }),
+                        cow_lease: cow_lease.clone(),
                         phys_contiguous: false,
                     },
                     Provider::External {
@@ -3056,11 +3412,16 @@ impl Grant {
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed {
                         base: base.next_by(this_span.count),
                     },
-                    Provider::FmapBorrowed { ref file_ref, .. } => Provider::FmapBorrowed {
+                    Provider::FmapBorrowed {
+                        ref file_ref,
+                        ref lease,
+                        ..
+                    } => Provider::FmapBorrowed {
                         file_ref: GrantFileRef {
                             base_offset: file_ref.base_offset + this_span.count * PAGE_SIZE,
                             description: Arc::clone(&file_ref.description),
                         },
+                        lease: lease.clone(),
                         pin_refcount: 0,
                     },
                 },
@@ -3140,10 +3501,12 @@ impl GrantInfo {
                 Provider::Allocated {
                     cow_file_ref: None,
                     phys_contiguous: false,
+                    ..
                 },
                 Provider::Allocated {
                     cow_file_ref: None,
                     phys_contiguous: false,
+                    ..
                 },
             ) => true,
             //(Provider::PhysBorrowed { base: ref lhs }, Provider::PhysBorrowed { base: ref rhs }) => lhs.next_by(self.page_count) == rhs.clone(),
@@ -3172,6 +3535,7 @@ impl GrantInfo {
             Provider::Allocated {
                 ref cow_file_ref,
                 phys_contiguous,
+                ..
             } => {
                 // !GRANT_SHARED is equivalent to "GRANT_PRIVATE"
                 flags.set(GrantFlags::GRANT_SCHEME, cow_file_ref.is_some());
@@ -3797,8 +4161,15 @@ pub fn handle_notify_files(notify_files: UnmapVec, token: &mut CleanLockToken) {
 }
 
 pub enum CopyMappingsMode {
-    Owned { cow_file_ref: Option<GrantFileRef> },
+    Owned {
+        cow_file_ref: Option<GrantFileRef>,
+        cow_lease: Option<Arc<FmapLease>>,
+    },
     Borrowed,
+    FmapBorrowed {
+        file_ref: GrantFileRef,
+        lease: Option<Arc<FmapLease>>,
+    },
 }
 
 // TODO: Check if polymorphism is worth it in terms of code size performance penalty vs optimized

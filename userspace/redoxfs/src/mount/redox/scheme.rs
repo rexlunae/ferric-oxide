@@ -276,6 +276,18 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        self.open_internal_with_meta(start_ptr, path, None, None, flags, ctx)
+    }
+
+    fn open_internal_with_meta(
+        &mut self,
+        start_ptr: TreePtr<Node>,
+        path: RedoxReference<'_>,
+        override_path: Option<&str>,
+        override_parent: Option<TreePtr<Node>>,
+        flags: usize,
+        ctx: &CallerCtx,
+    ) -> Result<OpenResult> {
         let CallerCtx { uid, gid, .. } = *ctx;
 
         // println!("Open '{}' {:X}", &path, flags);
@@ -286,7 +298,8 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         let node_opt = self
             .fs
             .tx(|tx| Self::path_nodes(scheme_name, tx, start_ptr, &path, uid, gid, &mut nodes))?;
-        let parent_ptr_opt = nodes.last().map(|x| x.0.ptr());
+        let parent_ptr_opt = override_parent.or_else(|| nodes.last().map(|x| x.0.ptr()));
+        let display_path = override_path.unwrap_or_else(|| path.as_ref());
         let handle: Handle<D> = match node_opt {
             ResolveResult::External(path) => return self.open_external(path, flags),
             ResolveResult::Normal(Some((node, _node_name))) => {
@@ -314,7 +327,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 
                         Handle::ResourceDir((
                             DirResource::new(
-                                path.to_string(),
+                                display_path.to_string(),
                                 parent_ptr_opt,
                                 node.ptr(),
                                 Some(data),
@@ -328,7 +341,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     } else {
                         Handle::ResourceDir((
                             DirResource::new(
-                                path.to_string(),
+                                display_path.to_string(),
                                 parent_ptr_opt,
                                 node.ptr(),
                                 None,
@@ -417,7 +430,13 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     }
 
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(
+                            display_path.to_string(),
+                            parent_ptr_opt,
+                            node_ptr,
+                            flags,
+                            uid,
+                        ),
                         PhantomData,
                     ))
                 }
@@ -477,7 +496,13 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     ))
                 } else {
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(
+                            display_path.to_string(),
+                            parent_ptr_opt,
+                            node_ptr,
+                            flags,
+                            uid,
+                        ),
                         PhantomData,
                     ))
                 }
@@ -795,6 +820,32 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         _fcntl_flags: u32,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        // Reopening an existing handle by empty relative path (used by Linux
+        // `/proc/self/fd/<n>`): open its exact inode directly so file identity
+        // is preserved even if the original pathname was unlinked or replaced.
+        if path.is_empty() {
+            if let Some(res) = Handle::get_resource_or(self.handles.get(&dirfd))? {
+                let node_ptr = res.node_ptr();
+                let orig_path = res.path().to_string();
+                let orig_parent = res.parent_ptr_opt();
+                let was_unlinked = self.unlinked_handles.contains(&dirfd);
+                let empty_ref = RedoxReference::new("").ok_or(Error::new(EINVAL))?;
+                let result = self.open_internal_with_meta(
+                    node_ptr,
+                    empty_ref,
+                    Some(&orig_path),
+                    orig_parent,
+                    flags,
+                    ctx,
+                )?;
+                if was_unlinked {
+                    if let OpenResult::ThisScheme { number, .. } = result {
+                        self.unlinked_handles.insert(number);
+                    }
+                }
+                return Ok(result);
+            }
+        }
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
         if path.is_relative() && self.unlinked_handles.contains(&dirfd) {
             return Err(Error::new(ENOENT));
@@ -966,6 +1017,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             .ok_or(Error::new(EINVAL))?
             .canonical();
 
+        if self.unlinked_handles.contains(&id) {
+            return Err(Error::new(ENOENT));
+        }
+
         // println!("Frename {}, {} from {}, {}", id, new_path, ctx.uid, ctx.gid);
 
         let (old_path_owned, moved_node_id, new_path_owned, replaced) = {
@@ -981,8 +1036,16 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             let old_path_owned = file.path().to_string();
             let moved_node_id = file.node_ptr().id();
             let replaced = self.fs.tx(|tx| {
-                let (orig_parent_ptr, _, new_parent, new_name) =
+                let (orig_parent_ptr, orig_node, new_parent, new_name) =
                     Self::validate_new_link(scheme_name, file, &new_path, ctx, tx)?;
+
+                // Verify the cached directory entry still points to this handle's
+                // inode so a stale or reopened handle cannot rename an unrelated
+                // replacement file created at the old pathname.
+                let current_entry = tx.find_node(orig_parent_ptr, old_name)?;
+                if current_entry.ptr().id() != orig_node.ptr().id() {
+                    return Err(Error::new(ENOENT));
+                }
 
                 tx.rename_node_replaced(
                     orig_parent_ptr,

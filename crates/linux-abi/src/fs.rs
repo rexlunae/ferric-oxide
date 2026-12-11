@@ -299,6 +299,100 @@ pub fn normalize_posix_path(cwd: &str, path: &str) -> alloc::string::String {
     out
 }
 
+/// Standard Linux `statfs(2)` filesystem type magic constants (`f_type`).
+pub mod fs_magic {
+    /// `proc` (`/proc`) superblock magic (`PROC_SUPER_MAGIC`).
+    pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+    /// `sysfs` (`/sys`) superblock magic (`SYSFS_MAGIC`).
+    pub const SYSFS_MAGIC: i64 = 0x6265_6572;
+    /// `tmpfs` / `devtmpfs` (`/dev`, `/tmp`, `/run`) superblock magic (`TMPFS_MAGIC`).
+    pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+    /// `ext4` superblock magic (`EXT4_SUPER_MAGIC`).
+    pub const EXT4_SUPER_MAGIC: i64 = 0xef53;
+    /// FAT/VFAT superblock magic (`MSDOS_SUPER_MAGIC`).
+    pub const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+    /// Ferric/Redox native root filesystem (`RedoxFS`) synthetic magic.
+    pub const REDOXFS_MAGIC: i64 = 0x5245_4458;
+}
+
+/// Maps a Redox scheme name (such as `"procfs"`, `"sysfs"`, `"dev"`, `"tmp"`,
+/// `"ext4-linux"`, `"file"`) to its Linux `statfs(2)` `f_type` magic number.
+#[must_use]
+pub fn fs_magic_for_scheme(scheme: &str) -> i64 {
+    match scheme {
+        "procfs" | "proc" => fs_magic::PROC_SUPER_MAGIC,
+        "sysfs" | "sys" => fs_magic::SYSFS_MAGIC,
+        "dev" | "tmp" | "run" | "null" | "zero" | "rand" | "ramfs" => fs_magic::TMPFS_MAGIC,
+        s if s.starts_with("ext4") => fs_magic::EXT4_SUPER_MAGIC,
+        s if s.starts_with("fat") => fs_magic::MSDOS_SUPER_MAGIC,
+        _ => fs_magic::REDOXFS_MAGIC,
+    }
+}
+
+/// Linux 64-bit `struct statfs` layout (120 bytes on both `x86_64` and
+/// `aarch64`, per `statfs(2)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxStatfs {
+    /// Type of filesystem (see [`fs_magic`]).
+    pub f_type: i64,
+    /// Optimal transfer block size.
+    pub f_bsize: i64,
+    /// Total data blocks in filesystem.
+    pub f_blocks: u64,
+    /// Free blocks in filesystem.
+    pub f_bfree: u64,
+    /// Free blocks available to unprivileged user.
+    pub f_bavail: u64,
+    /// Total file nodes in filesystem.
+    pub f_files: u64,
+    /// Free file nodes in filesystem.
+    pub f_ffree: u64,
+    /// Filesystem ID.
+    pub f_fsid: [i32; 2],
+    /// Maximum length of filenames.
+    pub f_namelen: i64,
+    /// Fragment size.
+    pub f_frsize: i64,
+    /// Mount flags (`ST_*`).
+    pub f_flags: i64,
+    /// Reserved padding bytes.
+    pub f_spare: [i64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<LinuxStatfs>() == 120);
+
+impl LinuxStatfs {
+    /// Serializes this `struct statfs` into its exact 120-byte native-endian
+    /// ABI layout without `unsafe`.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 120] {
+        let mut out = [0u8; 120];
+        let mut put = |off: usize, src: &[u8]| {
+            if let Some(dst) = out.get_mut(off..off.saturating_add(src.len())) {
+                dst.copy_from_slice(src);
+            }
+        };
+        put(0, &self.f_type.to_ne_bytes());
+        put(8, &self.f_bsize.to_ne_bytes());
+        put(16, &self.f_blocks.to_ne_bytes());
+        put(24, &self.f_bfree.to_ne_bytes());
+        put(32, &self.f_bavail.to_ne_bytes());
+        put(40, &self.f_files.to_ne_bytes());
+        put(48, &self.f_ffree.to_ne_bytes());
+        put(56, &self.f_fsid[0].to_ne_bytes());
+        put(60, &self.f_fsid[1].to_ne_bytes());
+        put(64, &self.f_namelen.to_ne_bytes());
+        put(72, &self.f_frsize.to_ne_bytes());
+        put(80, &self.f_flags.to_ne_bytes());
+        put(88, &self.f_spare[0].to_ne_bytes());
+        put(96, &self.f_spare[1].to_ne_bytes());
+        put(104, &self.f_spare[2].to_ne_bytes());
+        put(112, &self.f_spare[3].to_ne_bytes());
+        out
+    }
+}
+
 /// Converts a Redox `fpath` result (such as `"/scheme/file/usr/bin"` or
 /// `"file:/usr/bin"` or `"/scheme/tmp/foo"`) into a canonical POSIX path for
 /// Linux `getcwd(2)` / `fchdir(2)` / `/proc/self/fd`.

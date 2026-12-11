@@ -1152,6 +1152,7 @@ pub(super) fn linux_clone(
         proc_fd: parent_linux.proc_fd,
         cwd_path: parent_linux.cwd_path,
         root_prefix: parent_linux.root_prefix,
+        exec_path: parent_linux.exec_path,
         pending_exec: None,
         tid: child_tid,
         sigactions: child_sigactions,

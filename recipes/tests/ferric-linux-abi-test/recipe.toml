@@ -1,8 +1,8 @@
 # Ferric Oxide: end-to-end Tier 1 Linux ABI guest smoke test.
-# Builds a native Redox runner (ferric-linux-abi-test) plus a freestanding
-# static Linux ELF64 binary (/usr/lib/ferric-linux-abi-guest) that exercises
-# Linux ELF auto-detection, stack/auxv layout, raw Linux syscalls, and exit
-# status reaping through procmgr.
+# Builds a native Redox runner (ferric-linux-abi-test) plus:
+#   - /usr/lib/ferric-linux-abi-guest (freestanding static Linux ELF64)
+#   - /usr/lib/ferric-linux-abi-interp (freestanding PT_INTERP dynamic linker)
+#   - /usr/lib/ferric-linux-abi-dyn (freestanding PIE ELF64 using PT_INTERP)
 [source]
 path = "recipes/tests/ferric-linux-abi-test/files"
 
@@ -28,4 +28,19 @@ clang --target="${linux_target}" -ffreestanding -nostdlib -static -O2 -fno-stack
 # as Linux ABI regardless of linker default EI_OSABI=0.
 printf '\003' | dd of="${guest_out}" bs=1 seek=7 count=1 conv=notrunc status=none
 chmod 0755 "${guest_out}"
+
+interp_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-abi-interp"
+clang --target="${linux_target}" -ffreestanding -nostdlib -fPIE -shared -O2 -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fuse-ld=lld -Wl,--build-id=none -Wl,-e,_start \
+    "${COOKBOOK_SOURCE}/interp.c" -o "${interp_out}"
+printf '\003' | dd of="${interp_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+chmod 0755 "${interp_out}"
+
+dyn_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-abi-dyn"
+clang --target="${linux_target}" -ffreestanding -nostdlib -fPIE -pie -O2 -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fuse-ld=lld -Wl,--build-id=none \
+    -Wl,--dynamic-linker=/usr/lib/ferric-linux-abi-interp \
+    "${COOKBOOK_SOURCE}/dyn_guest.c" -o "${dyn_out}"
+printf '\003' | dd of="${dyn_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+chmod 0755 "${dyn_out}"
 '''

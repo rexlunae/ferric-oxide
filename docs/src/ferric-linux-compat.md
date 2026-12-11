@@ -190,13 +190,34 @@ rules.
   defaults to `false` during initial bring-up so default native Redox images
   remain unchanged; it will promote to default-on once L2/L3 smoke validation
   passes in CI.
-- **Implemented foundation (L1 / L2a):**
+- **Implemented foundation (L1–L3):**
   - `crates/linux-abi` (`ferric-linux-abi`): `no_std`, `#![deny(missing_docs)]`,
     `#![forbid(unsafe_code)]` crate defining `x86_64` and `aarch64` syscall
-    numbers, ABI structs and layout assertions, Linux↔Redox errno and status
-    flag mapping, `proc:<id>/abi` wire config/status codecs, ELF64 ABI
-    detection, initial stack/`auxv` serialization, and `/proc`, `/sys`, `/dev`,
-    and sysroot path contracts with host unit tests.
+    numbers, ABI structs and layout assertions (`stat`, `statx`, `statfs`,
+    `rt_sigframe`), Linux↔Redox errno and status flag mapping, `proc:<id>/abi`
+    wire config/status codecs, ELF64 ABI detection, initial stack/`auxv`
+    serialization, and `/proc`, `/sys`, `/dev`, and sysroot path contracts with
+    host unit tests.
+  - `userspace/linuxfs` (`recipes/core/ferric-linuxfs`, added automatically
+    when `kernel.linux_abi = true`): clean-room `#![forbid(unsafe_code)]` Rust
+    userspace scheme daemons started via `init.d` (`05_procfsd.service`,
+    `05_sysfsd.service`, `05_devfsd.service`) with host unit tests:
+    - `procfsd` (`/scheme/procfs` → `/proc`): `/proc/self`,
+      `/proc/thread-self`, `/proc/<pid>/{status,stat,comm,cmdline,maps,exe,cwd,
+      root,fd/*,fdinfo/*,limits,mounts,task/*}`, `/proc/meminfo`,
+      `/proc/cpuinfo`, `/proc/uptime`, `/proc/stat`, `/proc/version`,
+      `/proc/mounts`, `/proc/filesystems`, `/proc/loadavg`, and
+      `/proc/sys/kernel/*`, backed by `/scheme/sys/{proc,cpu,uname,stat}`,
+      `/scheme/memory`, and `/scheme` with owner/root capability checks.
+    - `sysfsd` (`/scheme/sysfs` → `/sys`): CPU topology
+      (`/sys/devices/system/cpu/{online,possible,present,cpuN/topology/*}`),
+      PCI bus enumeration (`/sys/bus/pci/devices/*`), device classes
+      (`/sys/class/{drm,input,block,net,tty,misc}`), `/sys/dev/{char,block}`,
+      `/sys/fs`, and `/sys/kernel`.
+    - `devfsd` (`/scheme/dev` → `/dev`): `/dev/{null,zero,full,random,urandom,
+      tty,ptmx,pts/*,shm/*,fd,stdin,stdout,stderr,dri,input}` with an in-memory
+      sticky-bit `/dev/shm` tmpfs store and `-ENOSPC` write enforcement on
+      `/dev/full`.
   - `crates/kernel/src/syscall/linux/`: feature-gated (`linux_abi`) per-context
     `Abi` personality (`Redox` / `Linux`), `proc:<id>/abi` control/status
     handle (with extended v2 config carrying `initial_brk`, inherited `umask`,
@@ -208,14 +229,19 @@ rules.
       `readv`, `writev` (atomic `PIPE_BUF` vectored pipe writes), `lseek`,
       `close`, `dup`/`dup2`/`dup3`, `pipe`/`pipe2`, `fcntl`, `fsync`,
       `fdatasync`.
-    - Filesystem, path, stat, and directory syscalls (`linux/fs.rs`):
-      `open`/`openat` (with cross-scheme symlink `EXDEV` resolution and
+    - Filesystem, path, stat, directory, and namespace syscalls (`linux/fs.rs`):
+      `open`/`openat` (with cross-scheme symlink `EXDEV` resolution, in-kernel
+      `/proc/self/fd/<n>` & `/dev/{fd/<n>,stdin,stdout,stderr}` reopening, and
       `/dev/{null,zero,random,urandom}` routing), `fstat`,
       `stat`/`lstat`/`newfstatat` (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`),
-      `statx`, `access`/`faccessat`/`faccessat2`, `getcwd`, `chdir`, `fchdir`,
-      `getdents64`, `readlink`/`readlinkat`, `mkdir`/`mkdirat`,
-      `unlink`/`rmdir`/`unlinkat`, `rename`/`renameat`/`renameat2` (`flags = 0`;
-      unsupported flags return `-EINVAL`), `truncate`/`ftruncate`.
+      `statx`, `statfs`/`fstatfs` (with Linux `f_type` superblock magics),
+      `access`/`faccessat`/`faccessat2`, `getcwd`, `chdir`, `fchdir`, `chroot`
+      (supporting both directory sysroots and mounted `/scheme/ext4*` volumes
+      while keeping `/proc`, `/sys`, `/dev`, `/tmp`, and `/run` bind-shared),
+      `getdents64`, `readlink`/`readlinkat` (including live `/proc/self/{exe,
+      cwd,fd/<n>}`), `mkdir`/`mkdirat`, `unlink`/`rmdir`/`unlinkat`,
+      `rename`/`renameat`/`renameat2` (`flags = 0`; unsupported flags return
+      `-EINVAL`), `truncate`/`ftruncate`.
     - Memory, TLS, sync, and identity: `brk`, `mmap` (anonymous and
       file-backed), `mremap` (shrink/move and private anonymous growth),
       `munmap`, `mprotect`, `arch_prctl`, `futex`
@@ -245,15 +271,14 @@ rules.
     is disabled) plus Linux normal exit-code and fatal-signal reaping in
     `procmgr`.
   - `recipes/tests/ferric-linux-abi-test`: end-to-end KVM smoke test executing
-    a freestanding static Linux ELF64 binary in QEMU (`config/ferric-smoke.toml`)
-    and verifying core L2a + L2b + L2c syscalls (including caught signals on
+    a freestanding static Linux ELF64 binary plus a freestanding `PT_INTERP`
+    dynamic ELF64 binary and interpreter in QEMU (`config/ferric-smoke.toml`),
+    verifying L2a + L2b + L2c + L3 syscalls (including caught signals on
     `sigaltstack`, CoW `fork` + `wait4`, `SIGUSR2` fatal signal reaping,
-    `clone` worker threads + `futex` join, and `vfork` + Linux-to-Linux
-    `execve`).
-- **Remaining work (L3–L5):**
-  - Userspace `procfsd`, `sysfsd`, and `devfsd` scheme daemons and sysroot
-    namespace mounting (L3), plus dynamic `glibc`/`musl` interpreter smoke
-    tests once `/lib*` sysroot paths are populated.
+    `clone` worker threads + `futex` join, `vfork` + Linux-to-Linux static and
+    `PT_INTERP` `execve`, live `/proc`, `/sys`, and `/dev` scheme daemons,
+    `statfs` superblock magics, and `chroot` sysroot isolation).
+- **Remaining work (L4–L5):**
   - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`
     `SCM_RIGHTS`, and `/dev/dri` + `/dev/input` backends for Linux Wayland and
     COSMIC (L4).

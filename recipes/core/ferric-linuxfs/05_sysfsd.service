@@ -1,0 +1,7 @@
+[unit]
+description = "Linux ABI /sys filesystem daemon (/scheme/sysfs)"
+
+[service]
+cmd = "sysfsd"
+args = ["sysfs"]
+type = "notify"

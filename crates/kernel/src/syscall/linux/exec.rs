@@ -701,6 +701,11 @@ pub(super) fn linux_execve(
         let mut g = cur.write(token.token());
         let (ctx, mut subtoken) = g.token_split();
         ctx.name = arr_name;
+        ctx.linux.exec_path = if path.starts_with('/') {
+            ferric_linux_abi::fs::normalize_posix_path("/", &path)
+        } else {
+            ferric_linux_abi::fs::normalize_posix_path(&ctx.linux.cwd_path, &path)
+        };
         ctx.linux.tid = cur_pid;
         ctx.linux.initial_brk = initial_brk;
         ctx.linux.clear_child_tid = 0;
