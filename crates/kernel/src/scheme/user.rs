@@ -2802,15 +2802,18 @@ impl KernelScheme for UserScheme {
         times: &[syscall::data::TimeSpec; 2],
         token: &mut CleanLockToken,
     ) -> Result<()> {
+        const _: () = assert!(core::mem::size_of::<syscall::data::TimeSpec>() == 16);
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let meta = StdFsCallMeta::new(StdFsCallKind::Futimens, 0, 0);
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                times.as_ptr().cast::<u8>(),
-                core::mem::size_of::<[syscall::data::TimeSpec; 2]>(),
-            )
-        };
-        let mut address = self.inner.copy_and_capture_tail(raw, token)?;
+        // Serialize explicitly into a zero-initialized buffer so the 4 bytes of
+        // trailing struct padding in each `TimeSpec` never leak stack contents.
+        let mut raw = [0u8; 32];
+        for (idx, ts) in times.iter().enumerate() {
+            let base = idx * 16;
+            raw[base..base + 8].copy_from_slice(&ts.tv_sec.to_ne_bytes());
+            raw[base + 8..base + 12].copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+        }
+        let mut address = self.inner.copy_and_capture_tail(&raw, token)?;
         let sqe = Sqe {
             opcode: Opcode::StdFsCall as u8,
             sqe_flags: SqeFlags::empty(),

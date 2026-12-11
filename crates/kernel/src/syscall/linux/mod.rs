@@ -15,7 +15,7 @@ mod signal;
 
 pub use signal::{deliver_pending_signal, queue_signal_from_procmgr};
 
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::mem::size_of;
 
 use ferric_linux_abi::{
@@ -34,11 +34,13 @@ use ferric_linux_abi::{
 use crate::{
     context::{
         self,
-        file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
-        memory::AddrSpace,
+        file::{
+            FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef, LockedFileDescription,
+        },
+        memory::{AddrSpace, PageSpan, Provider},
     },
     cpu_set,
-    memory::PAGE_SIZE,
+    memory::{Page, VirtualAddress, PAGE_SIZE},
     scheme::{
         memory::{MemoryScheme, MemoryType},
         pipe, FileHandle,
@@ -54,9 +56,12 @@ use crate::{
             MapFlags, MremapFlags, FUTEX_WAKE, F_SETFL, O_ACCMODE, O_NONBLOCK as REDOX_O_NONBLOCK,
             O_RDONLY, O_STAT, O_WRONLY,
         },
-        fs::{duplicate_file, file_description, lseek_description, release_description},
+        fs::{
+            description_op, duplicate_file, file_description, lseek_description,
+            release_description,
+        },
         funmap, futex,
-        futex::futex_wait_deadline,
+        futex::{futex_wait_bitset_deadline, futex_wake_bitset},
         mprotect, mremap, sched_yield, sys_read, sys_write,
         usercopy::{UserSlice, UserSliceWo},
     },
@@ -201,7 +206,7 @@ fn dispatch_inner(
         LinuxSyscall::Fcntl => linux_fcntl(lower_fd(a0)?, a1, a2, token),
         LinuxSyscall::Mmap => linux_mmap(a0, a1, a2, a3, a4, a5, token),
         LinuxSyscall::Mremap => fs::linux_mremap(a0, a1, a2, a3, a4, token),
-        LinuxSyscall::Msync => linux_msync(a0, a1, a2 as i32),
+        LinuxSyscall::Msync => linux_msync(a0, a1, a2 as i32, token),
         LinuxSyscall::Madvise => linux_madvise(a0, a1, a2 as i32),
         LinuxSyscall::Munmap => {
             if a1 == 0 || !a0.is_multiple_of(PAGE_SIZE) {
@@ -225,7 +230,7 @@ fn dispatch_inner(
         }
         LinuxSyscall::Brk => linux_brk(a0, token),
         LinuxSyscall::ArchPrctl => linux_arch_prctl(a0, a1, token),
-        LinuxSyscall::Futex => linux_futex(a0, a1, a2, a3, a4, a5, token),
+        LinuxSyscall::Futex => linux_futex(a0, a1, a2, a3, a5, token),
         LinuxSyscall::ClockGettime => linux_clock_gettime(a0, a1, token),
         LinuxSyscall::ClockGetres => linux_clock_getres(a0, a1),
         LinuxSyscall::ClockNanosleep => linux_clock_nanosleep(a0, a1 as u32, a2, a3, token),
@@ -233,8 +238,8 @@ fn dispatch_inner(
         LinuxSyscall::Getrusage => linux_getrusage(a0 as i32, a1, token),
         LinuxSyscall::Nanosleep => linux_nanosleep(a0, a1, token),
         LinuxSyscall::SchedYield => sched_yield(token).map(|()| 0).map_err(map_err),
-        LinuxSyscall::SchedGetaffinity => linux_sched_getaffinity(a0 as i32, a1, a2),
-        LinuxSyscall::SchedSetaffinity => linux_sched_setaffinity(a0 as i32, a1, a2),
+        LinuxSyscall::SchedGetaffinity => linux_sched_getaffinity(a0 as i32, a1, a2, token),
+        LinuxSyscall::SchedSetaffinity => linux_sched_setaffinity(a0 as i32, a1, a2, token),
         LinuxSyscall::Getpid => Ok(context::current().read(token.token()).pid),
         LinuxSyscall::Getppid => proc::linux_getppid(token),
         LinuxSyscall::Gettid => {
@@ -253,14 +258,14 @@ fn dispatch_inner(
         LinuxSyscall::Setpgid => proc::linux_setpgid(a0 as i32, a1 as i32, token),
         LinuxSyscall::Getsid => proc::linux_getsid(a0 as i32, token),
         LinuxSyscall::Setsid => proc::linux_setsid(token),
-        LinuxSyscall::Getuid | LinuxSyscall::Geteuid => {
-            Ok(context::current().read(token.token()).euid as usize)
-        }
-        LinuxSyscall::Getgid | LinuxSyscall::Getegid => {
-            Ok(context::current().read(token.token()).egid as usize)
-        }
+        LinuxSyscall::Getuid => proc::linux_getuid(token),
+        LinuxSyscall::Geteuid => Ok(context::current().read(token.token()).euid as usize),
+        LinuxSyscall::Getgid => proc::linux_getgid(token),
+        LinuxSyscall::Getegid => Ok(context::current().read(token.token()).egid as usize),
         LinuxSyscall::Getgroups => linux_getgroups(a0 as i32, a1, token),
+        LinuxSyscall::Setresuid => proc::linux_setresuid(a0 as u32, a1 as u32, a2 as u32, token),
         LinuxSyscall::Getresuid => proc::linux_getresuid(a0, a1, a2, token),
+        LinuxSyscall::Setresgid => proc::linux_setresgid(a0 as u32, a1 as u32, a2 as u32, token),
         LinuxSyscall::Getresgid => proc::linux_getresgid(a0, a1, a2, token),
         LinuxSyscall::SetTidAddress => {
             let ctx = context::current();
@@ -1132,7 +1137,6 @@ fn linux_futex(
     op_raw: usize,
     val: usize,
     val2: usize,
-    uaddr2: usize,
     val3: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
@@ -1153,10 +1157,11 @@ fn linux_futex(
                     .ok_or(LinuxErrno::EINVAL)?;
                 Some(time::monotonic(token).saturating_add(rel_ns))
             };
-            futex_wait_deadline(uaddr, val, deadline_ns, token).map_err(map_err)
+            futex_wait_bitset_deadline(uaddr, val, deadline_ns, u32::MAX, token).map_err(map_err)
         }
         FutexCmd::WaitBitset => {
-            if (val3 as u32) == 0 {
+            let bitset = val3 as u32;
+            if bitset == 0 {
                 return Err(LinuxErrno::EINVAL);
             }
             // Linux FUTEX_WAIT_BITSET passes an absolute deadline on
@@ -1179,14 +1184,15 @@ fn linux_futex(
                     Some(abs_ns)
                 }
             };
-            futex_wait_deadline(uaddr, val, deadline_ns, token).map_err(map_err)
+            futex_wait_bitset_deadline(uaddr, val, deadline_ns, bitset, token).map_err(map_err)
         }
-        FutexCmd::Wake => futex(uaddr, FUTEX_WAKE, val, val2, uaddr2, token).map_err(map_err),
+        FutexCmd::Wake => futex_wake_bitset(uaddr, val, u32::MAX, token).map_err(map_err),
         FutexCmd::WakeBitset => {
-            if (val3 as u32) == 0 {
+            let bitset = val3 as u32;
+            if bitset == 0 {
                 return Err(LinuxErrno::EINVAL);
             }
-            futex(uaddr, FUTEX_WAKE, val, val2, uaddr2, token).map_err(map_err)
+            futex_wake_bitset(uaddr, val, bitset, token).map_err(map_err)
         }
         _ => Err(LinuxErrno::ENOSYS),
     }
@@ -1374,7 +1380,7 @@ fn linux_madvise(addr: usize, len: usize, advice: i32) -> LinuxResult {
     }
 }
 
-fn linux_msync(addr: usize, len: usize, flags: i32) -> LinuxResult {
+fn linux_msync(addr: usize, len: usize, flags: i32, token: &mut CleanLockToken) -> LinuxResult {
     if addr & (PAGE_SIZE - 1) != 0 || addr.checked_add(len).is_none() {
         return Err(LinuxErrno::EINVAL);
     }
@@ -1382,25 +1388,110 @@ fn linux_msync(addr: usize, len: usize, flags: i32) -> LinuxResult {
     if (flags & !allowed) != 0 || ((flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0) {
         return Err(LinuxErrno::EINVAL);
     }
+    if len == 0 {
+        return Ok(0);
+    }
+    let aligned_len = align_up_page(len).ok_or(LinuxErrno::ENOMEM)?;
+    let end_addr = addr.checked_add(aligned_len).ok_or(LinuxErrno::ENOMEM)?;
+    if end_addr > crate::USER_END_OFFSET {
+        return Err(LinuxErrno::ENOMEM);
+    }
+    let page_count = aligned_len / PAGE_SIZE;
+    let start_page = Page::containing_address(VirtualAddress::new(addr));
+    let end_page = start_page.next_by(page_count);
+    let span = PageSpan::new(start_page, page_count);
+
+    let addr_space = AddrSpace::current().map_err(map_err)?;
+    let backing_files = {
+        let space_guard = addr_space.acquire_read(token.downgrade());
+        let mut covered_until = start_page;
+        for (grant_base, info) in space_guard.grants.conflicts(span) {
+            if grant_base > covered_until {
+                return Err(LinuxErrno::ENOMEM);
+            }
+            let grant_end = grant_base.next_by(info.page_count());
+            if grant_end > covered_until {
+                covered_until = grant_end;
+            }
+        }
+        if covered_until < end_page {
+            return Err(LinuxErrno::ENOMEM);
+        }
+
+        let mut files: Vec<Arc<LockedFileDescription>> = Vec::new();
+        if (flags & MS_SYNC) != 0 {
+            for (_grant_base, info) in space_guard.grants.conflicts(span) {
+                if let Provider::FmapBorrowed { ref file_ref, .. } = info.provider
+                    && !files
+                        .iter()
+                        .any(|existing| Arc::ptr_eq(existing, &file_ref.description))
+                {
+                    files.push(Arc::clone(&file_ref.description));
+                }
+            }
+        }
+        files
+    };
+
+    let mut iter = backing_files.into_iter();
+    while let Some(desc) = iter.next() {
+        let res = description_op(desc, token, |scheme, _, d, token| {
+            scheme.fsync(d.number, token)
+        });
+        if let Err(err) = res {
+            for rest in iter {
+                release_description(rest, token);
+            }
+            return Err(map_err(err));
+        }
+    }
     Ok(0)
 }
 
-fn linux_sched_getaffinity(pid: i32, cpusetsize: usize, mask_ptr: usize) -> LinuxResult {
+fn check_affinity_target_self(pid: i32, token: &mut CleanLockToken) -> LinuxResult<()> {
     if pid < 0 {
         return Err(LinuxErrno::ESRCH);
     }
+    if pid != 0 {
+        let cur = context::current();
+        let guard = cur.read(token.token());
+        let target = pid as usize;
+        let matches_self =
+            target == guard.pid || (guard.linux.tid != 0 && target == guard.linux.tid);
+        if !matches_self {
+            return Err(LinuxErrno::ESRCH);
+        }
+    }
+    Ok(())
+}
+
+fn linux_sched_getaffinity(
+    pid: i32,
+    cpusetsize: usize,
+    mask_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    check_affinity_target_self(pid, token)?;
     let word_bytes = size_of::<usize>();
     if cpusetsize < word_bytes || !cpusetsize.is_multiple_of(word_bytes) {
         return Err(LinuxErrno::EINVAL);
     }
-    let online = cpu_set::cpu_count().max(1) as usize;
+    let online = (cpu_set::cpu_count().max(1) as usize).min(cpu_set::MAX_CPU_COUNT as usize);
     let bytes_needed = online.div_ceil(8).next_multiple_of(word_bytes);
     if cpusetsize < bytes_needed {
         return Err(LinuxErrno::EINVAL);
     }
+    let raw = context::current()
+        .read(token.token())
+        .sched_affinity
+        .to_raw();
     let mut buf = vec![0u8; bytes_needed];
+    let word_bits = usize::BITS as usize;
     for cpu in 0..online {
-        if let Some(slot) = buf.get_mut(cpu / 8) {
+        let word = raw.get(cpu / word_bits).copied().unwrap_or(0);
+        if (word & (1usize << (cpu % word_bits))) != 0
+            && let Some(slot) = buf.get_mut(cpu / 8)
+        {
             *slot |= 1u8 << (cpu % 8);
         }
     }
@@ -1411,27 +1502,43 @@ fn linux_sched_getaffinity(pid: i32, cpusetsize: usize, mask_ptr: usize) -> Linu
     Ok(bytes_needed)
 }
 
-fn linux_sched_setaffinity(pid: i32, cpusetsize: usize, mask_ptr: usize) -> LinuxResult {
-    if pid < 0 {
-        return Err(LinuxErrno::ESRCH);
-    }
+fn linux_sched_setaffinity(
+    pid: i32,
+    cpusetsize: usize,
+    mask_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    check_affinity_target_self(pid, token)?;
     if cpusetsize == 0 {
         return Err(LinuxErrno::EINVAL);
     }
-    let online = cpu_set::cpu_count().max(1) as usize;
-    let check_len = cpusetsize.min(128);
+    let online = (cpu_set::cpu_count().max(1) as usize).min(cpu_set::MAX_CPU_COUNT as usize);
+    let max_bytes = (cpu_set::MAX_CPU_COUNT as usize).div_ceil(8);
+    let check_len = cpusetsize.min(max_bytes);
     let mut buf = vec![0u8; check_len];
     UserSlice::ro(mask_ptr, check_len)
         .map_err(map_err)?
         .copy_to_slice(&mut buf)
         .map_err(map_err)?;
-    let any_online = (0..online).any(|cpu| {
-        buf.get(cpu / 8)
-            .is_some_and(|byte| (byte & (1u8 << (cpu % 8))) != 0)
-    });
+    let mut new_raw = cpu_set::LogicalCpuSet::empty().to_raw();
+    let word_bits = usize::BITS as usize;
+    let mut any_online = false;
+    for cpu in 0..online {
+        let is_set = buf
+            .get(cpu / 8)
+            .is_some_and(|byte| (byte & (1u8 << (cpu % 8))) != 0);
+        if is_set && let Some(word) = new_raw.get_mut(cpu / word_bits) {
+            *word |= 1usize << (cpu % word_bits);
+            any_online = true;
+        }
+    }
     if !any_online {
         return Err(LinuxErrno::EINVAL);
     }
+    context::current()
+        .write(token.token())
+        .sched_affinity
+        .override_from(&new_raw);
     Ok(0)
 }
 

@@ -2545,7 +2545,12 @@ pub(super) fn linux_symlinkat(
     if linkpath.is_empty() {
         return Err(LinuxErrno::ENOENT);
     }
-    let flags = REDOX_O_CREAT | REDOX_O_EXCL | REDOX_O_SYMLINK | REDOX_O_WRONLY | 0o777;
+    let flags = REDOX_O_CREAT
+        | REDOX_O_EXCL
+        | REDOX_O_SYMLINK
+        | REDOX_O_WRONLY
+        | usize::from(syscall::flag::MODE_SYMLINK)
+        | 0o777;
     let desc = open_linux_description(newdirfd, &linkpath, flags, 0, token)?;
     let target_bytes = target.as_bytes();
     let res = description_op(desc, token, |scheme, _, d, token| {
@@ -2691,7 +2696,8 @@ fn read_utimens_pair(times_ptr: usize) -> LinuxResult<[TimeSpec; 2]> {
     Ok(out)
 }
 
-/// Linux `utimensat(2)` (including `futimens(3)` when `path_ptr == 0`).
+/// Linux `utimensat(2)` (including `futimens(3)` when `path_ptr == 0` or
+/// `path == ""` with `AT_EMPTY_PATH`).
 pub(super) fn linux_utimensat(
     dirfd: i32,
     path_ptr: usize,
@@ -2699,7 +2705,7 @@ pub(super) fn linux_utimensat(
     flags: u32,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(LinuxErrno::EINVAL);
     }
     let times = read_utimens_pair(times_ptr)?;
@@ -2711,11 +2717,16 @@ pub(super) fn linux_utimensat(
         file_description(fd, token).map_err(map_err)?
     } else {
         let path = read_user_cstr(path_ptr)?;
-        let mut open_flags = REDOX_O_STAT;
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            open_flags |= REDOX_O_NOFOLLOW;
+        if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            let fd = super::lower_fd(dirfd as usize)?;
+            file_description(fd, token).map_err(map_err)?
+        } else {
+            let mut open_flags = REDOX_O_STAT;
+            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                open_flags |= REDOX_O_NOFOLLOW;
+            }
+            open_linux_description(dirfd, &path, open_flags, 0, token)?
         }
-        open_linux_description(dirfd, &path, open_flags, 0, token)?
     };
     let res = description_op(desc, token, |scheme, _, d, token| {
         scheme.futimens_kernel(d.number, &times, token)

@@ -228,8 +228,12 @@ pub mod x86_64 {
         pub const SETSID: usize = 112;
         /// `getgroups(2)`.
         pub const GETGROUPS: usize = 115;
+        /// `setresuid(2)`.
+        pub const SETRESUID: usize = 117;
         /// `getresuid(2)`.
         pub const GETRESUID: usize = 118;
+        /// `setresgid(2)`.
+        pub const SETRESGID: usize = 119;
         /// `getresgid(2)`.
         pub const GETRESGID: usize = 120;
         /// `getpgid(2)`.
@@ -612,8 +616,12 @@ pub mod aarch64 {
         pub const RT_SIGPENDING: usize = 136;
         /// `rt_sigreturn(2)`.
         pub const RT_SIGRETURN: usize = 139;
+        /// `setresuid(2)`.
+        pub const SETRESUID: usize = 147;
         /// `getresuid(2)`.
         pub const GETRESUID: usize = 148;
+        /// `setresgid(2)`.
+        pub const SETRESGID: usize = 149;
         /// `getresgid(2)`.
         pub const GETRESGID: usize = 150;
         /// `setpgid(2)`.
@@ -983,8 +991,12 @@ pub enum LinuxSyscall {
     Getsid,
     /// `setsid(2)`.
     Setsid,
+    /// `setresuid(2)`.
+    Setresuid,
     /// `getresuid(2)`.
     Getresuid,
+    /// `setresgid(2)`.
+    Setresgid,
     /// `getresgid(2)`.
     Getresgid,
     /// `set_robust_list(2)`.
@@ -1214,7 +1226,9 @@ impl LinuxSyscall {
             n::GETPGRP => Some(Self::Getpgrp),
             n::SETSID => Some(Self::Setsid),
             n::GETGROUPS => Some(Self::Getgroups),
+            n::SETRESUID => Some(Self::Setresuid),
             n::GETRESUID => Some(Self::Getresuid),
+            n::SETRESGID => Some(Self::Setresgid),
             n::GETRESGID => Some(Self::Getresgid),
             n::GETPGID => Some(Self::Getpgid),
             n::GETSID => Some(Self::Getsid),
@@ -1355,7 +1369,9 @@ impl LinuxSyscall {
             n::RT_SIGPROCMASK => Some(Self::RtSigprocmask),
             n::RT_SIGPENDING => Some(Self::RtSigpending),
             n::RT_SIGRETURN => Some(Self::RtSigreturn),
+            n::SETRESUID => Some(Self::Setresuid),
             n::GETRESUID => Some(Self::Getresuid),
+            n::SETRESGID => Some(Self::Setresgid),
             n::GETRESGID => Some(Self::Getresgid),
             n::SETPGID => Some(Self::Setpgid),
             n::GETPGID => Some(Self::Getpgid),
@@ -1497,6 +1513,16 @@ mod tests {
                 x86_64::nr::EXECVEAT,
                 aarch64::nr::EXECVEAT,
                 LinuxSyscall::ExecveAt,
+            ),
+            (
+                x86_64::nr::SETRESUID,
+                aarch64::nr::SETRESUID,
+                LinuxSyscall::Setresuid,
+            ),
+            (
+                x86_64::nr::SETRESGID,
+                aarch64::nr::SETRESGID,
+                LinuxSyscall::Setresgid,
             ),
         ];
 

@@ -396,6 +396,10 @@ impl Pal for Sys {
         .map(|n| n as u32)
     }
 
+    unsafe fn futimens(fd: c_int, times: *const timespec) -> Result<()> {
+        e_raw(unsafe { syscall!(UTIMENSAT, fd, ptr::null::<c_char>(), times, 0) }).map(|_| ())
+    }
+
     unsafe fn utimensat(
         dirfd: c_int,
         path: CStr,
@@ -1003,23 +1007,36 @@ impl Pal for Sys {
             };
 
             if let Some(attr) = fat {
-                let flags = attr.flags;
-                if flags == SpawnFlags::POSIX_SPAWN_SETPGROUP.bits()
+                let flags = SpawnFlags::from_bits_truncate(attr.flags);
+                if flags.contains(SpawnFlags::POSIX_SPAWN_RESETIDS) {
+                    // Drop effective GID before effective UID so a setuid-root
+                    // process retains privilege for setresgid before dropping
+                    // effective UID to the real UID.
+                    let rgid = Self::getgid();
+                    if let Err(e) = Self::setresgid(gid_t::MAX, rgid, gid_t::MAX) {
+                        fail(err_fd, e);
+                    }
+                    let ruid = Self::getuid();
+                    if let Err(e) = Self::setresuid(uid_t::MAX, ruid, uid_t::MAX) {
+                        fail(err_fd, e);
+                    }
+                }
+                if flags.contains(SpawnFlags::POSIX_SPAWN_SETPGROUP)
                     && let Err(e) = Self::setpgid(0, attr.pgroup)
                 {
                     fail(err_fd, e);
                 }
-                if flags == SpawnFlags::POSIX_SPAWN_SETSID.bits()
+                if flags.contains(SpawnFlags::POSIX_SPAWN_SETSID)
                     && let Err(e) = Self::setsid()
                 {
-                    let _ = e;
+                    fail(err_fd, e);
                 }
-                if flags == SpawnFlags::POSIX_SPAWN_SETSIGMASK.bits()
+                if flags.contains(SpawnFlags::POSIX_SPAWN_SETSIGMASK)
                     && let Err(e) = Self::sigprocmask(SIG_SETMASK, Some(&attr.sigmask), None)
                 {
                     fail(err_fd, e);
                 }
-                if flags == SpawnFlags::POSIX_SPAWN_SETSIGDEF.bits() {
+                if flags.contains(SpawnFlags::POSIX_SPAWN_SETSIGDEF) {
                     let mut dfl: sigaction = unsafe { core::mem::zeroed() };
                     dfl.sa_handler = unsafe { core::mem::transmute(SIG_DFL) };
                     for sig in 1..64 {

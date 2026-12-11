@@ -238,6 +238,8 @@ pub unsafe extern "C" fn relibc_start_v1(
         if unsafe { crate::platform::logger::init().is_err() } {
             log::error!("Logger has already been initialised");
         }
+    } else {
+        crate::platform::set_auxvs(auxvs);
     }
 
     // Ferric Oxide: exec may have put the stack somewhere random (ASLR); tell pthread where.

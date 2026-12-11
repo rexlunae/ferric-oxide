@@ -633,6 +633,7 @@ fn linux_execve_desc(
             envp: &envp_refs,
             auxv: &auxv,
             random_bytes: fill_at_random(token)?,
+            execfn: Some(path.as_str()),
         };
         let built = build_initial_stack(&spec).map_err(|_| LinuxErrno::E2BIG)?;
         if built.bytes.len() > USER_STACK_SIZE {

@@ -281,8 +281,15 @@ impl<T: Write> Write for CountingWriter<T> {
     }
 }
 
-// TODO: Set a global variable once get_auxvs is called, and then implement getauxval based on
-// get_auxv.
+static AUXVS: spin::Once<Box<[[usize; 2]]>> = spin::Once::new();
+
+pub(crate) fn set_auxvs(auxvs: Box<[[usize; 2]]>) {
+    AUXVS.call_once(|| auxvs);
+}
+
+pub(crate) fn lookup_auxv(key: usize) -> Option<usize> {
+    AUXVS.get().and_then(|auxvs| get_auxv(auxvs, key))
+}
 
 #[cold]
 pub unsafe fn auxv_iter<'a>(ptr: *const usize) -> impl Iterator<Item = [usize; 2]> + 'a {
@@ -411,7 +418,10 @@ pub unsafe fn init_inner(auxvs: Box<[[usize; 2]]>) {
         let _ =
             redox_rt::sys::swap_umask((umask as u32) & u32::from(MODE_PERM) & !(S_ISVTX as u32));
     }
+
+    set_auxvs(auxvs);
 }
-#[expect(clippy::boxed_local)]
 #[cfg(not(target_os = "redox"))]
-pub unsafe fn init(_auxvs: Box<[[usize; 2]]>) {}
+pub unsafe fn init(auxvs: Box<[[usize; 2]]>) {
+    set_auxvs(auxvs);
+}

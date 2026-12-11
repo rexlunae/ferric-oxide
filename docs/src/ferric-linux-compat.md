@@ -263,7 +263,7 @@ rules.
       (`sched_yield`, `sched_getaffinity`, `sched_setaffinity`), identity
       (`getpid`, `getppid`, `gettid`, `getpgid`/`getpgrp`/`setpgid`,
       `getsid`/`setsid`, `getuid`/`geteuid`/`getgid`/`getegid`, `getgroups`,
-      `getresuid`/`getresgid`), `umask`, `uname`, `getrandom`,
+      `getresuid`/`getresgid`/`setresuid`/`setresgid`), `umask`, `uname`, `getrandom`,
       `prlimit64`/`getrlimit`/`setrlimit`, `prctl`, `ioctl`
       (`FIOCLEX`/`FIONCLEX`/`FIONBIO`, DRM/KMS `_IOC_TYPE == 'd'` marshaling to
       Ferric's `driver-graphics` `redox-ioctl` wire protocol, `evdev`

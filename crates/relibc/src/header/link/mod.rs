@@ -2,14 +2,19 @@
 //!
 //! See <https://www.man7.org/linux/man-pages/man3/dl_iterate_phdr.3.html>.
 
+use alloc::{sync::Arc, vec::Vec};
 use core::ptr;
+use object::{NativeEndian, elf::PT_PHDR, read::elf::ProgramHeader as _};
 
 use crate::{
     header::{
-        elf::{AT_PHDR, AT_PHNUM},
+        elf::{AT_PHDR, AT_PHENT, AT_PHNUM},
         sys_auxv::getauxval,
     },
-    ld_so::tcb::Tcb,
+    ld_so::{
+        dso::{DSO, ProgramHeader},
+        tcb::Tcb,
+    },
     platform::types::{c_char, c_int, c_void, size_t},
 };
 
@@ -55,10 +60,16 @@ pub unsafe extern "C" fn dl_iterate_phdr(
     if let Some(tcb) = unsafe { Tcb::current() }
         && !tcb.linker_ptr.is_null()
     {
-        let linker = unsafe { (*tcb.linker_ptr).lock() };
+        // Snapshot DSO references and release the linker lock before invoking
+        // the user callback so callbacks calling `dlsym`/`dlopen` cannot
+        // self-deadlock on the non-reentrant linker mutex.
+        let objects: Vec<Arc<DSO>> = {
+            let linker = unsafe { (*tcb.linker_ptr).lock() };
+            linker.objects().cloned().collect()
+        };
+        let count = objects.len() as u64;
         let mut ret = 0;
-        let count = linker.objects().count() as u64;
-        for dso in linker.objects() {
+        for dso in &objects {
             let dlpi_addr = if dso.pie { dso.base as usize } else { 0 };
             let mut info = dl_phdr_info {
                 dlpi_addr,
@@ -81,9 +92,22 @@ pub unsafe extern "C" fn dl_iterate_phdr(
     // Statically linked executable fallback: report the main image from auxv.
     let phdr = getauxval(AT_PHDR as _);
     let phnum = getauxval(AT_PHNUM as _);
+    let phent = getauxval(AT_PHENT as _);
     if phdr != 0 && phnum != 0 {
+        let mut dlpi_addr = 0usize;
+        if phent as usize == core::mem::size_of::<ProgramHeader>() {
+            let phdrs = unsafe {
+                core::slice::from_raw_parts(phdr as *const ProgramHeader, phnum as usize)
+            };
+            for ph in phdrs {
+                if ph.p_type(NativeEndian) == PT_PHDR {
+                    dlpi_addr = (phdr as usize).wrapping_sub(ph.p_vaddr(NativeEndian) as usize);
+                    break;
+                }
+            }
+        }
         let mut info = dl_phdr_info {
-            dlpi_addr: 0,
+            dlpi_addr,
             dlpi_name: c"".as_ptr(),
             dlpi_phdr: phdr as *const c_void,
             dlpi_phnum: phnum as u16,
