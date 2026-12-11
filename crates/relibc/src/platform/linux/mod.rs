@@ -863,11 +863,11 @@ impl Pal for Sys {
     }
 
     fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> Result<()> {
-        e_raw(unsafe { syscall!(SETRESGID, rgid, egid, sgid) }).map(|_| ())
+        e_raw(unsafe { syscall!(SETRESGID, rgid as u32, egid as u32, sgid as u32) }).map(|_| ())
     }
 
     fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> Result<()> {
-        e_raw(unsafe { syscall!(SETRESUID, ruid, euid, suid) }).map(|_| ())
+        e_raw(unsafe { syscall!(SETRESUID, ruid as u32, euid as u32, suid as u32) }).map(|_| ())
     }
 
     fn setsid() -> Result<c_int> {
@@ -1011,13 +1011,14 @@ impl Pal for Sys {
                 if flags.contains(SpawnFlags::POSIX_SPAWN_RESETIDS) {
                     // Drop effective GID before effective UID so a setuid-root
                     // process retains privilege for setresgid before dropping
-                    // effective UID to the real UID.
+                    // effective UID to the real UID. `uid_t`/`gid_t` are signed
+                    // (`c_int`), so `-1` is the "leave unchanged" sentinel.
                     let rgid = Self::getgid();
-                    if let Err(e) = Self::setresgid(gid_t::MAX, rgid, gid_t::MAX) {
+                    if let Err(e) = Self::setresgid(-1, rgid, -1) {
                         fail(err_fd, e);
                     }
                     let ruid = Self::getuid();
-                    if let Err(e) = Self::setresuid(uid_t::MAX, ruid, uid_t::MAX) {
+                    if let Err(e) = Self::setresuid(-1, ruid, -1) {
                         fail(err_fd, e);
                     }
                 }
