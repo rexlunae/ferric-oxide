@@ -214,3 +214,29 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
     let path = unsafe { shm_path(name) };
     unsafe { unistd::unlink(path.as_ptr()) }
 }
+
+/// Set close-on-exec (`FD_CLOEXEC`) on the new memfd descriptor.
+pub const MFD_CLOEXEC: crate::platform::types::c_uint = 0x0001;
+/// Allow sealing operations (`F_ADD_SEALS` / `F_GET_SEALS`) on this memfd.
+pub const MFD_ALLOW_SEALING: crate::platform::types::c_uint = 0x0002;
+/// Create the anonymous file in the hugetlbfs filesystem.
+pub const MFD_HUGETLB: crate::platform::types::c_uint = 0x0004;
+
+/// Non-POSIX Linux interface, see <https://www.man7.org/linux/man-pages/man2/memfd_create.2.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memfd_create(
+    name: *const c_char,
+    flags: crate::platform::types::c_uint,
+) -> c_int {
+    #[cfg(target_os = "linux")]
+    {
+        let name = unsafe { CStr::from_ptr(name) };
+        Sys::memfd_create(name, flags).or_minus_one_errno()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, flags);
+        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
+        -1
+    }
+}

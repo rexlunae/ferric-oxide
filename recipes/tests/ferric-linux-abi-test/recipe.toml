@@ -3,19 +3,29 @@
 #   - /usr/lib/ferric-linux-abi-guest (freestanding static Linux ELF64)
 #   - /usr/lib/ferric-linux-abi-interp (freestanding PT_INTERP dynamic linker)
 #   - /usr/lib/ferric-linux-abi-dyn (freestanding PIE ELF64 using PT_INTERP)
+#   - /usr/lib/ferric-linux-relibc-static (relibc-linux static ELF64)
+#   - /usr/lib/ferric-linux-relibc-dyn (relibc-linux dynamic PIE via ld-linux)
 [source]
 path = "recipes/tests/ferric-linux-abi-test/files"
 
 [build]
 template = "custom"
-dev-dependencies = ["relibc"]
+dev-dependencies = ["relibc", "relibc-linux"]
 script = '''
 DYNAMIC_INIT
 cookbook_cargo
 
 case "${TARGET}" in
-    x86_64-*) linux_target="x86_64-unknown-linux-gnu" ;;
-    aarch64-*) linux_target="aarch64-unknown-linux-gnu" ;;
+    x86_64-*)
+        linux_target="x86_64-unknown-linux-gnu"
+        linux_multiarch="x86_64-linux-gnu"
+        linux_interp="/lib64/ld-linux-x86-64.so.2"
+        ;;
+    aarch64-*)
+        linux_target="aarch64-unknown-linux-gnu"
+        linux_multiarch="aarch64-linux-gnu"
+        linux_interp="/lib/ld-linux-aarch64.so.1"
+        ;;
     *) echo "Skipping Linux guest binary on unsupported target ${TARGET}"; exit 0 ;;
 esac
 
@@ -50,4 +60,30 @@ clang --target="${linux_target}" -ffreestanding -fno-builtin -nostdlib -static -
     "${COOKBOOK_SOURCE}/parity.c" -o "${parity_out}"
 printf '\003' | dd of="${parity_out}" bs=1 seek=7 count=1 conv=notrunc status=none
 chmod 0755 "${parity_out}"
+
+relibc_inc="${COOKBOOK_SYSROOT}/usr/include/${linux_multiarch}"
+relibc_lib="${COOKBOOK_SYSROOT}/usr/lib/${linux_multiarch}"
+clang_res_inc="$(clang -print-resource-dir)/include"
+
+relibc_static_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-relibc-static"
+clang --target="${linux_target}" -nostdinc -isystem "${relibc_inc}" -isystem "${clang_res_inc}" \
+    -nostdlib -static -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fno-stack-protector -fuse-ld=lld \
+    "${relibc_lib}/crt0.o" "${relibc_lib}/crti.o" \
+    "${COOKBOOK_SOURCE}/relibc_guest.c" \
+    -L"${relibc_lib}" -lc "${relibc_lib}/crtn.o" \
+    -o "${relibc_static_out}"
+printf '\003' | dd of="${relibc_static_out}" bs=1 seek=7 count=1 conv=notrunc status=none
+chmod 0755 "${relibc_static_out}"
+
+relibc_dyn_out="${COOKBOOK_STAGE}/usr/lib/ferric-linux-relibc-dyn"
+clang --target="${linux_target}" -nostdinc -isystem "${relibc_inc}" -isystem "${clang_res_inc}" \
+    -nostdlib -fPIE -pie -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -fno-stack-protector -fuse-ld=lld \
+    -Wl,--dynamic-linker="${linux_interp}" \
+    "${relibc_lib}/Scrt1.o" "${relibc_lib}/crti.o" \
+    "${COOKBOOK_SOURCE}/relibc_guest.c" \
+    -L"${relibc_lib}" -lc "${relibc_lib}/crtn.o" \
+    -o "${relibc_dyn_out}"
+chmod 0755 "${relibc_dyn_out}"
 '''

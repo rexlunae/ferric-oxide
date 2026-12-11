@@ -24,7 +24,10 @@ use ferric_linux_abi::{
     types::{
         apply_linux_setfl_to_redox, redox_status_flags_to_linux, ClockId, FcntlCmd, FutexCmd,
         MmapFlags, MmapProt, SeekWhence, Utsname, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
-        FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK, UIO_MAXIOV,
+        FD_CLOEXEC, FUTEX_CLOCK_REALTIME, MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK,
+        MADV_DONTNEED, MADV_FREE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM,
+        MADV_SEQUENTIAL, MADV_WILLNEED, MS_ASYNC, MS_INVALIDATE, MS_SYNC, O_CLOEXEC, O_NONBLOCK,
+        RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_SIZE, RUSAGE_THREAD, TIMER_ABSTIME, UIO_MAXIOV,
     },
 };
 
@@ -34,6 +37,7 @@ use crate::{
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
         memory::AddrSpace,
     },
+    cpu_set,
     memory::PAGE_SIZE,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -53,8 +57,8 @@ use crate::{
         fs::{duplicate_file, file_description, lseek_description, release_description},
         funmap, futex,
         futex::futex_wait_deadline,
-        mprotect, mremap, nanosleep, sched_yield, sys_read, sys_write,
-        usercopy::{UserSlice, UserSliceRo, UserSliceWo},
+        mprotect, mremap, sched_yield, sys_read, sys_write,
+        usercopy::{UserSlice, UserSliceWo},
     },
     time,
 };
@@ -147,6 +151,27 @@ fn dispatch_inner(
         LinuxSyscall::Getdents64 => fs::linux_getdents64(lower_fd(a0)?, a1, a2, token),
         LinuxSyscall::Readlink => fs::linux_readlinkat(AT_FDCWD, a0, a1, a2, token),
         LinuxSyscall::ReadlinkAt => fs::linux_readlinkat(a0 as i32, a1, a2, a3, token),
+        LinuxSyscall::Symlink => fs::linux_symlinkat(a0, AT_FDCWD, a1, token),
+        LinuxSyscall::SymlinkAt => fs::linux_symlinkat(a0, a1 as i32, a2, token),
+        LinuxSyscall::Link => fs::linux_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0, token),
+        LinuxSyscall::LinkAt => fs::linux_linkat(a0 as i32, a1, a2 as i32, a3, a4 as u32, token),
+        LinuxSyscall::Chmod => fs::linux_fchmodat(AT_FDCWD, a0, a1 as u32, 0, token),
+        LinuxSyscall::Fchmod => fs::linux_fchmod(lower_fd(a0)?, a1 as u32, token),
+        LinuxSyscall::FchmodAt => fs::linux_fchmodat(a0 as i32, a1, a2 as u32, a3 as u32, token),
+        LinuxSyscall::Chown => fs::linux_fchownat(AT_FDCWD, a0, a1 as u32, a2 as u32, 0, token),
+        LinuxSyscall::Lchown => fs::linux_fchownat(
+            AT_FDCWD,
+            a0,
+            a1 as u32,
+            a2 as u32,
+            AT_SYMLINK_NOFOLLOW,
+            token,
+        ),
+        LinuxSyscall::Fchown => fs::linux_fchown(lower_fd(a0)?, a1 as u32, a2 as u32, token),
+        LinuxSyscall::FchownAt => {
+            fs::linux_fchownat(a0 as i32, a1, a2 as u32, a3 as u32, a4 as u32, token)
+        }
+        LinuxSyscall::Utimensat => fs::linux_utimensat(a0 as i32, a1, a2, a3 as u32, token),
         LinuxSyscall::Mkdir => fs::linux_mkdirat(AT_FDCWD, a0, a1 as u32, token),
         LinuxSyscall::MkdirAt => fs::linux_mkdirat(a0 as i32, a1, a2 as u32, token),
         LinuxSyscall::Unlink => fs::linux_unlinkat(AT_FDCWD, a0, 0, token),
@@ -176,6 +201,8 @@ fn dispatch_inner(
         LinuxSyscall::Fcntl => linux_fcntl(lower_fd(a0)?, a1, a2, token),
         LinuxSyscall::Mmap => linux_mmap(a0, a1, a2, a3, a4, a5, token),
         LinuxSyscall::Mremap => fs::linux_mremap(a0, a1, a2, a3, a4, token),
+        LinuxSyscall::Msync => linux_msync(a0, a1, a2 as i32),
+        LinuxSyscall::Madvise => linux_madvise(a0, a1, a2 as i32),
         LinuxSyscall::Munmap => {
             if a1 == 0 || !a0.is_multiple_of(PAGE_SIZE) {
                 return Err(LinuxErrno::EINVAL);
@@ -198,11 +225,16 @@ fn dispatch_inner(
         }
         LinuxSyscall::Brk => linux_brk(a0, token),
         LinuxSyscall::ArchPrctl => linux_arch_prctl(a0, a1, token),
-        LinuxSyscall::Futex => linux_futex(a0, a1, a2, a3, a4, token),
+        LinuxSyscall::Futex => linux_futex(a0, a1, a2, a3, a4, a5, token),
         LinuxSyscall::ClockGettime => linux_clock_gettime(a0, a1, token),
         LinuxSyscall::ClockGetres => linux_clock_getres(a0, a1),
+        LinuxSyscall::ClockNanosleep => linux_clock_nanosleep(a0, a1 as u32, a2, a3, token),
+        LinuxSyscall::Gettimeofday => linux_gettimeofday(a0, a1, token),
+        LinuxSyscall::Getrusage => linux_getrusage(a0 as i32, a1, token),
         LinuxSyscall::Nanosleep => linux_nanosleep(a0, a1, token),
         LinuxSyscall::SchedYield => sched_yield(token).map(|()| 0).map_err(map_err),
+        LinuxSyscall::SchedGetaffinity => linux_sched_getaffinity(a0 as i32, a1, a2),
+        LinuxSyscall::SchedSetaffinity => linux_sched_setaffinity(a0 as i32, a1, a2),
         LinuxSyscall::Getpid => Ok(context::current().read(token.token()).pid),
         LinuxSyscall::Getppid => proc::linux_getppid(token),
         LinuxSyscall::Gettid => {
@@ -227,6 +259,7 @@ fn dispatch_inner(
         LinuxSyscall::Getgid | LinuxSyscall::Getegid => {
             Ok(context::current().read(token.token()).egid as usize)
         }
+        LinuxSyscall::Getgroups => linux_getgroups(a0 as i32, a1, token),
         LinuxSyscall::Getresuid => proc::linux_getresuid(a0, a1, a2, token),
         LinuxSyscall::Getresgid => proc::linux_getresgid(a0, a1, a2, token),
         LinuxSyscall::SetTidAddress => {
@@ -254,6 +287,9 @@ fn dispatch_inner(
         LinuxSyscall::Fork => proc::linux_fork(token),
         LinuxSyscall::Vfork => proc::linux_vfork(token),
         LinuxSyscall::Execve => exec::linux_execve(arch, a0, a1, a2, token),
+        LinuxSyscall::ExecveAt => {
+            exec::linux_execveat(arch, a0 as i32, a1, a2, a3, a4 as u32, token)
+        }
         LinuxSyscall::Wait4 => proc::linux_wait4(a0 as i32, a1, a2 as u32, a3, token),
         LinuxSyscall::Waitid => proc::linux_waitid(a0, a1 as u32, a2, a3 as u32, a4, token),
         LinuxSyscall::Kill => signal::linux_kill(a0 as i32, a1 as i32, token),
@@ -297,16 +333,9 @@ fn dispatch_inner(
         LinuxSyscall::EpollWait => {
             ipc::linux_epoll_pwait(arch, lower_fd(a0)?, a1, a2 as i32, a3 as i32, 0, 0, token)
         }
-        LinuxSyscall::EpollPwait => ipc::linux_epoll_pwait(
-            arch,
-            lower_fd(a0)?,
-            a1,
-            a2 as i32,
-            a3 as i32,
-            a4,
-            a5,
-            token,
-        ),
+        LinuxSyscall::EpollPwait => {
+            ipc::linux_epoll_pwait(arch, lower_fd(a0)?, a1, a2 as i32, a3 as i32, a4, a5, token)
+        }
         LinuxSyscall::Poll => ipc::linux_poll(a0, a1, a2 as i32, token),
         LinuxSyscall::Ppoll => ipc::linux_ppoll(a0, a1, a2, a3, a4, token),
         LinuxSyscall::Eventfd => ipc::linux_eventfd2(a0 as u32, 0, token),
@@ -328,9 +357,7 @@ fn dispatch_inner(
         LinuxSyscall::Accept => ipc::linux_accept4(lower_fd(a0)?, a1, a2, 0, token),
         LinuxSyscall::Accept4 => ipc::linux_accept4(lower_fd(a0)?, a1, a2, a3 as u32, token),
         LinuxSyscall::Connect => ipc::linux_connect(lower_fd(a0)?, a1, a2, token),
-        LinuxSyscall::Sendto => {
-            ipc::linux_sendto(lower_fd(a0)?, a1, a2, a3 as u32, a4, a5, token)
-        }
+        LinuxSyscall::Sendto => ipc::linux_sendto(lower_fd(a0)?, a1, a2, a3 as u32, a4, a5, token),
         LinuxSyscall::Recvfrom => {
             ipc::linux_recvfrom(lower_fd(a0)?, a1, a2, a3 as u32, a4, a5, token)
         }
@@ -1106,9 +1133,11 @@ fn linux_futex(
     val: usize,
     val2: usize,
     uaddr2: usize,
+    val3: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    let cmd = FutexCmd::from_raw_op(op_raw as u32).ok_or(LinuxErrno::ENOSYS)?;
+    let op = op_raw as u32;
+    let cmd = FutexCmd::from_raw_op(op).ok_or(LinuxErrno::ENOSYS)?;
     match cmd {
         FutexCmd::Wait => {
             // Linux FUTEX_WAIT passes a relative timeout; convert it into an
@@ -1126,7 +1155,39 @@ fn linux_futex(
             };
             futex_wait_deadline(uaddr, val, deadline_ns, token).map_err(map_err)
         }
+        FutexCmd::WaitBitset => {
+            if (val3 as u32) == 0 {
+                return Err(LinuxErrno::EINVAL);
+            }
+            // Linux FUTEX_WAIT_BITSET passes an absolute deadline on
+            // CLOCK_MONOTONIC (default) or CLOCK_REALTIME (when
+            // FUTEX_CLOCK_REALTIME is set).
+            let deadline_ns = if val2 == 0 {
+                None
+            } else {
+                let (sec, nsec) = read_linux_timespec(val2)?;
+                let abs_ns = u128::try_from(sec)
+                    .ok()
+                    .and_then(|s| s.checked_mul(1_000_000_000))
+                    .and_then(|s| s.checked_add(u128::try_from(nsec).ok()?))
+                    .ok_or(LinuxErrno::EINVAL)?;
+                if (op & FUTEX_CLOCK_REALTIME) != 0 {
+                    let now_rt = time::realtime(token);
+                    let now_mono = time::monotonic(token);
+                    Some(now_mono.saturating_add(abs_ns.saturating_sub(now_rt)))
+                } else {
+                    Some(abs_ns)
+                }
+            };
+            futex_wait_deadline(uaddr, val, deadline_ns, token).map_err(map_err)
+        }
         FutexCmd::Wake => futex(uaddr, FUTEX_WAKE, val, val2, uaddr2, token).map_err(map_err),
+        FutexCmd::WakeBitset => {
+            if (val3 as u32) == 0 {
+                return Err(LinuxErrno::EINVAL);
+            }
+            futex(uaddr, FUTEX_WAKE, val, val2, uaddr2, token).map_err(map_err)
+        }
         _ => Err(LinuxErrno::ENOSYS),
     }
 }
@@ -1166,15 +1227,227 @@ fn linux_clock_getres(clock_raw: usize, tp_ptr: usize) -> LinuxResult {
     Ok(0)
 }
 
-fn linux_nanosleep(req_ptr: usize, rem_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
-    const _: () = assert!(size_of::<TimeSpec>() == 16);
-    let req: UserSliceRo = UserSlice::ro(req_ptr, size_of::<TimeSpec>()).map_err(map_err)?;
-    let rem = if rem_ptr == 0 {
-        None
+fn sleep_until_monotonic(end_ns: u128, rem_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    {
+        let context_lock = context::current();
+        let mut context = context_lock.upgradeable_read(token.token());
+        let has_linux_sig = {
+            let (ctx, mut l4_tok) = context.token_split();
+            let shared = ctx
+                .linux
+                .shared_pending
+                .as_ref()
+                .map_or(0, |q| q.read(l4_tok.token()).pending);
+            ((ctx.linux.sigpending | shared) & !ctx.linux.sigmask) != 0
+        };
+        if has_linux_sig || context.killed_before_wait() {
+            return Err(LinuxErrno::EINTR);
+        }
+        let mut context = context.upgrade();
+        context.wake = Some(end_ns);
+        context.block("linux_nanosleep");
+    }
+
+    context::switch(context::ScheduleReason::Block, token);
+
+    let was_interrupted = context::current()
+        .write(token.token())
+        .wake
+        .take()
+        .is_some();
+
+    if was_interrupted {
+        if rem_ptr != 0 {
+            let now = time::monotonic(token);
+            let diff = end_ns.saturating_sub(now);
+            let ts = TimeSpec::from_nanos(diff);
+            let dst = UserSlice::wo(rem_ptr, 16).map_err(map_err)?;
+            write_timespec(dst, ts.tv_sec, i64::from(ts.tv_nsec))?;
+        }
+        Err(LinuxErrno::EINTR)
     } else {
-        Some(UserSlice::wo(rem_ptr, size_of::<TimeSpec>()).map_err(map_err)?)
+        Ok(0)
+    }
+}
+
+fn linux_nanosleep(req_ptr: usize, rem_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    let (sec, nsec) = read_linux_timespec(req_ptr)?;
+    let rel_ns = u128::try_from(sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|s| s.checked_add(u128::try_from(nsec).ok()?))
+        .ok_or(LinuxErrno::EINVAL)?;
+    let end = time::monotonic(token).saturating_add(rel_ns);
+    sleep_until_monotonic(end, rem_ptr, token)
+}
+
+fn linux_clock_nanosleep(
+    clock_raw: usize,
+    flags: u32,
+    req_ptr: usize,
+    rem_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let clock = ClockId::from_raw(clock_raw as i32).ok_or(LinuxErrno::EINVAL)?;
+    if flags & !TIMER_ABSTIME != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let (sec, nsec) = read_linux_timespec(req_ptr)?;
+    let req_ns = u128::try_from(sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|s| s.checked_add(u128::try_from(nsec).ok()?))
+        .ok_or(LinuxErrno::EINVAL)?;
+    let (end_ns, effective_rem) = if (flags & TIMER_ABSTIME) != 0 {
+        let end = match clock {
+            ClockId::Realtime | ClockId::RealtimeCoarse => {
+                let now_rt = time::realtime(token);
+                if req_ns <= now_rt {
+                    return Ok(0);
+                }
+                time::monotonic(token).saturating_add(req_ns - now_rt)
+            }
+            ClockId::Monotonic
+            | ClockId::MonotonicRaw
+            | ClockId::MonotonicCoarse
+            | ClockId::Boottime => {
+                if req_ns <= time::monotonic(token) {
+                    return Ok(0);
+                }
+                req_ns
+            }
+        };
+        // POSIX/Linux: TIMER_ABSTIME never writes `rem`.
+        (end, 0)
+    } else {
+        (time::monotonic(token).saturating_add(req_ns), rem_ptr)
     };
-    nanosleep(req, rem, token).map(|()| 0).map_err(map_err)
+    sleep_until_monotonic(end_ns, effective_rem, token)
+}
+
+fn linux_gettimeofday(tv_ptr: usize, tz_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    if tv_ptr != 0 {
+        let nanos = time::realtime(token);
+        let secs = (nanos / 1_000_000_000) as i64;
+        let usecs = ((nanos % 1_000_000_000) / 1_000) as i64;
+        let dst = UserSlice::wo(tv_ptr, 16).map_err(map_err)?;
+        write_timespec(dst, secs, usecs)?;
+    }
+    if tz_ptr != 0 {
+        let dst = UserSlice::wo(tz_ptr, 8).map_err(map_err)?;
+        dst.copy_from_slice(&[0u8; 8]).map_err(map_err)?;
+    }
+    Ok(0)
+}
+
+fn linux_getrusage(who: i32, usage_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let mut buf = [0u8; RUSAGE_SIZE];
+    if matches!(who, RUSAGE_SELF | RUSAGE_THREAD) {
+        let cpu_ns = context::current().read(token.token()).active_cpu_time;
+        let secs = (cpu_ns / 1_000_000_000) as i64;
+        let usecs = ((cpu_ns % 1_000_000_000) / 1_000) as i64;
+        buf[0..8].copy_from_slice(&secs.to_ne_bytes());
+        buf[8..16].copy_from_slice(&usecs.to_ne_bytes());
+    }
+    UserSlice::wo(usage_ptr, RUSAGE_SIZE)
+        .map_err(map_err)?
+        .copy_from_slice(&buf)
+        .map_err(map_err)?;
+    Ok(0)
+}
+
+fn linux_madvise(addr: usize, len: usize, advice: i32) -> LinuxResult {
+    if addr & (PAGE_SIZE - 1) != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    if addr.checked_add(len).is_none() {
+        return Err(LinuxErrno::EINVAL);
+    }
+    match advice {
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTNEED | MADV_FREE
+        | MADV_DONTFORK | MADV_DOFORK | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP
+        | MADV_DODUMP => Ok(0),
+        _ => Err(LinuxErrno::EINVAL),
+    }
+}
+
+fn linux_msync(addr: usize, len: usize, flags: i32) -> LinuxResult {
+    if addr & (PAGE_SIZE - 1) != 0 || addr.checked_add(len).is_none() {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let allowed = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
+    if (flags & !allowed) != 0 || ((flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0) {
+        return Err(LinuxErrno::EINVAL);
+    }
+    Ok(0)
+}
+
+fn linux_sched_getaffinity(pid: i32, cpusetsize: usize, mask_ptr: usize) -> LinuxResult {
+    if pid < 0 {
+        return Err(LinuxErrno::ESRCH);
+    }
+    let word_bytes = size_of::<usize>();
+    if cpusetsize < word_bytes || !cpusetsize.is_multiple_of(word_bytes) {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let online = cpu_set::cpu_count().max(1) as usize;
+    let bytes_needed = online.div_ceil(8).next_multiple_of(word_bytes);
+    if cpusetsize < bytes_needed {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let mut buf = vec![0u8; bytes_needed];
+    for cpu in 0..online {
+        if let Some(slot) = buf.get_mut(cpu / 8) {
+            *slot |= 1u8 << (cpu % 8);
+        }
+    }
+    UserSlice::wo(mask_ptr, bytes_needed)
+        .map_err(map_err)?
+        .copy_from_slice(&buf)
+        .map_err(map_err)?;
+    Ok(bytes_needed)
+}
+
+fn linux_sched_setaffinity(pid: i32, cpusetsize: usize, mask_ptr: usize) -> LinuxResult {
+    if pid < 0 {
+        return Err(LinuxErrno::ESRCH);
+    }
+    if cpusetsize == 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let online = cpu_set::cpu_count().max(1) as usize;
+    let check_len = cpusetsize.min(128);
+    let mut buf = vec![0u8; check_len];
+    UserSlice::ro(mask_ptr, check_len)
+        .map_err(map_err)?
+        .copy_to_slice(&mut buf)
+        .map_err(map_err)?;
+    let any_online = (0..online).any(|cpu| {
+        buf.get(cpu / 8)
+            .is_some_and(|byte| (byte & (1u8 << (cpu % 8))) != 0)
+    });
+    if !any_online {
+        return Err(LinuxErrno::EINVAL);
+    }
+    Ok(0)
+}
+
+fn linux_getgroups(size: i32, list_ptr: usize, token: &mut CleanLockToken) -> LinuxResult {
+    if size < 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let egid = context::current().read(token.token()).egid;
+    if size == 0 {
+        return Ok(1);
+    }
+    UserSlice::wo(list_ptr, size_of::<u32>())
+        .map_err(map_err)?
+        .copy_from_slice(&egid.to_ne_bytes())
+        .map_err(map_err)?;
+    Ok(1)
 }
 
 fn linux_getrandom(buf_ptr: usize, buf_len: usize, flags: usize) -> LinuxResult {

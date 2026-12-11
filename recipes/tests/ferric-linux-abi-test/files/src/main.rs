@@ -3,6 +3,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 const GUEST_PATH: &str = "/usr/lib/ferric-linux-abi-guest";
 const PARITY_PATH: &str = "/usr/lib/ferric-linux-abi-parity";
+const RELIBC_STATIC_PATH: &str = "/usr/lib/ferric-linux-relibc-static";
+const RELIBC_DYN_PATH: &str = "/usr/lib/ferric-linux-relibc-dyn";
 const ENOEXEC: i32 = 8;
 
 fn main() -> ExitCode {
@@ -70,6 +72,30 @@ fn main() -> ExitCode {
                 p_out.status.code()
             );
             return ExitCode::FAILURE;
+        }
+    }
+
+    for (label, path) in [
+        ("relibc-static", RELIBC_STATIC_PATH),
+        ("relibc-dyn", RELIBC_DYN_PATH),
+    ] {
+        if std::path::Path::new(path).exists() {
+            let r_out = match Command::new(path).output() {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("FERRIC_TEST_FAIL linux-abi: failed to spawn {label} ({path}): {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let r_stdout = String::from_utf8_lossy(&r_out.stdout);
+            let r_stderr = String::from_utf8_lossy(&r_out.stderr);
+            if r_out.status.code() != Some(0) || !r_stdout.contains("FERRIC_LINUX_RELIBC_OK ") {
+                eprintln!(
+                    "FERRIC_TEST_FAIL linux-abi: {label} failed (code={:?})\nstdout:\n{r_stdout}\nstderr:\n{r_stderr}",
+                    r_out.status.code()
+                );
+                return ExitCode::FAILURE;
+            }
         }
     }
 

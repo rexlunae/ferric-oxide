@@ -21,6 +21,25 @@ impl PalSocket for Sys {
         Ok((socket, len))
     }
 
+    fn accept4(
+        socket: c_int,
+        address_dst: Option<&mut [u8]>,
+        flags: c_int,
+    ) -> Result<(c_int, socklen_t)> {
+        let mut len = address_dst.as_ref().map_or(0, |a| a.len()) as socklen_t;
+
+        let socket = e_raw(unsafe {
+            syscall!(
+                ACCEPT4,
+                socket,
+                address_dst.map_or(core::ptr::null_mut(), <[u8]>::as_mut_ptr),
+                &raw mut len,
+                flags
+            )
+        })? as c_int;
+        Ok((socket, len))
+    }
+
     fn bind(socket: c_int, address_raw: &[u8]) -> Result<()> {
         e_raw(unsafe { syscall!(BIND, socket, address_raw.as_ptr(), address_raw.len()) })?;
         Ok(())

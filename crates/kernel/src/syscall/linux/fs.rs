@@ -17,13 +17,13 @@ use ferric_linux_abi::{
     },
     types::{
         encode_linux_dirent64, linux_open_flags_to_redox, Statx, StatxTimestamp, AT_EACCESS,
-        AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_OK, MREMAP_DONTUNMAP,
-        MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_EXCL, O_PATH, O_RDONLY, O_TRUNC,
-        O_WRONLY, R_OK, STATX_BASIC_STATS, W_OK, X_OK,
+        AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, F_OK,
+        MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, O_ACCMODE, O_CREAT, O_EXCL, O_PATH,
+        O_RDONLY, O_TRUNC, O_WRONLY, R_OK, STATX_BASIC_STATS, UTIME_NOW, UTIME_OMIT, W_OK, X_OK,
     },
 };
 use syscall::{
-    data::{Map, Stat},
+    data::{Map, Stat, TimeSpec},
     dirent::DirentHeader,
     flag::{
         MapFlags, MremapFlags, MODE_DIR, MODE_PERM, MODE_TYPE, O_ACCMODE as REDOX_O_ACCMODE,
@@ -1248,7 +1248,11 @@ pub(super) fn stat_from_description(
     kstat_from_description(desc, token).map(|k| k.stat)
 }
 
-fn write_linux_stat(arch: Arch, kstat: &crate::scheme::KernelStat, statbuf_ptr: usize) -> LinuxResult {
+fn write_linux_stat(
+    arch: Arch,
+    kstat: &crate::scheme::KernelStat,
+    statbuf_ptr: usize,
+) -> LinuxResult {
     let st = &kstat.stat;
     let blksize = if st.st_blksize == 0 {
         4096
@@ -1320,8 +1324,8 @@ pub(super) fn linux_fstat(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let desc = file_description(fd, token).map_err(map_err)?;
-    let res =
-        kstat_from_description(&desc, token).and_then(|st| write_linux_stat(arch, &st, statbuf_ptr));
+    let res = kstat_from_description(&desc, token)
+        .and_then(|st| write_linux_stat(arch, &st, statbuf_ptr));
     release_description(desc, token);
     res
 }
@@ -1593,7 +1597,11 @@ pub(super) fn linux_fchdir(fd: FileHandle, token: &mut CleanLockToken) -> LinuxR
         release_description(desc, token);
         return Err(LinuxErrno::ENOTDIR);
     }
-    let root_prefix = context::current().read(token.token()).linux.root_prefix.clone();
+    let root_prefix = context::current()
+        .read(token.token())
+        .linux
+        .root_prefix
+        .clone();
     let new_cwd = raw_fpath_of(&desc, token)
         .map(|s| fpath_to_linux_in_root(&s, &root_prefix))
         .unwrap_or_else(|_| String::from("/"));
@@ -2420,8 +2428,7 @@ pub(super) fn linux_chroot(path_ptr: usize, token: &mut CleanLockToken) -> Linux
         }
     } else {
         let (_, cwd_fd_opt, cached_cwd, root_prefix, _) = current_ns_cwd(token);
-        let cur =
-            live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token).unwrap_or(cached_cwd);
+        let cur = live_cwd_path(cwd_fd_opt, &cached_cwd, &root_prefix, token).unwrap_or(cached_cwd);
         let rel = normalize_posix_path(&cur, &path);
         if root_prefix.is_empty() || root_prefix == "/" {
             rel
@@ -2440,4 +2447,278 @@ pub(super) fn linux_chroot(path_ptr: usize, token: &mut CleanLockToken) -> Linux
         new_root
     };
     Ok(0)
+}
+
+/// Linux `fchmod(2)`.
+pub(super) fn linux_fchmod(fd: FileHandle, mode: u32, token: &mut CleanLockToken) -> LinuxResult {
+    let desc = file_description(fd, token).map_err(map_err)?;
+    if (desc.read(token.token()).flags as usize) & REDOX_O_STAT != 0 {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        scheme.fchmod_kernel(d.number, (mode & 0o7777) as u16, token)
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Linux `fchmodat(2)` (and `chmod(2)` on `x86_64`).
+pub(super) fn linux_fchmodat(
+    dirfd: i32,
+    path_ptr: usize,
+    mode: u32,
+    flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(LinuxErrno::EOPNOTSUPP);
+    }
+    let path = read_user_cstr(path_ptr)?;
+    let desc = open_linux_description(dirfd, &path, REDOX_O_STAT, 0, token)?;
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        scheme.fchmod_kernel(d.number, (mode & 0o7777) as u16, token)
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Linux `fchown(2)`.
+pub(super) fn linux_fchown(
+    fd: FileHandle,
+    uid: u32,
+    gid: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let desc = file_description(fd, token).map_err(map_err)?;
+    if (desc.read(token.token()).flags as usize) & REDOX_O_STAT != 0 {
+        release_description(desc, token);
+        return Err(LinuxErrno::EBADF);
+    }
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        scheme.fchown(d.number, uid, gid, token)
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Linux `fchownat(2)` (and `chown(2)` / `lchown(2)` on `x86_64`).
+pub(super) fn linux_fchownat(
+    dirfd: i32,
+    path_ptr: usize,
+    uid: u32,
+    gid: u32,
+    flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let path = read_user_cstr(path_ptr)?;
+    if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+        let fd = super::lower_fd(dirfd as usize)?;
+        return linux_fchown(fd, uid, gid, token);
+    }
+    let mut open_flags = REDOX_O_STAT;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        open_flags |= REDOX_O_NOFOLLOW;
+    }
+    let desc = open_linux_description(dirfd, &path, open_flags, 0, token)?;
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        scheme.fchown(d.number, uid, gid, token)
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Linux `symlinkat(2)` (and `symlink(2)` on `x86_64`).
+pub(super) fn linux_symlinkat(
+    target_ptr: usize,
+    newdirfd: i32,
+    linkpath_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let target = read_user_cstr(target_ptr)?;
+    if target.is_empty() {
+        return Err(LinuxErrno::ENOENT);
+    }
+    let linkpath = read_user_cstr(linkpath_ptr)?;
+    if linkpath.is_empty() {
+        return Err(LinuxErrno::ENOENT);
+    }
+    let flags = REDOX_O_CREAT | REDOX_O_EXCL | REDOX_O_SYMLINK | REDOX_O_WRONLY | 0o777;
+    let desc = open_linux_description(newdirfd, &linkpath, flags, 0, token)?;
+    let target_bytes = target.as_bytes();
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        let mut written = 0usize;
+        while written < target_bytes.len() {
+            let n = scheme.write_kernel(
+                d.number,
+                &target_bytes[written..],
+                written as u64,
+                d.flags,
+                token,
+            )?;
+            if n == 0 {
+                return Err(Error::new(syscall::EIO));
+            }
+            written += n;
+        }
+        Ok(())
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Linux `linkat(2)` (and `link(2)` on `x86_64`).
+pub(super) fn linux_linkat(
+    olddirfd: i32,
+    oldpath_ptr: usize,
+    newdirfd: i32,
+    newpath_ptr: usize,
+    flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW) != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let old_path = read_user_cstr(oldpath_ptr)?;
+    let new_path = read_user_cstr(newpath_ptr)?;
+    let (dst_parent_raw, dst_leaf, dst_trailing_slash) = split_parent_leaf_raw(&new_path)?;
+    if dst_trailing_slash {
+        return Err(LinuxErrno::ENOENT);
+    }
+
+    let dst_parent_desc = resolve_dir_components(newdirfd, dst_parent_raw, token)?;
+    let (dst_scheme_id, dst_parent_rel) = {
+        let scheme_res = { dst_parent_desc.read(token.token()).scheme_ref.upgrade() };
+        let scheme = match scheme_res {
+            Ok(s) => s,
+            Err(err) => {
+                release_description(dst_parent_desc, token);
+                return Err(map_err(err));
+            }
+        };
+        let sid = scheme.scheme_id();
+        let raw_fpath = match raw_fpath_of(&dst_parent_desc, token) {
+            Ok(p) => p,
+            Err(err) => {
+                release_description(dst_parent_desc, token);
+                return Err(err);
+            }
+        };
+        let rel = match split_explicit_scheme(&raw_fpath) {
+            Some((_, r)) => String::from(r.trim_matches('/')),
+            None => String::from(raw_fpath.trim_matches('/')),
+        };
+        (sid, rel)
+    };
+    release_description(dst_parent_desc, token);
+
+    let dst_rel = if dst_parent_rel.is_empty() {
+        String::from(dst_leaf)
+    } else {
+        format!("{dst_parent_rel}/{dst_leaf}")
+    };
+
+    let src_desc = if old_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+        let fd = super::lower_fd(olddirfd as usize)?;
+        file_description(fd, token).map_err(map_err)?
+    } else {
+        let mut open_flags = REDOX_O_STAT;
+        if flags & AT_SYMLINK_FOLLOW == 0 {
+            open_flags |= REDOX_O_NOFOLLOW;
+        }
+        open_linux_description(olddirfd, &old_path, open_flags, 0, token)?
+    };
+
+    let src_scheme_res = { src_desc.read(token.token()).scheme_ref.upgrade() };
+    let src_scheme_id = match src_scheme_res {
+        Ok(s) => s.scheme_id(),
+        Err(err) => {
+            release_description(src_desc, token);
+            return Err(map_err(err));
+        }
+    };
+    if src_scheme_id != dst_scheme_id {
+        release_description(src_desc, token);
+        return Err(LinuxErrno::EXDEV);
+    }
+
+    let caller_ctx = context::current().read(token.token()).caller_ctx();
+    let res = description_op(src_desc, token, |scheme, _, d, token| {
+        scheme.flink(d.number, &dst_rel, caller_ctx, token)
+    });
+    res.map(|()| 0).map_err(map_err)
+}
+
+/// Parses a two-element Linux `timespec` pair for `utimensat(2)` into Redox
+/// `TimeSpec` entries, preserving `UTIME_NOW` and `UTIME_OMIT` sentinels.
+fn read_utimens_pair(times_ptr: usize) -> LinuxResult<[TimeSpec; 2]> {
+    if times_ptr == 0 {
+        let now = TimeSpec {
+            tv_sec: 0,
+            tv_nsec: UTIME_NOW as i32,
+        };
+        return Ok([now, now]);
+    }
+    let mut raw = [0u8; 32];
+    UserSlice::ro(times_ptr, 32)
+        .map_err(map_err)?
+        .copy_to_slice(&mut raw)
+        .map_err(map_err)?;
+    let mut out = [TimeSpec::default(); 2];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let base = idx * 16;
+        let tv_sec = i64::from_ne_bytes(
+            raw[base..base + 8]
+                .try_into()
+                .map_err(|_| LinuxErrno::EFAULT)?,
+        );
+        let tv_nsec = i64::from_ne_bytes(
+            raw[base + 8..base + 16]
+                .try_into()
+                .map_err(|_| LinuxErrno::EFAULT)?,
+        );
+        let valid =
+            (0..1_000_000_000).contains(&tv_nsec) || tv_nsec == UTIME_NOW || tv_nsec == UTIME_OMIT;
+        if !valid {
+            return Err(LinuxErrno::EINVAL);
+        }
+        *slot = TimeSpec {
+            tv_sec,
+            tv_nsec: tv_nsec as i32,
+        };
+    }
+    Ok(out)
+}
+
+/// Linux `utimensat(2)` (including `futimens(3)` when `path_ptr == 0`).
+pub(super) fn linux_utimensat(
+    dirfd: i32,
+    path_ptr: usize,
+    times_ptr: usize,
+    flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let times = read_utimens_pair(times_ptr)?;
+    let desc = if path_ptr == 0 {
+        if flags != 0 {
+            return Err(LinuxErrno::EINVAL);
+        }
+        let fd = super::lower_fd(dirfd as usize)?;
+        file_description(fd, token).map_err(map_err)?
+    } else {
+        let path = read_user_cstr(path_ptr)?;
+        let mut open_flags = REDOX_O_STAT;
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            open_flags |= REDOX_O_NOFOLLOW;
+        }
+        open_linux_description(dirfd, &path, open_flags, 0, token)?
+    };
+    let res = description_op(desc, token, |scheme, _, d, token| {
+        scheme.futimens_kernel(d.number, &times, token)
+    });
+    res.map(|()| 0).map_err(map_err)
 }

@@ -90,8 +90,11 @@ ferric-netq-test = "source"
 # Linux ABI virtual filesystem daemons (procfsd, sysfsd, devfsd) serving
 # /scheme/procfs (/proc), /scheme/sysfs (/sys), and /scheme/dev (/dev).
 ferric-linuxfs = "source"
-# Executes a freestanding static Linux ELF64 binary through the Tier 1 Linux ABI
-# (kernel.linux_abi, which CI turns on); skips cleanly with ENOEXEC otherwise.
+# MIT-licensed Linux-ABI build of relibc (libc.a, libc.so.6, dynamic linker
+# /lib64/ld-linux-x86-64.so.2, and Linux headers) in multiarch paths.
+relibc-linux = "source"
+# Executes freestanding and relibc-linked static/dynamic Linux ELF64 binaries
+# through the Tier 1 Linux ABI (kernel.linux_abi); skips cleanly otherwise.
 ferric-linux-abi-test = "source"
 # fox is the system package manager: the installer records the image's packages
 # in fox's database, and the script below checks them against their signatures.

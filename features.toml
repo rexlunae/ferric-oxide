@@ -1183,17 +1183,18 @@ type = "bool"
 title = "Linux ABI syscall personality (x86_64 and aarch64)"
 default = false
 kernel_feature = "linux_abi"
-rebuild = ["kernel", "ferric-linuxfs"]
+rebuild = ["kernel", "ferric-linuxfs", "relibc-linux"]
 help = """
 Compile the kernel's Tier 1 Linux ABI personality (Phase L): per-context
 Abi::Linux selection through proc:<id>/abi, in-kernel Linux syscall dispatch
 for x86_64 and aarch64 over Ferric's memory, futex, time, and descriptor
-primitives, `/scheme/sys/proc` process introspection (`sys_proc`), and the
-procfsd/sysfsd/devfsd ABI filesystem daemons (recipes/core/ferric-linuxfs)."""
+primitives, `/scheme/sys/proc` process introspection (`sys_proc`), the
+procfsd/sysfsd/devfsd ABI filesystem daemons (recipes/core/ferric-linuxfs),
+and the MIT-licensed Linux-ABI build of relibc (recipes/core/relibc-linux)."""
 
 [[option.effect]]
 when = "value"
-source_packages = ["ferric-linuxfs"]
+source_packages = ["ferric-linuxfs", "relibc-linux"]
 
 [[option]]
 id = "kernel.tlb_stats"

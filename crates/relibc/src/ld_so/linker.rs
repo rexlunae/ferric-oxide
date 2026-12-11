@@ -12,8 +12,11 @@ use object::{
     read::elf::{Rela as _, Sym},
 };
 
+#[cfg(target_os = "redox")]
 use core::ptr;
 
+#[cfg(target_os = "redox")]
+use crate::platform::{Pal, Sys};
 use crate::{
     c_str::{CStr, CString},
     header::{
@@ -22,7 +25,7 @@ use crate::{
         unistd::F_OK,
     },
     ld_so::dso::{Dyn, SymbolBinding},
-    platform::{Pal, Sys, types::c_void},
+    platform::types::c_void,
     sync::rwlock::RwLock,
 };
 
@@ -323,6 +326,11 @@ impl Linker {
             ScopeKind::Global,
         )?;
         Ok(dso.entry_point)
+    }
+
+    /// Iterates over all loaded dynamic shared objects in load order.
+    pub fn objects(&self) -> impl Iterator<Item = &Arc<DSO>> {
+        self.objects.values()
     }
 
     pub fn load_library(

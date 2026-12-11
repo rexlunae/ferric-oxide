@@ -18,11 +18,14 @@ use ferric_linux_abi::{
     },
     errno::LinuxErrno,
     proc::StackT,
-    types::AT_FDCWD,
+    types::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW},
 };
 use syscall::{
     data::Map,
-    flag::{CallFlags, MapFlags, MODE_FILE, MODE_TYPE, O_RDONLY as REDOX_O_RDONLY},
+    flag::{
+        CallFlags, MapFlags, MODE_FILE, MODE_TYPE, O_NOFOLLOW as REDOX_O_NOFOLLOW,
+        O_RDONLY as REDOX_O_RDONLY,
+    },
 };
 
 use crate::{
@@ -32,7 +35,7 @@ use crate::{
     scheme::memory::{MemoryScheme, MemoryType},
     sync::{CleanLockToken, RwLock},
     syscall::{
-        fs::{description_op, release_description},
+        fs::{description_op, file_description, release_description},
         mprotect,
         usercopy::UserSlice,
     },
@@ -127,8 +130,8 @@ fn read_exact_at(
 
 /// Opens a regular executable ELF file and validates `st_mode` and caller
 /// execute permissions (`X_OK` for `(euid, egid)`).
-fn open_executable_file(
-    path: &str,
+fn validate_executable_desc(
+    desc: Arc<LockedFileDescription>,
     token: &mut CleanLockToken,
 ) -> LinuxResult<Arc<LockedFileDescription>> {
     let (euid, egid) = {
@@ -136,7 +139,6 @@ fn open_executable_file(
         let g = ctx.read(token.token());
         (g.euid, g.egid)
     };
-    let desc = open_linux_description(AT_FDCWD, path, REDOX_O_RDONLY, 0, token)?;
     let stat_res = description_op(
         Arc::clone(&desc),
         token,
@@ -167,6 +169,14 @@ fn open_executable_file(
         return Err(LinuxErrno::EACCES);
     }
     Ok(desc)
+}
+
+fn open_executable_file(
+    path: &str,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Arc<LockedFileDescription>> {
+    let desc = open_linux_description(AT_FDCWD, path, REDOX_O_RDONLY, 0, token)?;
+    validate_executable_desc(desc, token)
 }
 
 /// Parsed ELF64 image headers and program headers validated for the active CPU
@@ -453,13 +463,66 @@ pub(super) fn linux_execve(
     token: &mut CleanLockToken,
 ) -> LinuxResult {
     let path = read_user_cstr(path_ptr)?;
-    let mut remaining = MAX_ARG_TOTAL_BYTES;
-    let argv_owned = read_user_cstr_array(argv_ptr, MAX_ARGV_COUNT, &mut remaining)?;
-    let envp_owned = read_user_cstr_array(envp_ptr, MAX_ENVP_COUNT, &mut remaining)?;
-
-    // Open and validate the main executable before touching the current address
-    // space so ENOENT / EACCES / ENOEXEC leave the caller untouched.
     let main_desc = open_executable_file(&path, token)?;
+    linux_execve_desc(arch, main_desc, path, argv_ptr, envp_ptr, token)
+}
+
+/// Linux `execveat(2)` — executes an ELF64 binary relative to `dirfd` (or
+/// directly from `dirfd` when `AT_EMPTY_PATH` is set and `pathname` is empty).
+pub(super) fn linux_execveat(
+    arch: Arch,
+    dirfd: i32,
+    path_ptr: usize,
+    argv_ptr: usize,
+    envp_ptr: usize,
+    flags: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(LinuxErrno::EINVAL);
+    }
+    let path = read_user_cstr(path_ptr)?;
+    let (main_desc, display_path) = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+        let fd = super::lower_fd(dirfd as usize)?;
+        let desc = file_description(fd, token).map_err(map_err)?;
+        let validated = validate_executable_desc(desc, token)?;
+        (validated, String::from("/proc/self/fd"))
+    } else {
+        let mut open_flags = REDOX_O_RDONLY;
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            open_flags |= REDOX_O_NOFOLLOW;
+        }
+        let desc = open_linux_description(dirfd, &path, open_flags, 0, token)?;
+        let validated = validate_executable_desc(desc, token)?;
+        (validated, path)
+    };
+    linux_execve_desc(arch, main_desc, display_path, argv_ptr, envp_ptr, token)
+}
+
+fn linux_execve_desc(
+    arch: Arch,
+    main_desc: Arc<LockedFileDescription>,
+    path: String,
+    argv_ptr: usize,
+    envp_ptr: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let mut remaining = MAX_ARG_TOTAL_BYTES;
+    let argv_owned = match read_user_cstr_array(argv_ptr, MAX_ARGV_COUNT, &mut remaining) {
+        Ok(v) => v,
+        Err(err) => {
+            release_description(main_desc, token);
+            return Err(err);
+        }
+    };
+    let envp_owned = match read_user_cstr_array(envp_ptr, MAX_ENVP_COUNT, &mut remaining) {
+        Ok(v) => v,
+        Err(err) => {
+            release_description(main_desc, token);
+            return Err(err);
+        }
+    };
+
     let main_elf = match parse_elf_image(&main_desc, arch, token) {
         Ok(parsed) => parsed,
         Err(err) => {

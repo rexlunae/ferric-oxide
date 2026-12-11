@@ -1,0 +1,88 @@
+# Ferric Oxide: MIT-licensed Linux-ABI build of relibc (libc.a, libc.so.6,
+# dynamic linker ld_so, CRT objects, and Linux C headers) installed into
+# multiarch paths so Linux ELF64 processes coexist cleanly with native Redox
+# binaries in /usr/lib.
+[source]
+path = "crates/relibc"
+
+[build]
+template = "custom"
+compiler = "no-lto"
+script = '''
+case "${TARGET}" in
+    x86_64-*)
+        linux_target="x86_64-unknown-linux-gnu"
+        linux_target_us="x86_64_unknown_linux_gnu"
+        linux_multiarch="x86_64-linux-gnu"
+        interp_dir="lib64"
+        interp_name="ld-linux-x86-64.so.2"
+        ;;
+    aarch64-*)
+        linux_target="aarch64-unknown-linux-gnu"
+        linux_target_us="aarch64_unknown_linux_gnu"
+        linux_multiarch="aarch64-linux-gnu"
+        interp_dir="lib"
+        interp_name="ld-linux-aarch64.so.1"
+        ;;
+    *)
+        echo "relibc-linux: skipping unsupported target ${TARGET}"
+        exit 0
+        ;;
+esac
+
+# Expose sibling workspace crates (crates/abi, crates/kernel/syscall, etc.)
+# next to the copied crates/relibc source directory.
+for dep in "${COOKBOOK_ROOT}"/crates/*/
+do
+    name="$(basename "${dep}")"
+    [ "${name}" = relibc ] || ln -sfn "${dep%/}" "${COOKBOOK_SOURCE}/../${name}"
+done
+
+# Resolve LLVM cross tools without requiring a host GCC cross-compiler.
+clang_bin="$(command -v clang)"
+ld_lld_bin="$(command -v ld.lld)"
+ar_bin="$(command -v llvm-ar || command -v ar)"
+nm_bin="$(command -v llvm-nm || command -v nm)"
+objcopy_bin="$(command -v llvm-objcopy || command -v objcopy)"
+
+cc_wrap="${COOKBOOK_BUILD}/relibc-linux-cc"
+cat > "${cc_wrap}" <<EOF
+#!/usr/bin/env bash
+exec "${clang_bin}" --target="${linux_target}" --ld-path="${ld_lld_bin}" -Qunused-arguments "\$@"
+EOF
+chmod +x "${cc_wrap}"
+
+export CARGO="${CARGO:-env -u CARGO cargo}"
+export CARGO_TARGET_DIR="${COOKBOOK_BUILD}/target"
+export "CC_${linux_target_us}=${cc_wrap}"
+export "CFLAGS_${linux_target_us}=-nostdinc -I${COOKBOOK_SOURCE}/include"
+export "AR_${linux_target_us}=${ar_bin}"
+
+install_tmp="${COOKBOOK_BUILD}/install"
+rm -rf "${install_tmp}"
+mkdir -p "${install_tmp}"
+
+"${COOKBOOK_MAKE}" \
+    -C "${COOKBOOK_SOURCE}" \
+    -j"${COOKBOOK_MAKE_JOBS}" \
+    TARGET="${linux_target}" \
+    USE_RUST_LIBM=1 \
+    CC="${cc_wrap}" \
+    LD="${ld_lld_bin}" \
+    AR="${ar_bin}" \
+    NM="${nm_bin}" \
+    OBJCOPY="${objcopy_bin}" \
+    LINKFLAGS="" \
+    DESTDIR="${install_tmp}" \
+    install
+
+mkdir -pv \
+    "${COOKBOOK_STAGE}/usr/lib/${linux_multiarch}" \
+    "${COOKBOOK_STAGE}/usr/include/${linux_multiarch}" \
+    "${COOKBOOK_STAGE}/${interp_dir}"
+
+cp -a "${install_tmp}/lib/." "${COOKBOOK_STAGE}/usr/lib/${linux_multiarch}/"
+cp -a "${install_tmp}/include/." "${COOKBOOK_STAGE}/usr/include/${linux_multiarch}/"
+ln -vnfs "../usr/lib/${linux_multiarch}/libc.so.6" \
+    "${COOKBOOK_STAGE}/${interp_dir}/${interp_name}"
+'''

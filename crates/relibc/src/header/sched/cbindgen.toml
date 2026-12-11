@@ -2,15 +2,28 @@
 #
 # Spec quotations relating to includes:
 # - "The <sched.h> header shall define the pid_t type as described in <sys/types.h>."
-# - "The <sched.h> header shall define the time_t type as described in <sys/types.h>."
+# - "The <sched.h> header shall define the time_t type as described in <time.h>."
 # - "The <sched.h> header shall define the timespec structure as described in <time.h>."
 # - "Inclusion of the <sched.h> header may make visible all symbols from the <time.h> header."
 #
 # bits/timespec.h brings in time_t
 include_guard = "_RELIBC_SCHED_H"
 after_includes = """
+#include <stddef.h>
+#include <string.h>
 #include <bits/pid-t.h>    // for pid_t from sys/types
 #include <bits/timespec.h> // for timespec from time.h
+
+typedef struct {
+    unsigned long __bits[128 / sizeof(unsigned long)];
+} cpu_set_t;
+
+#define CPU_SETSIZE 1024
+#define __CPU_BITS (8 * sizeof(unsigned long))
+#define CPU_ZERO(set) memset((set), 0, sizeof(cpu_set_t))
+#define CPU_SET(cpu, set) do { size_t __c = (size_t)(cpu); if (__c < CPU_SETSIZE) ((set)->__bits[__c / __CPU_BITS] |= (1UL << (__c % __CPU_BITS))); } while (0)
+#define CPU_CLR(cpu, set) do { size_t __c = (size_t)(cpu); if (__c < CPU_SETSIZE) ((set)->__bits[__c / __CPU_BITS] &= ~(1UL << (__c % __CPU_BITS))); } while (0)
+#define CPU_ISSET(cpu, set) (((size_t)(cpu) < CPU_SETSIZE) && (((set)->__bits[(size_t)(cpu) / __CPU_BITS] & (1UL << ((size_t)(cpu) % __CPU_BITS))) != 0))
 """
 language = "C"
 style = "Tag"

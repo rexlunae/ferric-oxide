@@ -5,10 +5,12 @@ use crate::{
     c_str::CStr,
     error::{Errno, Result},
     header::{
+        bits_sigset_t::sigset_t,
         dirent::dirent,
-        errno::{EINVAL, EIO, ENOSYS},
-        fcntl::AT_EMPTY_PATH,
-        signal::{SIGCHLD, sigevent},
+        errno::{EINVAL, EIO},
+        fcntl::{AT_EMPTY_PATH, F_DUPFD_CLOEXEC, F_GETFD, O_CLOEXEC},
+        signal::{SIG_DFL, SIG_SETMASK, SIGCHLD, sigaction, sigevent},
+        spawn::{Action, Flags as SpawnFlags},
         sys_resource::{rlimit, rusage},
         sys_select::timeval,
         sys_stat::{S_IFIFO, stat},
@@ -23,7 +25,7 @@ use crate::{
     out::Out,
 };
 use core::{num::NonZeroU64, ptr};
-use sc::nr::{CLONE, EXIT};
+use sc::nr::{CLONE, EXIT, MUNMAP};
 
 mod epoll;
 mod ptrace;
@@ -73,9 +75,64 @@ impl Sys {
         Ok(e_raw(syscall!(IOCTL, fd, request, out))? as c_int)
     }
 
-    // fn times(out: *mut tms) -> clock_t {
-    //     unsafe { syscall!(TIMES, out) as clock_t }
-    // }
+    pub fn eventfd(initval: c_uint, flags: c_int) -> Result<c_int> {
+        Ok(e_raw(unsafe { syscall!(EVENTFD2, initval, flags) })? as c_int)
+    }
+
+    pub fn timerfd_create(clockid: clockid_t, flags: c_int) -> Result<c_int> {
+        Ok(e_raw(unsafe { syscall!(TIMERFD_CREATE, clockid, flags) })? as c_int)
+    }
+
+    pub unsafe fn timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new_value: *const itimerspec,
+        old_value: *mut itimerspec,
+    ) -> Result<()> {
+        e_raw(unsafe { syscall!(TIMERFD_SETTIME, fd, flags, new_value, old_value) }).map(|_| ())
+    }
+
+    pub unsafe fn timerfd_gettime(fd: c_int, curr_value: *mut itimerspec) -> Result<()> {
+        e_raw(unsafe { syscall!(TIMERFD_GETTIME, fd, curr_value) }).map(|_| ())
+    }
+
+    pub unsafe fn signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> Result<c_int> {
+        Ok(
+            e_raw(unsafe {
+                syscall!(SIGNALFD4, fd, mask, core::mem::size_of::<sigset_t>(), flags)
+            })? as c_int,
+        )
+    }
+
+    pub fn memfd_create(name: CStr, flags: c_uint) -> Result<c_int> {
+        Ok(e_raw(unsafe { syscall!(MEMFD_CREATE, name.as_ptr(), flags) })? as c_int)
+    }
+
+    pub unsafe fn prctl(
+        option: c_int,
+        arg2: c_ulong,
+        arg3: c_ulong,
+        arg4: c_ulong,
+        arg5: c_ulong,
+    ) -> Result<c_int> {
+        Ok(e_raw(unsafe { syscall!(PRCTL, option, arg2, arg3, arg4, arg5) })? as c_int)
+    }
+
+    pub unsafe fn sched_getaffinity(
+        pid: pid_t,
+        cpusetsize: size_t,
+        mask: *mut c_void,
+    ) -> Result<usize> {
+        e_raw(unsafe { syscall!(SCHED_GETAFFINITY, pid, cpusetsize, mask) })
+    }
+
+    pub unsafe fn sched_setaffinity(
+        pid: pid_t,
+        cpusetsize: size_t,
+        mask: *const c_void,
+    ) -> Result<()> {
+        e_raw(unsafe { syscall!(SCHED_SETAFFINITY, pid, cpusetsize, mask) }).map(|_| ())
+    }
 }
 
 impl Pal for Sys {
@@ -133,6 +190,12 @@ impl Pal for Sys {
     }
 
     fn dup2(fildes: c_int, fildes2: c_int) -> Result<c_int> {
+        if fildes == fildes2 {
+            // Linux `dup3` fails with EINVAL when oldfd == newfd, whereas POSIX
+            // `dup2` validates oldfd and returns it unchanged.
+            Self::fcntl(fildes, F_GETFD, 0)?;
+            return Ok(fildes);
+        }
         e_raw(unsafe { syscall!(DUP3, fildes, fildes2, 0) }).map(|f| f as c_int)
     }
 
@@ -160,13 +223,60 @@ impl Pal for Sys {
 
     fn exit(status: c_int) -> ! {
         unsafe {
+            syscall!(EXIT_GROUP, status);
             syscall!(EXIT, status);
         }
         unreachable!();
     }
-    unsafe fn exit_thread(_stack_base: *mut (), _stack_size: usize) -> ! {
-        // TODO
-        Self::exit(0)
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn exit_thread(stack_base: *mut (), stack_size: usize) -> ! {
+        if !stack_base.is_null() && stack_size != 0 {
+            // Unmap the detached thread's stack and exit the thread without
+            // touching stack memory between `munmap` and `exit`.
+            unsafe {
+                asm!(
+                    "syscall",
+                    "mov rax, {sys_exit}",
+                    "xor rdi, rdi",
+                    "syscall",
+                    "ud2",
+                    sys_exit = const EXIT,
+                    in("rax") MUNMAP,
+                    in("rdi") stack_base,
+                    in("rsi") stack_size,
+                    options(noreturn),
+                );
+            }
+        }
+        unsafe {
+            syscall!(EXIT, 0);
+        }
+        unreachable!()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn exit_thread(stack_base: *mut (), stack_size: usize) -> ! {
+        if !stack_base.is_null() && stack_size != 0 {
+            unsafe {
+                asm!(
+                    "svc 0",
+                    "mov x8, {sys_exit}",
+                    "mov x0, #0",
+                    "svc 0",
+                    "brk #0",
+                    sys_exit = const EXIT,
+                    in("x8") MUNMAP,
+                    in("x0") stack_base,
+                    in("x1") stack_size,
+                    options(noreturn),
+                );
+            }
+        }
+        unsafe {
+            syscall!(EXIT, 0);
+        }
+        unreachable!()
     }
 
     fn fchdir(fildes: c_int) -> Result<()> {
@@ -854,7 +964,6 @@ impl Pal for Sys {
         e_raw(unsafe { sc::syscall5(sc::nr::GETPID, !0, !0, !0, !0, !0) }).is_ok()
     }
 
-    #[expect(unused_variables, reason = "function not yet implemented")]
     unsafe fn spawn(
         program: CStr,
         fac: Option<&crate::header::spawn::posix_spawn_file_actions_t>,
@@ -862,6 +971,143 @@ impl Pal for Sys {
         argv: crate::iter::NulTerminated<*mut c_char>,
         envp: Option<crate::iter::NulTerminated<*mut c_char>>,
     ) -> Result<pid_t> {
-        Err(Errno(ENOSYS))
+        use super::PalSignal;
+
+        let mut pipe_fds = [-1 as c_int; 2];
+        Self::pipe2(Out::from_mut(&mut pipe_fds), O_CLOEXEC)?;
+        let [read_fd, write_fd] = pipe_fds;
+
+        let pid = match unsafe { Self::fork() } {
+            Ok(pid) => pid,
+            Err(err) => {
+                let _ = Self::close(read_fd);
+                let _ = Self::close(write_fd);
+                return Err(err);
+            }
+        };
+
+        if pid == 0 {
+            let _ = Self::close(read_fd);
+            // Move the CLOEXEC error-reporting pipe to a high fd so low-fd
+            // file actions (e.g. open/dup2 onto 3/4) cannot overwrite it.
+            let mut err_fd = write_fd;
+            if let Ok(high_fd) = Self::fcntl(write_fd, F_DUPFD_CLOEXEC, 64) {
+                let _ = Self::close(write_fd);
+                err_fd = high_fd;
+            }
+            let fail = |fd: c_int, err: Errno| -> ! {
+                let bytes = err.0.to_ne_bytes();
+                let _ = Self::write(fd, &bytes);
+                let _ = Self::close(fd);
+                Self::exit(127);
+            };
+
+            if let Some(attr) = fat {
+                let flags = attr.flags;
+                if flags == SpawnFlags::POSIX_SPAWN_SETPGROUP.bits()
+                    && let Err(e) = Self::setpgid(0, attr.pgroup)
+                {
+                    fail(err_fd, e);
+                }
+                if flags == SpawnFlags::POSIX_SPAWN_SETSID.bits()
+                    && let Err(e) = Self::setsid()
+                {
+                    let _ = e;
+                }
+                if flags == SpawnFlags::POSIX_SPAWN_SETSIGMASK.bits()
+                    && let Err(e) = Self::sigprocmask(SIG_SETMASK, Some(&attr.sigmask), None)
+                {
+                    fail(err_fd, e);
+                }
+                if flags == SpawnFlags::POSIX_SPAWN_SETSIGDEF.bits() {
+                    let mut dfl: sigaction = unsafe { core::mem::zeroed() };
+                    dfl.sa_handler = unsafe { core::mem::transmute(SIG_DFL) };
+                    for sig in 1..64 {
+                        if (attr.sigdefault & (1u64 << (sig - 1))) != 0 {
+                            let _ = Self::sigaction(sig, Some(&dfl), None);
+                        }
+                    }
+                }
+            }
+
+            if let Some(actions) = fac {
+                for action in actions {
+                    let target_fd = match &action {
+                        Action::Open { fd, .. } | Action::Close(fd) | Action::Dup2(_, fd) => {
+                            Some(*fd)
+                        }
+                        Action::Chdir(_) | Action::FChdir(_) => None,
+                    };
+                    if target_fd == Some(err_fd)
+                        && let Ok(moved) = Self::fcntl(err_fd, F_DUPFD_CLOEXEC, (err_fd + 1) as _)
+                    {
+                        let _ = Self::close(err_fd);
+                        err_fd = moved;
+                    }
+                    let step: Result<()> = match action {
+                        Action::Open {
+                            fd,
+                            path,
+                            flag,
+                            mode,
+                        } => {
+                            let cpath = CStr::from_bytes_with_nul(path.as_bytes_with_nul())
+                                .map_err(|_| Errno(EINVAL));
+                            match cpath.and_then(|p| Self::open(p, flag, mode)) {
+                                Ok(new_fd) => {
+                                    if new_fd != fd {
+                                        let r = Self::dup2(new_fd, fd).map(|_| ());
+                                        let _ = Self::close(new_fd);
+                                        r
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Action::Close(fd) => Self::close(fd),
+                        Action::Chdir(path) => CStr::from_bytes_with_nul(path.as_bytes_with_nul())
+                            .map_err(|_| Errno(EINVAL))
+                            .and_then(Self::chdir),
+                        Action::FChdir(fd) => Self::fchdir(fd),
+                        Action::Dup2(old_fd, new_fd) => Self::dup2(old_fd, new_fd).map(|_| ()),
+                    };
+                    if let Err(e) = step {
+                        fail(err_fd, e);
+                    }
+                }
+            }
+
+            let argv_ptr = argv.as_ptr();
+            let envp_ptr = envp.map_or_else(
+                || unsafe { crate::platform::environ.cast_const() },
+                |e| e.as_ptr(),
+            );
+            if let Err(e) = unsafe { Self::execve(program, argv_ptr, envp_ptr) } {
+                fail(err_fd, e);
+            }
+            Self::exit(127);
+        }
+
+        let _ = Self::close(write_fd);
+        let mut err_buf = [0u8; core::mem::size_of::<c_int>()];
+        let mut got = 0usize;
+        while got < err_buf.len() {
+            match Self::read(read_fd, &mut err_buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => break,
+            }
+        }
+        let _ = Self::close(read_fd);
+
+        if got == err_buf.len() {
+            let child_errno = c_int::from_ne_bytes(err_buf);
+            let _ = Self::waitpid(pid, None, 0);
+            return Err(Errno(child_errno));
+        }
+
+        Ok(pid)
     }
 }

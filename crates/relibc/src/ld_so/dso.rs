@@ -383,6 +383,12 @@ pub struct DSO {
     /// Ferric Oxide: the load bias and path recorded with the kernel (sys_proc), so that
     /// unloading the library takes its record away again.
     recorded_image: Option<(usize, String)>,
+
+    /// NUL-terminated object name for `dl_iterate_phdr`.
+    pub c_name: Vec<u8>,
+
+    /// Program headers copied from the ELF image for `dl_iterate_phdr`.
+    pub phdrs: Vec<ProgramHeader>,
 }
 
 impl DSO {
@@ -430,6 +436,8 @@ impl DSO {
                 is_ready: AtomicBool::new(false),
                 is_me: true,
                 recorded_image: None,
+                c_name: b"libc.so.6\0".to_vec(),
+                phdrs: phdrs.to_vec(),
             },
             tcb_master,
         )
@@ -478,6 +486,14 @@ impl DSO {
         #[cfg(not(target_os = "redox"))]
         let recorded_image = None;
 
+        let phdrs = elf.segments.to_vec();
+        let mut c_name = if id == 1 {
+            Vec::with_capacity(1)
+        } else {
+            path.as_bytes().to_vec()
+        };
+        c_name.push(0);
+
         let dso = DSO {
             name,
             id,
@@ -500,9 +516,11 @@ impl DSO {
             is_ready: AtomicBool::new(false),
             is_me: false,
             recorded_image,
+            c_name,
+            phdrs: phdrs.clone(),
         };
 
-        Ok((dso, tcb_master, elf.segments.to_vec()))
+        Ok((dso, tcb_master, phdrs))
     }
 
     #[inline]

@@ -10,6 +10,49 @@ pub trait PalSocket: Pal {
     /// Platform implementation of [`accept()`](crate::header::sys_socket::accept) from [`sys/socket.h`](crate::header::sys_socket).
     fn accept(socket: c_int, address_dst: Option<&mut [u8]>) -> Result<(c_int, socklen_t)>;
 
+    /// Platform implementation of [`accept4()`](crate::header::sys_socket::accept4) from [`sys/socket.h`](crate::header::sys_socket).
+    fn accept4(
+        socket: c_int,
+        address_dst: Option<&mut [u8]>,
+        flags: c_int,
+    ) -> Result<(c_int, socklen_t)> {
+        use crate::{
+            error::Errno,
+            header::{
+                errno::EINVAL,
+                fcntl::{F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, O_NONBLOCK},
+                sys_socket::constants::{SOCK_CLOEXEC, SOCK_NONBLOCK},
+            },
+        };
+        if (flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0 {
+            return Err(Errno(EINVAL));
+        }
+        let (fd, len) = Self::accept(socket, address_dst)?;
+        if (flags & SOCK_CLOEXEC) != 0
+            && let Err(e) = Self::fcntl(fd, F_SETFD, u64::try_from(FD_CLOEXEC).unwrap_or(0))
+        {
+            let _ = Self::close(fd);
+            return Err(e);
+        }
+        if (flags & SOCK_NONBLOCK) != 0 {
+            match Self::fcntl(fd, F_GETFL, 0) {
+                Ok(fl) => {
+                    if let Err(e) =
+                        Self::fcntl(fd, F_SETFL, u64::try_from(fl | O_NONBLOCK).unwrap_or(0))
+                    {
+                        let _ = Self::close(fd);
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    let _ = Self::close(fd);
+                    return Err(e);
+                }
+            }
+        }
+        Ok((fd, len))
+    }
+
     /// Platform implementation of [`bind()`](crate::header::sys_socket::bind) from [`sys/socket.h`](crate::header::sys_socket).
     fn bind(socket: c_int, address_raw: &[u8]) -> Result<()>;
 
