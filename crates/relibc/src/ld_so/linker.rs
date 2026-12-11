@@ -346,20 +346,50 @@ impl Linker {
     ///
     /// Returns detached `Arc<DSO>` handles for the caller to drop **after**
     /// releasing the linker mutex so library destructors (`DSO::drop`) can
-    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking.
+    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking. When the
+    /// returned `Vec` is non-empty, the caller must drop it outside the mutex
+    /// and call [`Self::drain_deferred_unloads`] in a loop until empty so
+    /// dependencies previously retained by the dropped objects' local scopes
+    /// are also unloaded.
     #[must_use]
     pub fn end_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
         self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
+        self.drain_deferred_unloads()
+    }
+
+    /// Drains any pending deferred unloads whose reference count has reached 1
+    /// (held only by `self.objects`), detaching them to be dropped outside the
+    /// linker mutex.
+    ///
+    /// If at least one object is detached, any remaining pending IDs (plus any
+    /// dependencies queued by the detached objects) are kept for the next pass
+    /// after the caller drops the returned batch outside the mutex. If no
+    /// object can be detached and `phdr_iter_depth == 0`, remaining IDs still
+    /// hold live external handles and are cleared.
+    #[must_use]
+    pub fn drain_deferred_unloads(&mut self) -> Vec<Arc<DSO>> {
         let mut to_drop = Vec::new();
-        if self.phdr_iter_depth == 0 {
-            let pending = core::mem::take(&mut self.deferred_unloads);
-            for id in pending {
-                if let Some(dso) = self.objects.get(&id)
-                    && dso.dlopened
-                    && Arc::strong_count(dso) == 1
-                {
+        if self.phdr_iter_depth > 0 {
+            return to_drop;
+        }
+        let pending = core::mem::take(&mut self.deferred_unloads);
+        let mut still_referenced = Vec::new();
+        for id in pending {
+            if let Some(dso) = self.objects.get(&id)
+                && dso.dlopened
+            {
+                if Arc::strong_count(dso) == 1 {
                     let obj = Arc::clone(dso);
                     self.detach_unloaded(obj, &mut to_drop);
+                } else if !still_referenced.contains(&id) {
+                    still_referenced.push(id);
+                }
+            }
+        }
+        if !to_drop.is_empty() {
+            for id in still_referenced {
+                if !self.deferred_unloads.contains(&id) {
+                    self.deferred_unloads.push(id);
                 }
             }
         }
@@ -514,10 +544,18 @@ impl Linker {
 
             let _ = self.objects.remove(&obj.id).unwrap();
             for dep in obj.dependencies() {
-                if let Some(name) = self.name_to_object_id_map.get(*dep)
-                    && let Some(object_name) = self.objects.get(name)
+                if let Some(&dep_id) = self.name_to_object_id_map.get(*dep)
+                    && let Some(dep_obj) = self.objects.get(&dep_id)
                 {
-                    self.detach_unloaded(object_name.clone(), to_drop);
+                    if Arc::strong_count(dep_obj) == 1 {
+                        let dep_clone = Arc::clone(dep_obj);
+                        self.detach_unloaded(dep_clone, to_drop);
+                    } else if dep_obj.dlopened && !self.deferred_unloads.contains(&dep_id) {
+                        // `obj` (queued in `to_drop` below) may hold a strong
+                        // reference to `dep_obj` in its local `Scope`; recheck
+                        // `dep_id` once `to_drop` is dropped outside the mutex.
+                        self.deferred_unloads.push(dep_id);
+                    }
                 }
             }
             self.name_to_object_id_map.remove(&obj.name);

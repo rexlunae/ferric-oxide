@@ -56,10 +56,14 @@ extern "C" fn phdr_iter_cleanup(arg: *mut c_void) {
     // Release all snapshot DSO references before re-acquiring the linker lock
     // so deferred `dlclose` unloads observe true reference counts.
     state.objects.clear();
-    let to_drop = unsafe { (*state.linker_ptr).lock().end_phdr_iter() };
+    let mut to_drop = unsafe { (*state.linker_ptr).lock().end_phdr_iter() };
     // Drop detached DSOs outside the linker mutex so library destructors can
-    // safely invoke `dlsym`/`dlopen`/`dlclose` without deadlocking.
-    drop(to_drop);
+    // safely invoke `dlsym`/`dlopen`/`dlclose` without deadlocking, then
+    // re-check deferred dependencies whose local-scope references just dropped.
+    while !to_drop.is_empty() {
+        drop(to_drop);
+        to_drop = unsafe { (*state.linker_ptr).lock().drain_deferred_unloads() };
+    }
 }
 
 /// Walks all loaded ELF shared objects (or the main static executable via
