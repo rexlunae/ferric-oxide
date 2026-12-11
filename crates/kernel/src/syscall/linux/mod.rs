@@ -7,7 +7,12 @@
 //!
 //! Unimplemented syscalls always return `-ENOSYS` and never fake success.
 
+mod exec;
 mod fs;
+mod proc;
+mod signal;
+
+pub use signal::{deliver_pending_signal, queue_signal_from_procmgr};
 
 use alloc::{sync::Arc, vec};
 use core::mem::size_of;
@@ -195,31 +200,73 @@ fn dispatch_inner(
         LinuxSyscall::Nanosleep => linux_nanosleep(a0, a1, token),
         LinuxSyscall::SchedYield => sched_yield(token).map(|()| 0).map_err(map_err),
         LinuxSyscall::Getpid => Ok(context::current().read(token.token()).pid),
+        LinuxSyscall::Getppid => proc::linux_getppid(token),
         LinuxSyscall::Gettid => {
             let ctx = context::current();
             let guard = ctx.read(token.token());
-            Ok(if guard.pid != 0 {
+            Ok(if guard.linux.tid != 0 {
+                guard.linux.tid
+            } else if guard.pid != 0 {
                 guard.pid
             } else {
                 guard.debug_id as usize
             })
         }
+        LinuxSyscall::Getpgid => proc::linux_getpgid(a0 as i32, token),
+        LinuxSyscall::Getpgrp => proc::linux_getpgrp(token),
+        LinuxSyscall::Setpgid => proc::linux_setpgid(a0 as i32, a1 as i32, token),
+        LinuxSyscall::Getsid => proc::linux_getsid(a0 as i32, token),
+        LinuxSyscall::Setsid => proc::linux_setsid(token),
         LinuxSyscall::Getuid | LinuxSyscall::Geteuid => {
             Ok(context::current().read(token.token()).euid as usize)
         }
         LinuxSyscall::Getgid | LinuxSyscall::Getegid => {
             Ok(context::current().read(token.token()).egid as usize)
         }
+        LinuxSyscall::Getresuid => proc::linux_getresuid(a0, a1, a2, token),
+        LinuxSyscall::Getresgid => proc::linux_getresgid(a0, a1, a2, token),
         LinuxSyscall::SetTidAddress => {
             let ctx = context::current();
             let mut guard = ctx.write(token.token());
             guard.linux.clear_child_tid = a0;
-            Ok(if guard.pid != 0 {
+            Ok(if guard.linux.tid != 0 {
+                guard.linux.tid
+            } else if guard.pid != 0 {
                 guard.pid
             } else {
                 guard.debug_id as usize
             })
         }
+        LinuxSyscall::Clone => {
+            // `x86_64` passes `(flags, stack, ptid, ctid, tls)`; `aarch64`
+            // swaps the last two arguments to `(flags, stack, ptid, tls, ctid)`.
+            let (ctid, tls) = match arch {
+                Arch::X86_64 => (a3, a4),
+                Arch::Aarch64 => (a4, a3),
+            };
+            proc::linux_clone(a0 as u64, a1, a2, ctid, tls, token)
+        }
+        LinuxSyscall::Clone3 => proc::linux_clone3(a0, a1, token),
+        LinuxSyscall::Fork => proc::linux_fork(token),
+        LinuxSyscall::Vfork => proc::linux_vfork(token),
+        LinuxSyscall::Execve => exec::linux_execve(arch, a0, a1, a2, token),
+        LinuxSyscall::Wait4 => proc::linux_wait4(a0 as i32, a1, a2 as u32, a3, token),
+        LinuxSyscall::Waitid => proc::linux_waitid(a0, a1 as u32, a2, a3 as u32, a4, token),
+        LinuxSyscall::Kill => signal::linux_kill(a0 as i32, a1 as i32, token),
+        LinuxSyscall::Tgkill => signal::linux_tgkill(a0 as i32, a1 as i32, a2 as i32, token),
+        LinuxSyscall::Tkill => signal::linux_tkill(a0 as i32, a1 as i32, token),
+        LinuxSyscall::RtSigaction => signal::linux_rt_sigaction(a0, a1, a2, a3, token),
+        LinuxSyscall::RtSigprocmask => signal::linux_rt_sigprocmask(a0, a1, a2, a3, token),
+        LinuxSyscall::RtSigpending => signal::linux_rt_sigpending(a0, a1, token),
+        LinuxSyscall::Sigaltstack => signal::linux_sigaltstack(a0, a1, token),
+        LinuxSyscall::RtSigreturn => signal::linux_rt_sigreturn(token),
+        LinuxSyscall::Prlimit64 => proc::linux_prlimit64(a0 as i32, a1, a2, a3, token),
+        LinuxSyscall::Getrlimit => proc::linux_getrlimit(a0, a1, token),
+        LinuxSyscall::Setrlimit => proc::linux_setrlimit(a0, a1, token),
+        LinuxSyscall::Prctl => proc::linux_prctl(a0, a1, a2, a3, a4, token),
+        LinuxSyscall::Ioctl => proc::linux_ioctl(lower_fd(a0)?, a1, a2, token),
+        LinuxSyscall::SetRobustList => proc::linux_set_robust_list(a0, a1, token),
+        LinuxSyscall::GetRobustList => proc::linux_get_robust_list(a0 as i32, a1, a2, token),
         LinuxSyscall::Umask => {
             let ctx = context::current();
             let mut guard = ctx.write(token.token());
@@ -234,10 +281,17 @@ fn dispatch_inner(
             Ok(0)
         }
         LinuxSyscall::Getrandom => linux_getrandom(a0, a1, a2),
-        LinuxSyscall::Exit | LinuxSyscall::ExitGroup => {
-            // Record the low 8-bit Linux exit status for L2 procmgr reaping;
-            // exit_this_context performs clear_child_tid cleanup before teardown.
+        LinuxSyscall::Exit => {
+            // Single-thread exit: record status and exit only this context.
             context::current().write(token.token()).linux.exit_status = Some((a0 as i32) & 0xff);
+            exit_this_context(None, token);
+        }
+        LinuxSyscall::ExitGroup => {
+            // Process-group exit: record status, ask procmgr to terminate all
+            // sibling threads with this status, then exit this context.
+            let code = (a0 as i32) & 0xff;
+            context::current().write(token.token()).linux.exit_status = Some(code);
+            proc::terminate_process_group(code as u16, token);
             exit_this_context(None, token);
         }
         _ => Err(LinuxErrno::ENOSYS),
@@ -895,69 +949,15 @@ fn linux_mmap(
 }
 
 fn linux_brk(new_brk: usize, token: &mut CleanLockToken) -> LinuxResult {
-    let (mut base, mut current) = {
-        let ctx = context::current();
-        let guard = ctx.read(token.token());
-        (guard.linux.brk_base, guard.linux.brk_current)
-    };
-
-    if base == 0 {
-        let addrspace = AddrSpace::current().map_err(map_err)?;
-        let map = Map {
-            offset: 0,
-            size: PAGE_SIZE,
-            flags: MapFlags::MAP_PRIVATE | MapFlags::PROT_READ | MapFlags::PROT_WRITE,
-            address: 0,
-        };
-        let mapped =
-            MemoryScheme::fmap_anonymous(&addrspace, &map, false, MemoryType::Writeback, token)
-                .map_err(map_err)?;
-        let end = mapped.checked_add(PAGE_SIZE).ok_or(LinuxErrno::ENOMEM)?;
-        base = mapped;
-        current = end;
-        let ctx = context::current();
-        let mut guard = ctx.write(token.token());
-        guard.linux.brk_base = base;
-        guard.linux.brk_current = current;
+    let addrspace = AddrSpace::current().map_err(map_err)?;
+    let seed = context::current().read(token.token()).linux.initial_brk;
+    let (result_brk, notify_opt) = addrspace
+        .linux_brk_update(new_brk, seed, token)
+        .map_err(map_err)?;
+    if let Some(notify) = notify_opt {
+        crate::context::memory::handle_notify_files(notify, token);
     }
-
-    if new_brk == 0 || new_brk < base {
-        return Ok(current);
-    }
-
-    let Some(old_page_end) = align_up_page(current) else {
-        return Ok(current);
-    };
-    let Some(new_page_end) = align_up_page(new_brk) else {
-        return Ok(current);
-    };
-
-    if new_page_end > old_page_end {
-        let delta = new_page_end.saturating_sub(old_page_end);
-        let Ok(addrspace) = AddrSpace::current() else {
-            return Ok(current);
-        };
-        let map = Map {
-            offset: 0,
-            size: delta,
-            flags: MapFlags::MAP_PRIVATE
-                | MapFlags::MAP_FIXED_NOREPLACE
-                | MapFlags::PROT_READ
-                | MapFlags::PROT_WRITE,
-            address: old_page_end,
-        };
-        if MemoryScheme::fmap_anonymous(&addrspace, &map, false, MemoryType::Writeback, token)
-            .is_err()
-        {
-            return Ok(current);
-        }
-    } else if new_page_end < old_page_end {
-        let delta = old_page_end.saturating_sub(new_page_end);
-        let _ = funmap(new_page_end, delta, token);
-    }
-
-    context::current().write(token.token()).linux.brk_current = new_brk;
-    Ok(new_brk)
+    Ok(result_brk)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1174,4 +1174,5 @@ pub(crate) fn clear_child_tid_if_set(token: &mut CleanLockToken) {
     {
         let _ = futex(tid_addr, FUTEX_WAKE, 1, 0, 0, token);
     }
+    proc::wake_vfork_parent_if_set(token);
 }

@@ -20,6 +20,17 @@ pub fn signal_handler(token: &mut CleanLockToken) {
         crate::syscall::process::exit_this_context(None, token);
     }
 
+    #[cfg(feature = "linux_abi")]
+    if context.abi == ferric_linux_abi::Abi::Linux {
+        if crate::percpu::PercpuBlock::current().inside_syscall.get() {
+            return;
+        }
+        drop(context);
+        drop(context_lock);
+        crate::syscall::linux::deliver_pending_signal(token);
+        return;
+    }
+
     // ARM64 uses x0 both for the syscall result and for the value saved by
     // signal entry. Selecting a handler before the result is published would
     // save the syscall's argument instead. The EL0 SVC exit delivers it after

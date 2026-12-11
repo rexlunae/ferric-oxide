@@ -543,17 +543,36 @@ impl UserInner {
         })
     }
 
-    /// Maps a zeroed kernel-owned `BorrowedHtBuf` page (`len <= PAGE_SIZE`)
-    /// read-write into the scheme daemon's address space so kernel callers
-    /// (such as the Linux ABI translator) can invoke scheme operations and
-    /// copy the daemon's reply into kernel memory without touching user pages.
+    /// Maps a kernel-owned `BorrowedHtBuf` page (`len <= PAGE_SIZE`)
+    /// read-write into the scheme daemon's address space, optionally seeded
+    /// with `init` bytes, so kernel callers (such as the Linux ABI translator)
+    /// can invoke scheme operations without touching user pages.
     #[cfg(feature = "linux_abi")]
-    fn capture_kernel_wo(
+    fn capture_kernel_rw(
         &self,
         len: usize,
+        init: Option<&[u8]>,
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
-        if len == 0 || len > PAGE_SIZE {
+        if len == 0 {
+            return Ok(CaptureGuard {
+                destroyed: false,
+                base: DANGLING,
+                len: 0,
+                head: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                tail: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                span: PageSpan::empty(),
+                middle: Bounce::none(),
+                addrsp: None,
+            });
+        }
+        if len > PAGE_SIZE {
             return Err(Error::new(EINVAL));
         }
         let dst_addr_space = {
@@ -569,6 +588,12 @@ impl UserInner {
         let tail_frame = tail.frame();
         if let Some(slice) = tail.buf_mut().get_mut(..len) {
             slice.fill(0);
+            if let Some(src) = init {
+                let copy_len = src.len().min(len);
+                if let (Some(d), Some(s)) = (slice.get_mut(..copy_len), src.get(..copy_len)) {
+                    d.copy_from_slice(s);
+                }
+            }
         }
 
         let is_pinned = true;
@@ -615,6 +640,18 @@ impl UserInner {
             middle: Bounce::none(),
             addrsp: Some(dst_addr_space),
         })
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn capture_kernel_wo(
+        &self,
+        len: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<CaptureGuard<false, false>> {
+        if len == 0 {
+            return Err(Error::new(EINVAL));
+        }
+        self.capture_kernel_rw(len, None, token)
     }
 
     // TODO: Use an address space Arc over a context Arc. While contexts which share address spaces
@@ -2648,6 +2685,106 @@ impl KernelScheme for UserScheme {
         )?;
         res.into_regular()?;
         Ok(())
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn dup_kernel(
+        &self,
+        file: usize,
+        buf: &[u8],
+        ctx: CallerCtx,
+        token: &mut CleanLockToken,
+    ) -> Result<OpenResult> {
+        let inner = self.inner.clone();
+        let mut address = inner.copy_and_capture_tail(buf, token)?;
+        let result = inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Dup,
+            [file, address.base(), address.len()],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        address.release(token)?;
+        match result? {
+            Response::Regular(res, fl, _) => Ok({
+                let fd = res?;
+                OpenResult::SchemeLocal(
+                    fd,
+                    InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
+                )
+            }),
+            Response::Fd(desc) => Ok(OpenResult::External(desc)),
+            Response::MultipleFds(_) => Err(Error::new(EIO)),
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn call_kernel(
+        &self,
+        id: usize,
+        buf: &mut [u8],
+        flags: CallFlags,
+        metadata: &[u64],
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let len = buf.len();
+        if len > PAGE_SIZE {
+            return Err(Error::new(EINVAL));
+        }
+        let init = if !buf.is_empty() && flags.contains(CallFlags::WRITE) {
+            Some(&*buf)
+        } else {
+            None
+        };
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_rw(len, init, token)?;
+        let tag = match self.inner.next_id(token) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = address.release(token);
+                return Err(err);
+            }
+        };
+        let sqe = Sqe {
+            opcode: Opcode::Call as u8,
+            sqe_flags: SqeFlags::empty(),
+            _rsvd: 0,
+            tag,
+            caller: ctx.pid as u64,
+            args: [
+                id as u64,
+                address.base() as u64,
+                address.len() as u64,
+                *metadata.first().unwrap_or(&0),
+                *metadata.get(1).unwrap_or(&0),
+                *metadata.get(2).unwrap_or(&0),
+            ],
+        };
+        let allow_direct_switch =
+            flags.contains(CallFlags::ALLOW_DIRECT_SWITCH) || DEF_ALLOW_DIRECT_SWITCH;
+        let call_res = self.inner.call_inner(
+            Vec::new(),
+            sqe,
+            address.span(),
+            token,
+            allow_direct_switch,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(ret) => {
+                if !buf.is_empty() && flags.contains(CallFlags::READ) {
+                    address.release_copy_to(buf, len, token)?;
+                } else {
+                    address.release(token)?;
+                }
+                Ok(ret)
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
     }
 }
 

@@ -516,7 +516,7 @@ fn resolve_dir_components(
 
 /// Resolves and opens `(dirfd, raw_path)` with the given Redox open flags,
 /// following cross-scheme symlinks up to `SYMLOOP_MAX`.
-fn open_linux_description(
+pub(super) fn open_linux_description(
     dirfd_raw: i32,
     raw_path: &str,
     redox_flags: usize,

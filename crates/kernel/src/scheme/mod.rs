@@ -957,6 +957,35 @@ pub trait KernelScheme: Send + Sync + 'static {
         Err(Error::new(EINVAL))
     }
 
+    /// Duplicates a scheme handle with a kernel-owned sub-path buffer (used
+    /// by Linux `fork`/`clone` to request `fork`/`thread-0`/`new-thread` from
+    /// `procmgr`).
+    #[cfg(feature = "linux_abi")]
+    fn dup_kernel(
+        &self,
+        _old_id: usize,
+        _buf: &[u8],
+        _caller: CallerCtx,
+        _token: &mut CleanLockToken,
+    ) -> Result<OpenResult> {
+        Err(Error::new(EOPNOTSUPP))
+    }
+
+    /// Invokes a scheme `Call` RPC with a kernel-owned payload buffer
+    /// (`<= PAGE_SIZE`), used by Linux process/group/session/wait/rlimit
+    /// syscalls talking to `procmgr` via `proc_fd`.
+    #[cfg(feature = "linux_abi")]
+    fn call_kernel(
+        &self,
+        _id: usize,
+        _buf: &mut [u8],
+        _flags: CallFlags,
+        _metadata: &[u64],
+        _token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Err(Error::new(EOPNOTSUPP))
+    }
+
     fn translate_std_fs_call(
         &self,
         fds: &[usize],

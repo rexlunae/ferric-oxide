@@ -174,6 +174,22 @@ struct Handle {
     context: Arc<ContextLock>,
     kind: ContextHandle,
 }
+/// Extracts the underlying `Context` from a kernel `proc:` scheme handle
+/// number (`ContextHandle::OpenViaDup`), used by Linux `fork`/`clone` after
+/// requesting a managed child process or thread from `procmgr`.
+#[cfg(feature = "linux_abi")]
+pub fn context_from_handle(
+    number: usize,
+    token: &mut CleanLockToken,
+) -> Option<Arc<crate::context::ContextLock>> {
+    let handles = HANDLES.read(token.token());
+    let handle = handles.get(&number)?;
+    match &handle.kind {
+        ContextHandle::OpenViaDup => Some(Arc::clone(&handle.context)),
+        _ => None,
+    }
+}
+
 pub struct ProcScheme;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -463,6 +479,8 @@ impl KernelScheme for ProcScheme {
                     },
             } => {
                 let old_ctx = try_stop_context(context, token, |context, token| {
+                    #[cfg_attr(not(feature = "linux_abi"), expect(unused_mut))]
+                    let mut token = token;
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
                     regs.set_instr_pointer(new_ip);
                     regs.set_stack_pointer(new_sp);
@@ -476,7 +494,13 @@ impl KernelScheme for ProcScheme {
                     #[cfg(feature = "linux_abi")]
                     if let Some(exec) = context.linux.pending_exec.take() {
                         context.abi = exec.abi;
+                        let init_brk = exec.initial_brk;
                         context.linux = crate::context::LinuxContextState::from_exec(*exec);
+                        if init_brk != 0 {
+                            let mut new_guard = new.acquire_write(token.token());
+                            new_guard.linux_brk_base = init_brk;
+                            new_guard.linux_brk_current = init_brk;
+                        }
                     }
 
                     Ok(context.set_addr_space(Some(new), token))
@@ -1343,6 +1367,7 @@ impl ContextHandle {
                     umask: cfg.umask & 0o777,
                     ns_fd: to_fh(cfg.ns_fd)?,
                     cwd_fd: to_fh(cfg.cwd_fd)?,
+                    proc_fd: to_fh(cfg.proc_fd)?,
                     cwd_path,
                 };
                 let mut ctx = context.write(token.token());
@@ -1367,6 +1392,29 @@ impl ContextHandle {
 
                 let user_data = args.next().ok_or(Error::new(EINVAL))??;
 
+                // Privileged procmgr verb (`0x4c49_4e58`, "LINX") delivering a
+                // signal (`args[1] = signum | (thread_directed << 8) | (sender_pid << 9)`)
+                // into a Linux context or its thread-group signal queue for
+                // process-group and cross-ABI kills.
+                #[cfg(feature = "linux_abi")]
+                if user_data == 0x4c49_4e58 {
+                    if !privileged {
+                        return Err(Error::new(EPERM));
+                    }
+                    let packed = args.next().ok_or(Error::new(EINVAL))??;
+                    let signum = (packed & 0xff) as u32;
+                    let thread_directed = ((packed >> 8) & 1) != 0;
+                    let sender_pid = (packed >> 9) as i32;
+                    crate::syscall::linux::queue_signal_from_procmgr(
+                        &context,
+                        signum,
+                        sender_pid,
+                        thread_directed,
+                        token,
+                    )?;
+                    return Ok(size_of::<usize>() * 2);
+                }
+
                 let context_verb =
                     ContextVerb::try_from_raw(user_data).ok_or(Error::new(EINVAL))?;
 
@@ -1382,7 +1430,7 @@ impl ContextHandle {
                             Status::Dead { .. } => return Err(Error::new(EOWNERDEAD)),
                             Status::HardBlocked {
                                 reason: HardBlockedReason::AwaitingMmap { .. },
-                            } => todo!(),
+                            } => return Err(Error::new(EAGAIN)),
                             _ => (),
                         }
                         guard.status = Status::HardBlocked {
@@ -1641,9 +1689,15 @@ impl ContextHandle {
             #[cfg(feature = "linux_abi")]
             ContextHandle::Abi => {
                 let ctx = context.read(token.token());
+                let (exit_status, exit_signal) = match ctx.linux.exit_status {
+                    Some(raw) if raw >= 0x100 => (None, Some(((raw >> 8) & 0x7f) as u8)),
+                    Some(raw) => (Some((raw & 0xff) as u8), None),
+                    None => (None, None),
+                };
                 let status = ferric_linux_abi::AbiStatus {
                     abi: ctx.abi,
-                    exit_status: ctx.linux.exit_status.map(|code| (code & 0xff) as u8),
+                    exit_status,
+                    exit_signal,
                 };
                 let wire = status.to_wire();
                 buf.copy_common_bytes_from_slice(&wire)

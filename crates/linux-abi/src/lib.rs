@@ -43,6 +43,7 @@ pub mod arch;
 pub mod elf;
 pub mod errno;
 pub mod fs;
+pub mod proc;
 pub mod types;
 
 use thiserror::Error;
@@ -309,25 +310,32 @@ impl AbiConfig {
 }
 
 /// Snapshot read from `proc:<id>/abi`, carrying the context's active [`Abi`]
-/// and any low 8-bit Linux exit status recorded by `exit(2)` / `exit_group(2)`.
+/// and any Linux exit code or fatal termination signal recorded by the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbiStatus {
     /// Active execution ABI personality.
     pub abi: Abi,
-    /// Low 8-bit Linux exit code if the thread terminated via Linux `exit` /
-    /// `exit_group`.
+    /// Low 8-bit Linux exit code if the thread terminated normally via
+    /// `exit(2)` / `exit_group(2)`.
     pub exit_status: Option<u8>,
+    /// Fatal Linux signal number (`1..=64`) if the thread was terminated by
+    /// an uncaught signal.
+    pub exit_signal: Option<u8>,
 }
 
 impl AbiStatus {
     /// Size of the 3-byte wire representation read from `proc:<id>/abi`.
     pub const WIRE_LEN: usize = 3;
 
-    /// Encodes `self` into `[abi, has_exit_status, exit_code]`.
+    /// Encodes `self` into `[abi, status_kind, value]` where `status_kind` is
+    /// `0` (none), `1` (normal exit code), or `2` (fatal signal number).
     pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
-        match self.exit_status {
-            Some(code) => [self.abi.to_wire(), 1, code],
-            None => [self.abi.to_wire(), 0, 0],
+        if let Some(sig) = self.exit_signal {
+            [self.abi.to_wire(), 2, sig]
+        } else if let Some(code) = self.exit_status {
+            [self.abi.to_wire(), 1, code]
+        } else {
+            [self.abi.to_wire(), 0, 0]
         }
     }
 
@@ -336,18 +344,23 @@ impl AbiStatus {
     /// # Errors
     ///
     /// Returns [`AbiWireError`] if the slice length is not `3`, the ABI byte
-    /// is invalid, or the presence flag is neither `0` nor `1`.
+    /// is invalid, or the status kind byte is not `0`, `1`, or `2`.
     pub fn from_wire(bytes: &[u8]) -> Result<Self, AbiWireError> {
-        let [tag, has_exit, code] = *bytes else {
+        let [tag, kind, value] = *bytes else {
             return Err(AbiWireError::InvalidLength { len: bytes.len() });
         };
         let abi = Abi::from_wire(tag)?;
-        let exit_status = match has_exit {
-            0 => None,
-            1 => Some(code),
+        let (exit_status, exit_signal) = match kind {
+            0 => (None, None),
+            1 => (Some(value), None),
+            2 => (None, Some(value)),
             raw => return Err(AbiWireError::InvalidFlag { raw }),
         };
-        Ok(Self { abi, exit_status })
+        Ok(Self {
+            abi,
+            exit_status,
+            exit_signal,
+        })
     }
 }
 
@@ -393,11 +406,19 @@ mod tests {
         let status = AbiStatus {
             abi: Abi::Linux,
             exit_status: Some(42),
+            exit_signal: None,
         };
         assert_eq!(AbiStatus::from_wire(&status.to_wire()), Ok(status));
+        let sig_status = AbiStatus {
+            abi: Abi::Linux,
+            exit_status: None,
+            exit_signal: Some(12),
+        };
+        assert_eq!(AbiStatus::from_wire(&sig_status.to_wire()), Ok(sig_status));
         let none_status = AbiStatus {
             abi: Abi::Redox,
             exit_status: None,
+            exit_signal: None,
         };
         assert_eq!(
             AbiStatus::from_wire(&none_status.to_wire()),

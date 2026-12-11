@@ -159,16 +159,19 @@ pub fn run(
 
             let status = if sts_buf.status == ContextStatus::Dead as usize {
                 // If this thread ran under Ferric's Linux ABI and exited via
-                // Linux exit()/exit_group(), read its recorded low 8-bit status
-                // from proc:<id>/abi ([abi, has_exit, exit_code]).
+                // Linux exit()/exit_group() or a fatal signal, read its recorded
+                // status from proc:<id>/abi ([abi, status_kind, value]).
                 let mut linux_exit = 0u16;
                 if let Ok(abi_hndl) = thread.fd.dup(b"abi") {
                     let mut abi_buf = [0u8; 3];
                     if let Ok(3) = abi_hndl.read(&mut abi_buf)
                         && abi_buf[0] == 1
-                        && abi_buf[1] == 1
                     {
-                        linux_exit = u16::from(abi_buf[2]);
+                        if abi_buf[1] == 1 {
+                            linux_exit = u16::from(abi_buf[2]);
+                        } else if abi_buf[1] == 2 {
+                            linux_exit = u16::from(abi_buf[2]) << 8;
+                        }
                     }
                 }
                 linux_exit
@@ -1227,8 +1230,21 @@ impl<'a> ProcScheme<'a> {
                     ProcCall::Kill | ProcCall::Sigq => {
                         let (payload, metadata) = op.payload_and_metadata();
                         let target = ProcKillTarget::from_raw(metadata[1] as usize);
-                        let Some(signal) = u8::try_from(metadata[2]).ok().filter(|s| *s <= 64)
-                        else {
+                        let raw_sig = u8::try_from(metadata[2]).ok();
+                        // Linux kernel internal control signals (`128 + sig`):
+                        // - `128 + {SIGSTOP,SIGTSTP,SIGTTIN,SIGTTOU}`: self-stop
+                        //   preserving exact `WSTOPSIG` without re-queuing.
+                        // - `128 + SIGCONT`: resume-only unstop + `WCONTINUED`
+                        //   for thread-directed `tgkill`/`tkill` `SIGCONT`.
+                        let is_linux_ctrl = verb == ProcCall::Kill
+                            && raw_sig.is_some_and(|s| {
+                                s > 128
+                                    && matches!(
+                                        usize::from(s - 128),
+                                        SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU
+                                    )
+                            });
+                        let Some(signal) = raw_sig.filter(|s| *s <= 64 || is_linux_ctrl) else {
                             return Response::ready_err(EINVAL, op);
                         };
                         let mode = match verb {
@@ -2369,14 +2385,16 @@ impl<'a> ProcScheme<'a> {
         awoken: &mut VecDeque<VirtualId>,
     ) -> Result<()> {
         log::trace!("SEND_SIG(from {caller_pid:?}) TARGET {target:?} {signal} {mode:?}");
-        let sig = usize::from(signal);
+        let is_linux_ctrl = signal > 128;
+        let actual_signal = if is_linux_ctrl { signal - 128 } else { signal };
+        let sig = usize::from(actual_signal);
 
         if sig > 64 {
             return Err(Error::new(EINVAL));
         }
 
-        let sig_group = (sig - 1) / 32;
-        let sig_idx = (sig - 1) % 32;
+        let sig_group = (sig.saturating_sub(1)) / 32;
+        let sig_idx = (sig.saturating_sub(1)) % 32;
 
         let target_pid = match target {
             KillTarget::Proc(pid) => pid,
@@ -2409,13 +2427,13 @@ impl<'a> ProcScheme<'a> {
             FullQ,
             Invalid,
         }
-        let (caller_euid, caller_ruid) = {
+        let (caller_euid, caller_ruid, caller_sid) = {
             let caller = self
                 .processes
                 .get(&caller_pid)
                 .ok_or(Error::new(ESRCH))?
                 .borrow();
-            (caller.euid, caller.ruid)
+            (caller.euid, caller.ruid, caller.sid)
         };
 
         let result = (|| {
@@ -2428,10 +2446,13 @@ impl<'a> ProcScheme<'a> {
             let mut target_proc_guard = target_proc_rc.borrow_mut();
             let mut target_proc = &mut *target_proc_guard;
 
-            if caller_euid != 0
-                && caller_euid != target_proc.ruid
-                && caller_ruid != target_proc.ruid
-            {
+            let uid_matches = caller_euid == 0
+                || caller_euid == target_proc.ruid
+                || caller_ruid == target_proc.ruid
+                || caller_euid == target_proc.suid
+                || caller_ruid == target_proc.suid;
+            let same_session_sigcont = sig == SIGCONT && caller_sid == target_proc.sid;
+            if !uid_matches && !same_session_sigcont {
                 return SendResult::LacksPermission;
             }
 
@@ -2450,6 +2471,115 @@ impl<'a> ProcScheme<'a> {
                 return SendResult::Succeeded;
             }
 
+            // Check current ABI first via `proc:<id>/abi`: a native Redox
+            // process that exec'd a Linux binary in place can still retain its
+            // pre-exec `sig_pctl` mapping in `procmgr`, so Linux ABI delivery
+            // must take precedence over `sig_pctl` presence.
+            let is_linux = target_proc.threads.first().is_some_and(|t| {
+                t.borrow().fd.dup(b"abi").ok().is_some_and(|abi_hndl| {
+                    let mut buf = [0u8; 3];
+                    matches!(abi_hndl.read(&mut buf), Ok(3) if buf[0] == 1)
+                })
+            });
+            if is_linux {
+                const LINUX_SIGNAL_VERB: usize = 0x4c49_4e58;
+                // Handle Linux default self-stop (`128 + stop_sig`) preserving
+                // exact `WSTOPSIG` (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
+                let stop_sig = if is_linux_ctrl {
+                    if matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) && is_self {
+                        Some(sig)
+                    } else if sig == SIGCONT {
+                        None
+                    } else {
+                        return SendResult::Invalid;
+                    }
+                } else if sig == SIGSTOP {
+                    Some(SIGSTOP)
+                } else {
+                    None
+                };
+                if let Some(actual_stop) = stop_sig {
+                    target_proc.status = ProcessStatus::Stopped(actual_stop);
+                    for thread_rc in target_proc.threads.iter() {
+                        let thread = thread_rc.borrow();
+                        let _ = thread
+                            .status_hndl
+                            .write(&(ContextVerb::Stop as usize).to_ne_bytes());
+                    }
+                    return SendResult::SucceededSigchld {
+                        orig_signal: NonZeroU8::new(actual_stop as u8).unwrap_or(nz_signal),
+                        ppid: target_proc.ppid,
+                        pgid: target_proc.pgid,
+                    };
+                }
+
+                let is_thread_directed = matches!(target, KillTarget::Thread(_));
+                let packed_sig: [usize; 2] = [
+                    LINUX_SIGNAL_VERB,
+                    sig | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
+                ];
+                let packed_bytes: &[u8] = unsafe { plain::as_bytes(&packed_sig) };
+
+                if sig == SIGCONT {
+                    // Clear pending stop signals (and enqueue process-directed
+                    // `SIGCONT` when `!is_linux_ctrl`) BEFORE unstopping any
+                    // threads so resumed threads cannot observe stale stops.
+                    let cont_sig = if is_linux_ctrl { sig + 128 } else { sig };
+                    let cont_packed: [usize; 2] = [
+                        LINUX_SIGNAL_VERB,
+                        cont_sig | (usize::from(is_thread_directed) << 8) | (caller_pid.0 << 9),
+                    ];
+                    let cont_bytes: &[u8] = unsafe { plain::as_bytes(&cont_packed) };
+                    if let Some(first) = target_proc.threads.first() {
+                        let _ = first.borrow().status_hndl.write(cont_bytes);
+                    }
+                    let was_stopped = matches!(target_proc.status, ProcessStatus::Stopped(_));
+                    if was_stopped {
+                        target_proc.status = ProcessStatus::PossiblyRunnable;
+                        for thread_rc in target_proc.threads.iter() {
+                            let thread = thread_rc.borrow();
+                            let _ = thread
+                                .status_hndl
+                                .write(&(ContextVerb::Unstop as usize).to_ne_bytes());
+                        }
+                    }
+                    return if was_stopped {
+                        SendResult::SucceededSigcont {
+                            ppid: target_proc.ppid,
+                            pgid: target_proc.pgid,
+                        }
+                    } else {
+                        SendResult::Succeeded
+                    };
+                }
+                if sig == SIGKILL {
+                    for thread_rc in target_proc.threads.iter() {
+                        let thread = thread_rc.borrow();
+                        let _ = thread
+                            .status_hndl
+                            .write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+                    }
+                    *killed_self |= is_self;
+                    return SendResult::Succeeded;
+                }
+                let delivered = match target {
+                    KillTarget::Thread(ref thread_rc) => {
+                        thread_rc.borrow().status_hndl.write(packed_bytes).is_ok()
+                    }
+                    KillTarget::Proc(_) => target_proc
+                        .threads
+                        .first()
+                        .is_some_and(|t| t.borrow().status_hndl.write(packed_bytes).is_ok()),
+                };
+                return if delivered {
+                    SendResult::Succeeded
+                } else {
+                    SendResult::Invalid
+                };
+            }
+            if is_linux_ctrl {
+                return SendResult::Invalid;
+            }
             let Some(mut sig_pctl) = target_proc.sig_pctl.as_ref() else {
                 log::trace!("No pctl {caller_pid:?} => {target_pid:?}");
                 return SendResult::Invalid;

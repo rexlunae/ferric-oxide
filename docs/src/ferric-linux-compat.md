@@ -219,30 +219,46 @@ rules.
     - Memory, TLS, sync, and identity: `brk`, `mmap` (anonymous and
       file-backed), `mremap` (shrink/move and private anonymous growth),
       `munmap`, `mprotect`, `arch_prctl`, `futex`
-      (with relative-to-monotonic timeout conversion), clocks/sleep, identity,
-      `umask`, `uname`, `getrandom`, and `exit`/`exit_group` (with
-      `clear_child_tid` cleanup on all exit paths).
+      (with relative-to-monotonic timeout conversion), clocks/sleep, identity
+      (`getpid`, `getppid`, `gettid`, `getpgid`/`getpgrp`/`setpgid`,
+      `getsid`/`setsid`, `getuid`/`geteuid`/`getgid`/`getegid`,
+      `getresuid`/`getresgid`), `umask`, `uname`, `getrandom`,
+      `prlimit64`/`getrlimit`/`setrlimit`, `prctl`, `ioctl`
+      (`FIOCLEX`/`FIONCLEX`/`FIONBIO`/`ENOTTY` non-TTY detection),
+      `set_robust_list`/`get_robust_list`, and `exit`/`exit_group` (with
+      `clear_child_tid` cleanup and `vfork` wakeup on all exit paths).
+    - Process/thread lifecycle & Linux signals (`linux/proc.rs`,
+      `linux/exec.rs`, `linux/signal.rs`): `clone`/`clone3`/`fork`/`vfork`
+      (CoW processes, `CLONE_VFORK` parent rendezvous, and `CLONE_THREAD`
+      threads with TLS and `PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`),
+      Linux-to-Linux `execve` (static `ET_EXEC`/`ET_DYN` PIE and `PT_INTERP`
+      dynamic ELF64 loading with atomic address-space rollback, `FD_CLOEXEC`
+      teardown, and `SIG_IGN` preservation), `wait4`/`waitid`,
+      `kill`/`tgkill`/`tkill`, and full `x86_64` + `aarch64` `rt_sigframe`
+      delivery/restoration (`rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+      `sigaltstack`, `rt_sigreturn`).
   - `crates/relibc/redox-rt/src/proc.rs` & `userspace/base/bootstrap/src/procmgr.rs`:
     automatic Linux ELF64 detection in `fexec_impl` (handling static ELF64 and
     `PT_INTERP` dynamic linkers, incremental `PT_NOTE` scanning, 16-byte-aligned
     Linux stack and standard `auxv`, initial `brk` + `umask` + `ns_fd`/`cwd_fd`
-    handoff, and clean `ENOEXEC` rejection when `kernel.linux_abi` is disabled)
-    plus Linux exit-code reaping in `procmgr`.
+    + `proc_fd` handoff, and clean `ENOEXEC` rejection when `kernel.linux_abi`
+    is disabled) plus Linux normal exit-code and fatal-signal reaping in
+    `procmgr`.
   - `recipes/tests/ferric-linux-abi-test`: end-to-end KVM smoke test executing
     a freestanding static Linux ELF64 binary in QEMU (`config/ferric-smoke.toml`)
-    and verifying core L2a + L2b syscalls.
-- **Remaining work (L2c–L5):**
-  - Process/thread lifecycle (`clone`/`clone3`/`fork`/`vfork`, `execve` from
-    Linux contexts, `wait4`), Linux signal frames (`rt_sigaction`,
-    `rt_sigprocmask`, `rt_sigreturn`), `prlimit64`/`ioctl` basics, and dynamic
-    `glibc`/`musl` interpreter bring-up.
+    and verifying core L2a + L2b + L2c syscalls (including caught signals on
+    `sigaltstack`, CoW `fork` + `wait4`, `SIGUSR2` fatal signal reaping,
+    `clone` worker threads + `futex` join, and `vfork` + Linux-to-Linux
+    `execve`).
+- **Remaining work (L3–L5):**
   - Userspace `procfsd`, `sysfsd`, and `devfsd` scheme daemons and sysroot
-    namespace mounting.
+    namespace mounting (L3), plus dynamic `glibc`/`musl` interpreter smoke
+    tests once `/lib*` sysroot paths are populated.
   - `epoll`, `eventfd`, `signalfd`, `timerfd`, `memfd_create`, `AF_UNIX`
     `SCM_RIGHTS`, and `/dev/dri` + `/dev/input` backends for Linux Wayland and
-    COSMIC.
+    COSMIC (L4).
   - Cross-tested Linux vs Ferric behavioral test suite and performance
-    comparisons on both `x86_64` and `aarch64`.
+    comparisons on both `x86_64` and `aarch64` (L5).
 
 ## Clean-Room Policy and References
 

@@ -235,18 +235,96 @@ pub struct PendingLinuxExec {
     pub ns_fd: Option<FileHandle>,
     /// Upper-table initial working directory descriptor.
     pub cwd_fd: Option<FileHandle>,
+    /// Upper-table Redox process manager descriptor (`procmgr`).
+    pub proc_fd: Option<FileHandle>,
     /// Normalized initial POSIX working directory path.
     pub cwd_path: alloc::string::String,
+}
+
+/// Shared Linux signal-action table (`CLONE_SIGHAND` threads share one
+/// `Arc<RwLock<L5, LinuxSignalTable>>`, while `fork` clones it and `execve`
+/// resets non-`SIG_IGN` actions to `SIG_DFL`).
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Debug)]
+pub struct LinuxSignalTable {
+    /// Per-signal kernel actions indexed by `signum - 1` (`0..64`).
+    pub actions: [ferric_linux_abi::proc::KernelSigaction; ferric_linux_abi::proc::NSIG],
+}
+
+#[cfg(feature = "linux_abi")]
+impl LinuxSignalTable {
+    /// Creates a new table with every signal set to `SIG_DFL`.
+    pub const fn new() -> Self {
+        Self {
+            actions: [ferric_linux_abi::proc::KernelSigaction {
+                sa_handler: ferric_linux_abi::proc::SIG_DFL,
+                sa_flags: 0,
+                sa_restorer: 0,
+                sa_mask: 0,
+            }; ferric_linux_abi::proc::NSIG],
+        }
+    }
+
+    /// Resets caught handlers to `SIG_DFL` on `execve`, preserving `SIG_IGN`.
+    pub fn reset_for_exec(&mut self) {
+        for act in &mut self.actions {
+            if act.sa_handler != ferric_linux_abi::proc::SIG_IGN {
+                *act = ferric_linux_abi::proc::KernelSigaction {
+                    sa_handler: ferric_linux_abi::proc::SIG_DFL,
+                    sa_flags: 0,
+                    sa_restorer: 0,
+                    sa_mask: 0,
+                };
+            }
+        }
+    }
+}
+
+/// Thread-group-scoped process-directed pending signal queue.
+///
+/// Shared strictly among `CLONE_THREAD` members of the same Linux PID (never
+/// shared across distinct processes even when `CLONE_SIGHAND` is set without
+/// `CLONE_THREAD`), initialized eagerly before a Linux process starts, and
+/// preserved across `execve(2)`.
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Debug)]
+pub struct LinuxSharedPending {
+    /// Process-directed pending signal bitmask (`1..=64`).
+    pub pending: u64,
+    /// Sender PID for each process-directed pending signal (`1..=64`).
+    pub pending_pid: [i32; ferric_linux_abi::proc::NSIG],
+}
+
+#[cfg(feature = "linux_abi")]
+impl LinuxSharedPending {
+    /// Creates an empty thread-group pending-signal queue.
+    pub const fn new() -> Self {
+        Self {
+            pending: 0,
+            pending_pid: [0; ferric_linux_abi::proc::NSIG],
+        }
+    }
+}
+
+/// Completion rendezvous for `vfork(2)` / `CLONE_VFORK` so the parent blocks
+/// until the child exits or succeeds in `execve(2)`.
+#[cfg(feature = "linux_abi")]
+#[derive(Debug)]
+pub struct VforkWait {
+    /// Set to `true` when the child calls `execve` or exits.
+    pub done: core::sync::atomic::AtomicBool,
+    /// Weak reference to the sleeping parent context to wake on completion.
+    pub parent: alloc::sync::Weak<super::ContextLock>,
 }
 
 /// Per-context state maintained for [`ferric_linux_abi::Abi::Linux`] threads.
 #[cfg(feature = "linux_abi")]
 #[derive(Clone, Debug)]
 pub struct LinuxContextState {
-    /// Start address of the process's `brk(2)` data segment (`0` until initialized).
-    pub brk_base: usize,
-    /// Current `brk(2)` program break (`0` until initialized).
-    pub brk_current: usize,
+    /// Initial `brk(2)` seed from `proc:<id>/abi` (copied into `AddrSpace` on
+    /// first `brk` or address-space switch; live break state lives in
+    /// `AddrSpace::linux_brk_{base,current}` so `CLONE_VM` threads share it).
+    pub initial_brk: usize,
     /// User-space address registered by `set_tid_address(2)` to clear on exit.
     pub clear_child_tid: usize,
     /// File mode creation mask (`umask(2)`).
@@ -258,11 +336,44 @@ pub struct LinuxContextState {
     pub ns_fd: Option<FileHandle>,
     /// Upper-table current working directory descriptor (`AT_FDCWD`).
     pub cwd_fd: Option<FileHandle>,
+    /// Upper-table Redox `procmgr` process descriptor for `fork`, `wait4`,
+    /// `getppid`, `setpgid`/`getpgid`, `setsid`/`getsid`, `prlimit64`, and
+    /// cross-ABI `kill`.
+    pub proc_fd: Option<FileHandle>,
     /// Normalized canonical POSIX working directory path (`getcwd(2)`).
     pub cwd_path: alloc::string::String,
     /// Optional root filesystem prefix for Linux sysroot/ext4 namespace isolation
     /// (empty for unified POSIX `/`).
     pub root_prefix: alloc::string::String,
+    /// Unique Linux thread ID (`0` on the main thread, meaning `gettid()`
+    /// returns `Context::pid`; non-zero on `CLONE_THREAD` worker threads).
+    pub tid: usize,
+    /// Shared signal-disposition table (`None` means all `SIG_DFL` until first
+    /// `rt_sigaction`).
+    pub sigactions: Option<Arc<RwLock<L5, LinuxSignalTable>>>,
+    /// Thread-group-scoped process-directed pending signal queue, eagerly
+    /// initialized on Linux exec/fork and shared only across `CLONE_THREAD`.
+    pub shared_pending: Option<Arc<RwLock<L5, LinuxSharedPending>>>,
+    /// Per-thread blocked signal mask (`rt_sigprocmask`).
+    pub sigmask: u64,
+    /// Per-thread pending signal bitmask (`kill`/`tgkill`/`tkill`).
+    pub sigpending: u64,
+    /// Sender PID for each pending signal (`1..=64`).
+    pub sigpending_pid: [i32; ferric_linux_abi::proc::NSIG],
+    /// Alternate signal stack (`sigaltstack`).
+    pub sigaltstack: ferric_linux_abi::proc::StackT,
+    /// Thread robust futex list head (`set_robust_list` / `get_robust_list`).
+    pub robust_list_head: usize,
+    /// Thread robust futex list length.
+    pub robust_list_len: usize,
+    /// `PR_SET_NO_NEW_PRIVS` flag.
+    pub no_new_privs: bool,
+    /// `PR_SET_DUMPABLE` state (defaults to `1`).
+    pub dumpable: u8,
+    /// `PR_SET_PDEATHSIG` signal number.
+    pub pdeathsig: u32,
+    /// Optional `vfork` / `CLONE_VFORK` parent rendezvous to wake on exit/execve.
+    pub vfork_wait: Option<Arc<VforkWait>>,
     /// Pending exec configuration armed on a running thread during `execve`,
     /// applied atomically when `AwaitingAddrSpaceChange` commits the new image.
     pub pending_exec: Option<alloc::boxed::Box<PendingLinuxExec>>,
@@ -273,15 +384,33 @@ impl LinuxContextState {
     /// Initial Linux context state with default `umask` (`0o022`) and unset break.
     pub const fn new() -> Self {
         Self {
-            brk_base: 0,
-            brk_current: 0,
+            initial_brk: 0,
             clear_child_tid: 0,
             umask: 0o022,
             exit_status: None,
             ns_fd: None,
             cwd_fd: None,
+            proc_fd: None,
             cwd_path: alloc::string::String::new(),
             root_prefix: alloc::string::String::new(),
+            tid: 0,
+            sigactions: None,
+            shared_pending: None,
+            sigmask: 0,
+            sigpending: 0,
+            sigpending_pid: [0; ferric_linux_abi::proc::NSIG],
+            sigaltstack: ferric_linux_abi::proc::StackT {
+                ss_sp: 0,
+                ss_flags: ferric_linux_abi::proc::SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            },
+            robust_list_head: 0,
+            robust_list_len: 0,
+            no_new_privs: false,
+            dumpable: 1,
+            pdeathsig: 0,
+            vfork_wait: None,
             pending_exec: None,
         }
     }
@@ -289,15 +418,28 @@ impl LinuxContextState {
     /// Initializes a fresh Linux context state from a [`PendingLinuxExec`].
     pub fn from_exec(exec: PendingLinuxExec) -> Self {
         Self {
-            brk_base: exec.initial_brk,
-            brk_current: exec.initial_brk,
+            initial_brk: exec.initial_brk,
             clear_child_tid: 0,
             umask: exec.umask & 0o777,
             exit_status: None,
             ns_fd: exec.ns_fd,
             cwd_fd: exec.cwd_fd,
+            proc_fd: exec.proc_fd,
             cwd_path: exec.cwd_path,
             root_prefix: alloc::string::String::new(),
+            tid: 0,
+            sigactions: None,
+            shared_pending: Some(Arc::new(RwLock::new(LinuxSharedPending::new()))),
+            sigmask: 0,
+            sigpending: 0,
+            sigpending_pid: [0; ferric_linux_abi::proc::NSIG],
+            sigaltstack: ferric_linux_abi::proc::StackT::default(),
+            robust_list_head: 0,
+            robust_list_len: 0,
+            no_new_privs: false,
+            dumpable: 1,
+            pdeathsig: 0,
+            vfork_wait: None,
             pending_exec: None,
         }
     }
@@ -1170,6 +1312,25 @@ impl FdTbl {
         } else {
             self.cloexec_fds.remove(&index);
         }
+    }
+
+    /// Removes and returns every lower-table descriptor marked `FD_CLOEXEC` so
+    /// Linux `execve(2)` can close them outside the file-table lock.
+    #[cfg(feature = "linux_abi")]
+    pub fn take_cloexec_lower(&mut self) -> Vec<FileDescriptor> {
+        let to_close: Vec<usize> = self
+            .cloexec_fds
+            .iter()
+            .copied()
+            .filter(|&idx| (idx & UPPER_FDTBL_TAG) == 0)
+            .collect();
+        let mut removed = Vec::with_capacity(to_close.len());
+        for idx in to_close {
+            if let Some(fd) = self.remove_file(FileHandle::from(idx)) {
+                removed.push(fd);
+            }
+        }
+        removed
     }
 
     fn bulk_insert_files(

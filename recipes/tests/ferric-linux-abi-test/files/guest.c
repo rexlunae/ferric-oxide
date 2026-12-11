@@ -17,13 +17,25 @@
 #define NR_MPROTECT 10
 #define NR_MUNMAP 11
 #define NR_BRK 12
+#define NR_RT_SIGACTION 13
+#define NR_RT_SIGPROCMASK 14
+#define NR_RT_SIGRETURN 15
+#define NR_IOCTL 16
 #define NR_PREAD64 17
 #define NR_PWRITE64 18
 #define NR_READV 19
 #define NR_WRITEV 20
+#define NR_SCHED_YIELD 24
 #define NR_MREMAP 25
 #define NR_DUP 32
 #define NR_GETPID 39
+#define NR_CLONE 56
+#define NR_FORK 57
+#define NR_VFORK 58
+#define NR_EXECVE 59
+#define NR_EXIT 60
+#define NR_WAIT4 61
+#define NR_KILL 62
 #define NR_UNAME 63
 #define NR_FCNTL 72
 #define NR_FSYNC 74
@@ -32,6 +44,19 @@
 #define NR_CHDIR 80
 #define NR_FCHDIR 81
 #define NR_UMASK 95
+#define NR_GETEUID 107
+#define NR_GETEGID 108
+#define NR_SETPGID 109
+#define NR_GETPPID 110
+#define NR_GETPGRP 111
+#define NR_SETSID 112
+#define NR_GETRESUID 118
+#define NR_GETRESGID 120
+#define NR_GETPGID 121
+#define NR_GETSID 124
+#define NR_RT_SIGPENDING 127
+#define NR_SIGALTSTACK 131
+#define NR_PRCTL 157
 #define NR_ARCH_PRCTL 158
 #define NR_GETTID 186
 #define NR_FUTEX 202
@@ -39,13 +64,17 @@
 #define NR_CLOCK_GETTIME 228
 #define NR_CLOCK_GETRES 229
 #define NR_EXIT_GROUP 231
+#define NR_TGKILL 234
 #define NR_OPENAT 257
 #define NR_MKDIRAT 258
 #define NR_NEWFSTATAT 262
 #define NR_UNLINKAT 263
 #define NR_FACCESSAT 269
+#define NR_SET_ROBUST_LIST 273
+#define NR_GET_ROBUST_LIST 274
 #define NR_DUP3 292
 #define NR_PIPE2 293
+#define NR_PRLIMIT64 302
 #define NR_RENAMEAT2 316
 #define NR_STATX 332
 #define LINUX_O_DIRECTORY 0200000
@@ -91,6 +120,7 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_DUP 23
 #define NR_DUP3 24
 #define NR_FCNTL 25
+#define NR_IOCTL 29
 #define NR_MKDIRAT 34
 #define NR_UNLINKAT 35
 #define NR_FTRUNCATE 46
@@ -111,19 +141,44 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define NR_NEWFSTATAT 79
 #define NR_FSTAT 80
 #define NR_FSYNC 82
+#define NR_EXIT 93
 #define NR_EXIT_GROUP 94
 #define NR_FUTEX 98
+#define NR_SET_ROBUST_LIST 99
+#define NR_GET_ROBUST_LIST 100
 #define NR_CLOCK_GETTIME 113
 #define NR_CLOCK_GETRES 114
+#define NR_SCHED_YIELD 124
+#define NR_KILL 129
+#define NR_TGKILL 131
+#define NR_SIGALTSTACK 132
+#define NR_RT_SIGACTION 134
+#define NR_RT_SIGPROCMASK 135
+#define NR_RT_SIGPENDING 136
+#define NR_RT_SIGRETURN 139
+#define NR_GETRESUID 148
+#define NR_GETRESGID 150
+#define NR_SETPGID 154
+#define NR_GETPGID 155
+#define NR_GETSID 156
+#define NR_SETSID 157
 #define NR_UNAME 160
 #define NR_UMASK 166
+#define NR_PRCTL 167
 #define NR_GETPID 172
+#define NR_GETPPID 173
+#define NR_GETEUID 175
+#define NR_GETEGID 177
 #define NR_GETTID 178
 #define NR_BRK 214
 #define NR_MUNMAP 215
 #define NR_MREMAP 216
+#define NR_CLONE 220
+#define NR_EXECVE 221
 #define NR_MMAP 222
 #define NR_MPROTECT 226
+#define NR_WAIT4 260
+#define NR_PRLIMIT64 261
 #define NR_RENAMEAT2 276
 #define NR_STATX 291
 #define LINUX_O_DIRECTORY 040000
@@ -274,6 +329,282 @@ static void fail(int code, const char *msg) {
     for (;;) {}
 }
 
+struct linux_kernel_sigaction {
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_restorer;
+    uint64_t sa_mask;
+};
+
+struct linux_stack_t {
+    uint64_t ss_sp;
+    int32_t ss_flags;
+    uint32_t _pad;
+    uint64_t ss_size;
+};
+
+struct linux_rlimit64 {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
+#define LINUX_SIGUSR1 10
+#define LINUX_SIGUSR2 12
+#define LINUX_SIGCHLD 17
+#define LINUX_SIG_IGN 1ULL
+#define LINUX_SIG_BLOCK 0
+#define LINUX_SIG_UNBLOCK 1
+#define LINUX_SA_SIGINFO 0x00000004ULL
+#define LINUX_SA_RESTORER 0x04000000ULL
+#define LINUX_SA_ONSTACK 0x08000000ULL
+
+static volatile int g_sig_hits = 0;
+static volatile int g_sig_signo = 0;
+static volatile int g_sig_si_signo = 0;
+static volatile int g_sig_si_pid = 0;
+static volatile uintptr_t g_sig_sp_sample = 0;
+
+static void l2c_sig_handler(int signo, const void *siginfo, const void *ucontext) {
+    volatile char marker = 0;
+    const int32_t *si = (const int32_t *)siginfo;
+    (void)ucontext;
+    g_sig_signo = signo;
+    if (si != NULL) {
+        g_sig_si_signo = si[0];
+        g_sig_si_pid = si[4];
+    }
+    g_sig_sp_sample = (uintptr_t)&marker;
+    g_sig_hits++;
+}
+
+#if defined(__x86_64__)
+__attribute__((naked)) static void l2c_sigrestorer(void) {
+    __asm__ volatile(
+        "mov $15, %%rax\n"
+        "syscall\n"
+        "ud2\n"
+        ::: "memory"
+    );
+}
+
+static long clone_thread_start(
+    uint64_t flags,
+    void *stack_top,
+    int *ptid,
+    int *ctid,
+    void *tls,
+    void (*fn)(void *),
+    void *arg
+) {
+    uintptr_t *sp = (uintptr_t *)((uintptr_t)stack_top & ~(uintptr_t)0xf);
+    *--sp = (uintptr_t)arg;
+    *--sp = (uintptr_t)fn;
+    long ret;
+    register long r10 __asm__("r10") = (long)ctid;
+    register long r8 __asm__("r8") = (long)tls;
+    __asm__ volatile(
+        "syscall\n"
+        "test %%rax, %%rax\n"
+        "jnz 1f\n"
+        "pop %%rax\n"
+        "pop %%rdi\n"
+        "call *%%rax\n"
+        "mov $60, %%rax\n"
+        "xor %%rdi, %%rdi\n"
+        "syscall\n"
+        "ud2\n"
+        "1:\n"
+        : "=a"(ret)
+        : "a"((long)NR_CLONE), "D"((long)flags), "S"((long)sp), "d"((long)ptid), "r"(r10), "r"(r8)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static long vfork_exec_child(const char *path, char *const argv[], char *const envp[]) {
+    long ret;
+    register long r12 __asm__("r12") = (long)path;
+    register long r13 __asm__("r13") = (long)argv;
+    register long r14 __asm__("r14") = (long)envp;
+    __asm__ volatile(
+        "mov $58, %%rax\n"
+        "syscall\n"
+        "test %%rax, %%rax\n"
+        "jnz 1f\n"
+        "mov $59, %%rax\n"
+        "mov %%r12, %%rdi\n"
+        "mov %%r13, %%rsi\n"
+        "mov %%r14, %%rdx\n"
+        "syscall\n"
+        "mov $231, %%rax\n"
+        "mov $127, %%rdi\n"
+        "syscall\n"
+        "ud2\n"
+        "1:\n"
+        : "=a"(ret)
+        : "r"(r12), "r"(r13), "r"(r14)
+        : "rdi", "rsi", "rdx", "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static uintptr_t read_current_tls(void) {
+    uintptr_t fs = 0;
+    (void)sys2(NR_ARCH_PRCTL, 0x1003 /* ARCH_GET_FS */, (long)&fs);
+    return fs;
+}
+#elif defined(__aarch64__)
+__attribute__((naked)) static void l2c_sigrestorer(void) {
+    __asm__ volatile(
+        "mov x8, #139\n"
+        "svc #0\n"
+        "brk #0\n"
+        ::: "memory"
+    );
+}
+
+static long clone_thread_start(
+    uint64_t flags,
+    void *stack_top,
+    int *ptid,
+    int *ctid,
+    void *tls,
+    void (*fn)(void *),
+    void *arg
+) {
+    uintptr_t *sp = (uintptr_t *)((uintptr_t)stack_top & ~(uintptr_t)0xf);
+    *--sp = (uintptr_t)arg;
+    *--sp = (uintptr_t)fn;
+    register long x8 __asm__("x8") = NR_CLONE;
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = (long)ptid;
+    register long x3 __asm__("x3") = (long)tls;
+    register long x4 __asm__("x4") = (long)ctid;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x9, x0, [sp], #16\n"
+        "blr x9\n"
+        "mov x8, #93\n"
+        "mov x0, #0\n"
+        "svc #0\n"
+        "brk #0\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+        : "x9", "x30", "memory"
+    );
+    return x0;
+}
+
+static long vfork_exec_child(const char *path, char *const argv[], char *const envp[]) {
+    register long x19 __asm__("x19") = (long)path;
+    register long x20 __asm__("x20") = (long)argv;
+    register long x21 __asm__("x21") = (long)envp;
+    register long x0 __asm__("x0") = (long)(0x4000 /* CLONE_VFORK */ | 0x0100 /* CLONE_VM */ | LINUX_SIGCHLD);
+    register long x1 __asm__("x1") = 0;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = NR_CLONE;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "mov x0, x19\n"
+        "mov x1, x20\n"
+        "mov x2, x21\n"
+        "mov x8, #221\n"
+        "svc #0\n"
+        "mov x0, #127\n"
+        "mov x8, #94\n"
+        "svc #0\n"
+        "brk #0\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(x19), "r"(x20), "r"(x21)
+        : "memory"
+    );
+    return x0;
+}
+
+static uintptr_t read_current_tls(void) {
+    uintptr_t val = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(val));
+    return val;
+}
+#endif
+
+struct thread_test_ctx {
+    long parent_pid;
+    long parent_tid;
+    uintptr_t expected_tls;
+    long pre_brk;
+    volatile int ran;
+    volatile long observed_pid;
+    volatile long observed_tid;
+    volatile uintptr_t observed_tls;
+    volatile long post_brk;
+};
+
+static void l2c_worker_thread(void *raw) {
+    struct thread_test_ctx *ctx = (struct thread_test_ctx *)raw;
+    ctx->observed_pid = sys1(NR_GETPID, 0);
+    ctx->observed_tid = sys1(NR_GETTID, 0);
+    ctx->observed_tls = read_current_tls();
+    /* Grow the shared CLONE_VM program break by one page from the worker thread. */
+    ctx->post_brk = sys1(NR_BRK, ctx->pre_brk + 4096);
+    ctx->ran = 1;
+}
+
+static void run_exec_child_mode(uintptr_t *sp) {
+    uintptr_t argc = sp[0];
+    const char **argv = (const char **)(sp + 1);
+    const char **envp = argv + argc + 1;
+    if (argc != 3 || !cstreq(argv[1], "--exec-child") || !cstreq(argv[2], "from-vfork")) {
+        fail(201, "execve child unexpected argv");
+    }
+    int found_env = 0;
+    size_t env_count = 0;
+    while (envp[env_count] != NULL) {
+        if (cstreq(envp[env_count], "FERRIC_EXEC_ENV=passed")) {
+            found_env = 1;
+        }
+        env_count++;
+    }
+    if (!found_env) {
+        fail(202, "execve child missing FERRIC_EXEC_ENV=passed");
+    }
+    uintptr_t *auxv = (uintptr_t *)(envp + env_count + 1);
+    uintptr_t pagesz = 0;
+    uintptr_t rand_ptr = 0;
+    for (size_t i = 0; auxv[i] != 0; i += 2) {
+        if (auxv[i] == 6) {
+            pagesz = auxv[i + 1];
+        } else if (auxv[i] == 25) {
+            rand_ptr = auxv[i + 1];
+        }
+    }
+    if (pagesz != 4096 || rand_ptr == 0) {
+        fail(203, "execve child auxv missing AT_PAGESZ or AT_RANDOM");
+    }
+    /* fd 7 was marked FD_CLOEXEC and must be closed; fd 8 must survive with "keep". */
+    if (sys3(NR_FCNTL, 7, 1 /* F_GETFD */, 0) != -9 /* -EBADF */) {
+        fail(204, "execve child FD_CLOEXEC fd 7 was not closed");
+    }
+    char keep_buf[8] = {0};
+    if (sys3(NR_READ, 8, (long)keep_buf, 4) != 4 || !cstreq(keep_buf, "keep")) {
+        fail(205, "execve child inherited fd 8 content mismatch");
+    }
+    /* SIG_IGN on SIGUSR2 must survive execve without killing the child. */
+    long mypid = sys1(NR_GETPID, 0);
+    if (sys2(NR_KILL, mypid, LINUX_SIGUSR2) != 0) {
+        fail(206, "execve child kill(self, SIGUSR2) failed");
+    }
+    sys1(NR_EXIT_GROUP, 77);
+    for (;;) {}
+}
+
 void guest_main(uintptr_t *sp) {
     if (((uintptr_t)sp & 0xf) != 0) {
         fail(1, "initial sp not 16-byte aligned");
@@ -281,6 +612,9 @@ void guest_main(uintptr_t *sp) {
 
     uintptr_t argc = sp[0];
     const char **argv = (const char **)(sp + 1);
+    if (argc == 3 && cstreq(argv[1], "--exec-child")) {
+        run_exec_child_mode(sp);
+    }
     if (argc != 2 || !cstreq(argv[1], "hello-arg")) {
         fail(2, "unexpected argc/argv");
     }
@@ -969,6 +1303,346 @@ void guest_main(uintptr_t *sp) {
             fail(131, "unlinkat ramfs fixture failed");
         }
     }
+
+    /* --- Phase L2c: process metadata, prlimit64, prctl, ioctl, robust_list --- */
+    long ppid = sys1(NR_GETPPID, 0);
+    long pgid = sys1(NR_GETPGID, 0);
+    long sid = sys1(NR_GETSID, 0);
+    if (ppid <= 0 || pgid <= 0 || sid <= 0) {
+        fail(132, "getppid/getpgid/getsid returned non-positive id");
+    }
+    uint32_t ruid = 0xffffffffU, euid = 0xffffffffU, suid = 0xffffffffU;
+    uint32_t rgid = 0xffffffffU, egid = 0xffffffffU, sgid = 0xffffffffU;
+    if (sys3(NR_GETRESUID, (long)&ruid, (long)&euid, (long)&suid) != 0 ||
+        sys3(NR_GETRESGID, (long)&rgid, (long)&egid, (long)&sgid) != 0) {
+        fail(133, "getresuid/getresgid failed");
+    }
+    if ((long)euid != sys1(NR_GETEUID, 0) || (long)egid != sys1(NR_GETEGID, 0)) {
+        fail(134, "getresuid/getresgid mismatch with geteuid/getegid");
+    }
+
+    struct linux_rlimit64 lim = {0, 0};
+    if (sys4(NR_PRLIMIT64, 0, 7 /* RLIMIT_NOFILE */, 0, (long)&lim) != 0 ||
+        lim.rlim_cur > lim.rlim_max) {
+        fail(135, "prlimit64(RLIMIT_NOFILE) failed");
+    }
+    struct linux_rlimit64 bad_lim = {100, 50};
+    if (sys4(NR_PRLIMIT64, 0, 7, (long)&bad_lim, 0) != -22 /* -EINVAL */) {
+        fail(136, "prlimit64 cur>max did not return -EINVAL");
+    }
+
+    if (sys5(NR_PRCTL, 15 /* PR_SET_NAME */, (long)"l2c-guest", 0, 0, 0) != 0) {
+        fail(137, "prctl(PR_SET_NAME) failed");
+    }
+    char comm[16] = {0};
+    if (sys5(NR_PRCTL, 16 /* PR_GET_NAME */, (long)comm, 0, 0, 0) != 0 ||
+        !cstreq(comm, "l2c-guest")) {
+        fail(138, "prctl(PR_GET_NAME) mismatch");
+    }
+    if (sys5(NR_PRCTL, 39 /* PR_GET_NO_NEW_PRIVS */, 0, 0, 0, 0) != 0 ||
+        sys5(NR_PRCTL, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0) != 0 ||
+        sys5(NR_PRCTL, 39 /* PR_GET_NO_NEW_PRIVS */, 0, 0, 0, 0) != 1) {
+        fail(139, "prctl(NO_NEW_PRIVS) failed");
+    }
+
+    int ioctl_pipe[2] = {-1, -1};
+    if (sys2(NR_PIPE2, (long)ioctl_pipe, 0) != 0) {
+        fail(140, "pipe2 for ioctl test failed");
+    }
+    if (sys3(NR_IOCTL, ioctl_pipe[0], 0x5451 /* FIOCLEX */, 0) != 0 ||
+        sys3(NR_FCNTL, ioctl_pipe[0], 1 /* F_GETFD */, 0) != 1 ||
+        sys3(NR_IOCTL, ioctl_pipe[0], 0x5450 /* FIONCLEX */, 0) != 0 ||
+        sys3(NR_FCNTL, ioctl_pipe[0], 1 /* F_GETFD */, 0) != 0) {
+        fail(141, "ioctl FIOCLEX/FIONCLEX failed");
+    }
+    int one = 1;
+    if (sys3(NR_IOCTL, ioctl_pipe[0], 0x5421 /* FIONBIO */, (long)&one) != 0 ||
+        (sys3(NR_FCNTL, ioctl_pipe[0], 3 /* F_GETFL */, 0) & 04000 /* O_NONBLOCK */) == 0) {
+        fail(142, "ioctl FIONBIO failed");
+    }
+    if (sys3(NR_IOCTL, ioctl_pipe[0], 0x5401 /* TCGETS */, 0) != -25 /* -ENOTTY */) {
+        fail(143, "ioctl TCGETS on pipe did not return -ENOTTY");
+    }
+    (void)sys1(NR_CLOSE, ioctl_pipe[0]);
+    (void)sys1(NR_CLOSE, ioctl_pipe[1]);
+
+    uintptr_t dummy_robust[3] = {0, 0, 0};
+    uintptr_t got_head = 0;
+    size_t got_len = 0;
+    if (sys2(NR_SET_ROBUST_LIST, (long)dummy_robust, 24) != 0 ||
+        sys3(NR_GET_ROBUST_LIST, 0, (long)&got_head, (long)&got_len) != 0 ||
+        got_head != (uintptr_t)dummy_robust || got_len != 24) {
+        fail(144, "set_robust_list/get_robust_list round-trip failed");
+    }
+    if (sys2(NR_SET_ROBUST_LIST, (long)dummy_robust, 8) != -22 /* -EINVAL */) {
+        fail(145, "set_robust_list invalid len did not return -EINVAL");
+    }
+
+    /* --- Phase L2c: Linux signals, sigaltstack, sigprocmask, rt_sigreturn --- */
+    long alt_base = sys6(NR_MMAP, 0, 16384, 0x3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (alt_base < 0) {
+        fail(146, "mmap sigaltstack failed");
+    }
+    struct linux_stack_t ss = {(uint64_t)alt_base, 0, 0, 16384};
+    struct linux_stack_t old_ss = {0, 0, 0, 0};
+    if (sys2(NR_SIGALTSTACK, (long)&ss, (long)&old_ss) != 0 || (old_ss.ss_flags & 2 /* SS_DISABLE */) == 0) {
+        fail(147, "sigaltstack install failed");
+    }
+    struct linux_kernel_sigaction sa = {
+        (uint64_t)(uintptr_t)&l2c_sig_handler,
+        LINUX_SA_SIGINFO | LINUX_SA_RESTORER | LINUX_SA_ONSTACK,
+        (uint64_t)(uintptr_t)&l2c_sigrestorer,
+        0,
+    };
+    if (sys4(NR_RT_SIGACTION, LINUX_SIGUSR1, (long)&sa, 0, 8) != 0) {
+        fail(148, "rt_sigaction(SIGUSR1) failed");
+    }
+    uint64_t mask_usr1 = 1ULL << (LINUX_SIGUSR1 - 1);
+    uint64_t prev_mask = 0;
+    if (sys4(NR_RT_SIGPROCMASK, LINUX_SIG_BLOCK, (long)&mask_usr1, (long)&prev_mask, 8) != 0) {
+        fail(149, "rt_sigprocmask(SIG_BLOCK) failed");
+    }
+    long self_pid = sys1(NR_GETPID, 0);
+    long self_tid = sys1(NR_GETTID, 0);
+    if (sys2(NR_KILL, self_pid, LINUX_SIGUSR1) != 0) {
+        fail(150, "kill(self, SIGUSR1) while blocked failed");
+    }
+    uint64_t pending_mask = 0;
+    if (g_sig_hits != 0 ||
+        sys2(NR_RT_SIGPENDING, (long)&pending_mask, 8) != 0 ||
+        (pending_mask & mask_usr1) == 0) {
+        fail(151, "blocked SIGUSR1 not reported in rt_sigpending");
+    }
+    if (sys4(NR_RT_SIGPROCMASK, LINUX_SIG_UNBLOCK, (long)&mask_usr1, 0, 8) != 0) {
+        fail(152, "rt_sigprocmask(SIG_UNBLOCK) failed");
+    }
+    if (g_sig_hits != 1 || g_sig_signo != LINUX_SIGUSR1 ||
+        g_sig_si_signo != LINUX_SIGUSR1 || g_sig_si_pid != (int)self_pid) {
+        fail(153, "SIGUSR1 handler delivery or siginfo mismatch");
+    }
+    if (g_sig_sp_sample < (uintptr_t)alt_base ||
+        g_sig_sp_sample >= (uintptr_t)alt_base + 16384) {
+        fail(154, "SA_ONSTACK handler did not execute on sigaltstack");
+    }
+    if (sys3(NR_TGKILL, self_pid, self_tid, LINUX_SIGUSR1) != 0 || g_sig_hits != 2) {
+        fail(155, "tgkill(self, tid, SIGUSR1) delivery failed");
+    }
+    (void)sys2(NR_MUNMAP, alt_base, 16384);
+
+    /* --- Phase L2c: fork (CoW) + wait4 exit code & fatal signal status --- */
+    volatile uint32_t cow_val = 0x11223344U;
+    long fpid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    if (fpid < 0) {
+        fail(156, "clone(SIGCHLD) fork failed");
+    }
+    if (fpid == 0) {
+        cow_val = 0x55667788U;
+        if (sys1(NR_GETPID, 0) == self_pid || sys1(NR_GETPPID, 0) != self_pid) {
+            sys1(NR_EXIT_GROUP, 99);
+        }
+        sys1(NR_EXIT_GROUP, 53);
+        for (;;) {}
+    }
+    int wstatus = 0;
+    long wpid = sys4(NR_WAIT4, fpid, (long)&wstatus, 0, 0);
+    if (wpid != fpid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 53) {
+        fail(157, "wait4 after fork returned wrong pid or exit status");
+    }
+    if (cow_val != 0x11223344U) {
+        fail(158, "fork child mutated parent CoW memory");
+    }
+
+    /* Fork a second child and kill it with SIGUSR2 -> wait4 must report WIFSIGNALED */
+    long kpid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    if (kpid < 0) {
+        fail(159, "second fork failed");
+    }
+    if (kpid == 0) {
+        for (;;) {
+            (void)sys1(NR_SCHED_YIELD, 0);
+        }
+    }
+    if (sys2(NR_KILL, kpid, LINUX_SIGUSR2) != 0) {
+        fail(160, "kill(child, SIGUSR2) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, kpid, (long)&wstatus, 0, 0);
+    if (wpid != kpid || (wstatus & 0x7f) != LINUX_SIGUSR2) {
+        fail(161, "wait4 after SIGUSR2 did not report signal termination");
+    }
+
+    /* --- Phase L2c: clone worker thread + TLS + CHILD_CLEARTID futex join --- */
+    long thr_stack = sys6(NR_MMAP, 0, 65536, 0x3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (thr_stack < 0) {
+        fail(162, "mmap thread stack failed");
+    }
+    uint64_t thr_tls_buf[4] = {0xCAFEBABE12345678ULL, 0, 0, 0};
+    long pre_thr_brk = sys1(NR_BRK, 0);
+    struct thread_test_ctx tctx = {self_pid, self_tid, (uintptr_t)thr_tls_buf, pre_thr_brk, 0, 0, 0, 0, 0};
+    volatile int ptid = 0;
+    volatile int ctid = 0;
+    uint64_t thr_flags = 0x00000100ULL /* CLONE_VM */
+        | 0x00000200ULL /* CLONE_FS */
+        | 0x00000400ULL /* CLONE_FILES */
+        | 0x00000800ULL /* CLONE_SIGHAND */
+        | 0x00010000ULL /* CLONE_THREAD */
+        | 0x00080000ULL /* CLONE_SETTLS */
+        | 0x00100000ULL /* CLONE_PARENT_SETTID */
+        | 0x00200000ULL /* CLONE_CHILD_CLEARTID */
+        | 0x01000000ULL /* CLONE_CHILD_SETTID */;
+    long ttid = clone_thread_start(
+        thr_flags,
+        (void *)((uintptr_t)thr_stack + 65536),
+        (int *)&ptid,
+        (int *)&ctid,
+        (void *)thr_tls_buf,
+        &l2c_worker_thread,
+        &tctx
+    );
+    if (ttid <= 0 || ptid != (int)ttid) {
+        fail(163, "clone thread creation or PARENT_SETTID failed");
+    }
+    while (ctid != 0) {
+        int cur = ctid;
+        if (cur == 0) {
+            break;
+        }
+        (void)sys6(NR_FUTEX, (long)&ctid, 0 /* FUTEX_WAIT */, cur, 0, 0, 0);
+    }
+    if (!tctx.ran || tctx.observed_pid != self_pid || tctx.observed_tid != ttid ||
+        tctx.observed_tls != (uintptr_t)thr_tls_buf) {
+        fail(164, "clone worker thread pid/tid/tls/execution mismatch");
+    }
+    if (tctx.post_brk != pre_thr_brk + 4096 || sys1(NR_BRK, 0) != pre_thr_brk + 4096) {
+        fail(171, "CLONE_VM worker thread brk growth was not shared with parent");
+    }
+    (void)sys2(NR_MUNMAP, thr_stack, 65536);
+
+    /* --- Phase L2c: SIGSTOP/SIGCONT job control & process-group kill(-pgid) --- */
+    long spid = sys5(NR_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    if (spid < 0) {
+        fail(172, "fork for SIGSTOP/SIGCONT test failed");
+    }
+    if (spid == 0) {
+        /* Place child into its own process group so kill(-spid, ...) targets it cleanly. */
+        if (sys2(NR_SETPGID, 0, 0) != 0) {
+            sys1(NR_EXIT_GROUP, 98);
+        }
+        for (;;) {
+            (void)sys1(NR_SCHED_YIELD, 0);
+        }
+    }
+    /* Wait briefly for child setpgid, then stop, wait4(WUNTRACED), resume, and kill(-pgid). */
+    for (int i = 0; i < 64 && sys1(NR_GETPGID, spid) != spid; i++) {
+        (void)sys1(NR_SCHED_YIELD, 0);
+    }
+    if (sys2(NR_KILL, spid, 19 /* SIGSTOP */) != 0) {
+        fail(173, "kill(child, SIGSTOP) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 2 /* WUNTRACED */, 0);
+    if (wpid != spid || (wstatus & 0xff) != 0x7f || ((wstatus >> 8) & 0xff) != 19) {
+        fail(174, "wait4(WUNTRACED) after SIGSTOP did not report stopped status");
+    }
+    if (sys2(NR_KILL, spid, 18 /* SIGCONT */) != 0) {
+        fail(175, "kill(child, SIGCONT) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 8 /* WCONTINUED */, 0);
+    if (wpid != spid || wstatus != 0xffff) {
+        fail(176, "wait4(WCONTINUED) after SIGCONT did not report continued status");
+    }
+    if (sys2(NR_KILL, spid, 20 /* SIGTSTP */) != 0) {
+        fail(179, "kill(child, SIGTSTP) failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 2 /* WUNTRACED */, 0);
+    if (wpid != spid || (wstatus & 0xff) != 0x7f || ((wstatus >> 8) & 0xff) != 20) {
+        fail(180, "wait4(WUNTRACED) after SIGTSTP did not report WSTOPSIG=SIGTSTP");
+    }
+    if (sys3(NR_TGKILL, spid, spid, 18 /* SIGCONT */) != 0) {
+        fail(181, "tgkill(child, child, SIGCONT) after SIGTSTP failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 8 /* WCONTINUED */, 0);
+    if (wpid != spid || wstatus != 0xffff) {
+        fail(182, "wait4(WCONTINUED) after SIGTSTP+tgkill(SIGCONT) did not report continued status");
+    }
+    if (sys2(NR_KILL, -spid, 15 /* SIGTERM */) != 0) {
+        fail(177, "kill(-pgid, SIGTERM) to Linux process group failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, spid, (long)&wstatus, 0, 0);
+    if (wpid != spid || (wstatus & 0x7f) != 15) {
+        fail(178, "wait4 after kill(-pgid, SIGTERM) did not report SIGTERM");
+    }
+
+    /* Thread-directed SIGCONT must discard pending stop signals (SIGTSTP) */
+    uint64_t tstp_mask = 1ULL << (20 - 1);
+    uint64_t old_mask_tstp = 0;
+    if (sys4(NR_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, (long)&tstp_mask, (long)&old_mask_tstp, 8) != 0) {
+        fail(183, "rt_sigprocmask(SIG_BLOCK, SIGTSTP) failed");
+    }
+    if (sys2(NR_KILL, self_pid, 20 /* SIGTSTP */) != 0) {
+        fail(184, "kill(self, SIGTSTP) while blocked failed");
+    }
+    uint64_t pend_tstp = 0;
+    if (sys2(NR_RT_SIGPENDING, (long)&pend_tstp, 8) != 0 || (pend_tstp & tstp_mask) == 0) {
+        fail(185, "rt_sigpending did not observe blocked SIGTSTP");
+    }
+    if (sys3(NR_TGKILL, self_pid, self_tid, 18 /* SIGCONT */) != 0) {
+        fail(186, "tgkill(self, self, SIGCONT) failed");
+    }
+    pend_tstp = 0;
+    if (sys2(NR_RT_SIGPENDING, (long)&pend_tstp, 8) != 0 || (pend_tstp & tstp_mask) != 0) {
+        fail(187, "tgkill(SIGCONT) did not discard pending SIGTSTP");
+    }
+    if (sys4(NR_RT_SIGPROCMASK, 2 /* SIG_SETMASK */, (long)&old_mask_tstp, 0, 8) != 0) {
+        fail(188, "rt_sigprocmask restore after SIGTSTP test failed");
+    }
+
+    /* --- Phase L2c: vfork + Linux-to-Linux execve + FD_CLOEXEC + SIG_IGN --- */
+    int ep[2] = {-1, -1};
+    if (sys2(NR_PIPE2, (long)ep, 0) != 0) {
+        fail(165, "pipe2 for execve test failed");
+    }
+    if (sys3(NR_WRITE, ep[1], (long)"keep", 4) != 4) {
+        fail(166, "write to execve pipe failed");
+    }
+    if (sys3(NR_DUP3, ep[0], 7, 02000000 /* O_CLOEXEC */) != 7 ||
+        sys3(NR_DUP3, ep[0], 8, 0) != 8) {
+        fail(167, "dup3 to fd 7/8 for execve test failed");
+    }
+    (void)sys1(NR_CLOSE, ep[0]);
+    (void)sys1(NR_CLOSE, ep[1]);
+
+    /* Set SIGUSR2 = SIG_IGN so the exec'd child verifies SIG_IGN preservation */
+    struct linux_kernel_sigaction ign_act = {LINUX_SIG_IGN, 0, 0, 0};
+    if (sys4(NR_RT_SIGACTION, LINUX_SIGUSR2, (long)&ign_act, 0, 8) != 0) {
+        fail(168, "rt_sigaction(SIGUSR2, SIG_IGN) failed");
+    }
+
+    char *exec_argv[4] = {
+        "/usr/lib/ferric-linux-abi-guest",
+        "--exec-child",
+        "from-vfork",
+        NULL,
+    };
+    char *exec_envp[2] = {
+        "FERRIC_EXEC_ENV=passed",
+        NULL,
+    };
+    long vpid = vfork_exec_child("/usr/lib/ferric-linux-abi-guest", exec_argv, exec_envp);
+    if (vpid <= 0) {
+        fail(169, "vfork_exec_child failed");
+    }
+    wstatus = 0;
+    wpid = sys4(NR_WAIT4, vpid, (long)&wstatus, 0, 0);
+    if (wpid != vpid || (wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 77) {
+        fail(170, "wait4 after vfork+execve did not return exit code 77");
+    }
+    (void)sys1(NR_CLOSE, 7);
+    (void)sys1(NR_CLOSE, 8);
 
     /* Unknown syscall must return -ENOSYS (-38) */
     if (sys1(9999, 0) != -38) {
