@@ -230,6 +230,9 @@ impl SchemeSync for InputScheme<'_> {
         let handle_ty = match command {
             "producer" => Handle::Producer,
             "consumer" => {
+                while self.vts.contains(&self.next_vt_id) {
+                    self.next_vt_id += 1;
+                }
                 let vt = self.next_vt_id;
                 self.next_vt_id += 1;
                 self.vts.insert(vt);
@@ -243,6 +246,21 @@ impl SchemeSync for InputScheme<'_> {
                     needs_handoff: false,
                     notified: false,
                     vt,
+                }
+            }
+            // Dedicated VT for the Linux ABI seat (`devfsd`) so starting `devfsd`
+            // before `fbcond` never steals VT 2 from the native login console.
+            "consumer_linux" => {
+                const LINUX_SEAT_VT: usize = 7;
+                if !self.vts.insert(LINUX_SEAT_VT) {
+                    return Err(SysError::new(EEXIST));
+                }
+                Handle::Consumer {
+                    events: EventFlags::empty(),
+                    pending: Vec::new(),
+                    needs_handoff: false,
+                    notified: false,
+                    vt: LINUX_SEAT_VT,
                 }
             }
             "consumer_bootlog" => {

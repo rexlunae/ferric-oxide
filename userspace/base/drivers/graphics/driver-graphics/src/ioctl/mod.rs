@@ -67,6 +67,9 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
         ipc::MODE_CURSOR => ipc::DrmModeCursor::with(payload, |data| {
             cursor::mode_cursor(adapter, objects, active_vt, vts, handle, data)
         }),
+        ipc::MODE_GETGAMMA => ipc::DrmModeCrtcLut::with(payload, |data| {
+            crtc::get_gamma(objects, vts, handle, data)
+        }),
         ipc::MODE_SETGAMMA => ipc::DrmModeCrtcLut::with(payload, |data| {
             crtc::set_gamma(adapter, objects, vts, handle, data)
         }),
@@ -114,6 +117,9 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
         }),
         ipc::MODE_RM_FB => ipc::StandinForUint::with(payload, |data| {
             framebuffer::mode_rm_fb(adapter, objects, active_vt, vts, handle, data)
+        }),
+        ipc::MODE_PAGE_FLIP => ipc::DrmModeCrtcPageFlipTarget::with(payload, |data| {
+            crtc::page_flip(adapter, objects, active_vt, vts, handle, data)
         }),
         ipc::MODE_DIRTYFB => ipc::DrmModeFbDirtyCmd::with(payload, |data| {
             framebuffer::mode_dirtyfb(adapter, objects, active_vt, handle, data)

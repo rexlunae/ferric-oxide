@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use syscall::data::{Stat, StatVfs};
 use syscall::dirent::DirentKind;
 use syscall::error::{
-    EACCES, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOSPC, ENOTDIR, EOPNOTSUPP,
-    EPERM, EROFS, EXDEV,
+    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EISDIR, ELOOP, ENOENT, ENOSPC, ENOTDIR, ENOTTY,
+    EOPNOTSUPP, EPERM, EROFS, EXDEV,
 };
 use syscall::flag::{
-    MODE_CHR, MODE_DIR, MODE_FILE, MODE_SYMLINK, MapFlags, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL,
-    O_NOFOLLOW, O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
+    EventFlags, MODE_CHR, MODE_DIR, MODE_FILE, MODE_SYMLINK, MapFlags, O_ACCMODE, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_STAT, O_SYMLINK, O_TRUNC, O_WRONLY,
 };
 use thiserror::Error;
 
@@ -107,6 +107,12 @@ pub enum FsError {
     /// Resource is busy (for example resizing a mapped shared-memory buffer, `EBUSY`).
     #[error("device or resource busy")]
     Busy,
+    /// Non-blocking operation would block (`EAGAIN`).
+    #[error("resource temporarily unavailable")]
+    WouldBlock,
+    /// Unsupported ioctl for this descriptor (`ENOTTY`).
+    #[error("inappropriate ioctl for device")]
+    NotTty,
 }
 
 impl FsError {
@@ -128,6 +134,8 @@ impl FsError {
             Self::InvalidArgument => EINVAL,
             Self::Unsupported => EOPNOTSUPP,
             Self::Busy => EBUSY,
+            Self::WouldBlock => EAGAIN,
+            Self::NotTty => ENOTTY,
         }
     }
 }
@@ -230,6 +238,23 @@ pub trait VirtualFs {
     /// errors.
     fn read(&mut self, id: HandleId, offset: u64, buf: &mut [u8]) -> Result<usize, FsError>;
 
+    /// Reads bytes from handle `id` starting at `offset` honoring `fcntl_flags`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::read`], or [`FsError::WouldBlock`] for
+    /// non-blocking event devices when no events are queued.
+    fn read_with_flags(
+        &mut self,
+        id: HandleId,
+        offset: u64,
+        buf: &mut [u8],
+        fcntl_flags: u32,
+    ) -> Result<usize, FsError> {
+        let _ = fcntl_flags;
+        self.read(id, offset, buf)
+    }
+
     /// Writes bytes to handle `id` starting at `offset`.
     ///
     /// # Errors
@@ -237,6 +262,33 @@ pub trait VirtualFs {
     /// Returns [`FsError::ReadOnly`] on read-only virtual filesystems,
     /// [`FsError::NoSpace`] on `/dev/full`, or [`FsError::BadHandle`].
     fn write(&mut self, id: HandleId, offset: u64, buf: &[u8]) -> Result<usize, FsError>;
+
+    /// Handles a scheme `call()` request (such as forwarded Linux `EVIOC*`
+    /// ioctls) on handle `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] unless the handle implements `call()`.
+    fn call(
+        &mut self,
+        id: HandleId,
+        payload: &mut [u8],
+        metadata: &[u64],
+        caller: Caller,
+    ) -> Result<usize, FsError> {
+        let _ = (id, payload, metadata, caller);
+        Err(FsError::Unsupported)
+    }
+
+    /// Polls readiness flags (`EVENT_READ` / `EVENT_WRITE`) for handle `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::NotPermitted`] for descriptors that are always ready.
+    fn fevent(&mut self, id: HandleId, flags: EventFlags) -> Result<EventFlags, FsError> {
+        let _ = (id, flags);
+        Err(FsError::NotPermitted)
+    }
 
     /// Writes bytes to handle `id` honoring `fcntl_flags` (such as `O_APPEND`).
     ///
@@ -350,6 +402,24 @@ pub trait VirtualFs {
     ///
     /// Returns [`FsError::BadHandle`] or [`FsError::NotDirectory`].
     fn entries(&self, id: HandleId) -> Result<Vec<DirRecord>, FsError>;
+
+    /// Returns an optional external event file descriptor (for example
+    /// `/scheme/input/consumer`) that the scheme event loop should watch for
+    /// `EVENT_READ` readiness alongside the scheme socket.
+    fn external_event_fd(&mut self) -> Option<usize> {
+        None
+    }
+
+    /// Polls any external event sources (such as `/scheme/input/consumer`) and
+    /// enqueues translated events into open handles.
+    fn poll_external_events(&mut self) {}
+
+    /// Drains handle IDs that newly received readable data and require an
+    /// `EVENT_READ` readiness notification (`Response::post_fevent`) to wake
+    /// sleeping `poll`/`ppoll`/`epoll` waiters.
+    fn drain_readable_notifications(&mut self) -> Vec<HandleId> {
+        Vec::new()
+    }
 }
 
 /// Allocates monotonically increasing handle IDs backed by a `BTreeMap`.
@@ -407,6 +477,16 @@ impl<T> HandleTable<T> {
     /// Removes and returns handle `id`, if present.
     pub fn remove(&mut self, id: HandleId) -> Option<T> {
         self.entries.remove(&id)
+    }
+
+    /// Iterates mutably over all currently open handles.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.values_mut()
+    }
+
+    /// Iterates mutably over `(id, handle)` pairs for all currently open handles.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&HandleId, &mut T)> {
+        self.entries.iter_mut()
     }
 }
 

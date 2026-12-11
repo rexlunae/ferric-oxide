@@ -137,12 +137,29 @@ impl<D: SysDataSource> SysFs<D> {
                     .ok_or(FsError::NotFound)?;
                 check_readonly_open_flags(NodeKind::Directory, flags, raw_path)?;
                 let base = format!("/class/{class_name}/{dev_name}");
-                let entries = vec![dir_rec(
+                let mut entries = vec![dir_rec(
                     &format!("{base}/uevent"),
                     "uevent",
                     NodeKind::Regular,
                 )];
+                if class_dev_numbers(class_name, dev_name).is_some() {
+                    entries.push(dir_rec(&format!("{base}/dev"), "dev", NodeKind::Regular));
+                }
                 Ok(self.insert_dir(base, entries))
+            }
+            [dev_name, "dev"] => {
+                let (_, _) = devices
+                    .iter()
+                    .find(|(name, _)| name == dev_name)
+                    .ok_or(FsError::NotFound)?;
+                let (major, minor) =
+                    class_dev_numbers(class_name, dev_name).ok_or(FsError::NotFound)?;
+                check_readonly_open_flags(NodeKind::Regular, flags, raw_path)?;
+                let body = format!("{major}:{minor}\n");
+                Ok(self.insert_file(
+                    format!("/class/{class_name}/{dev_name}/dev"),
+                    body.into_bytes(),
+                ))
             }
             [dev_name, "uevent"] => {
                 let (_, scheme) = devices
@@ -150,8 +167,18 @@ impl<D: SysDataSource> SysFs<D> {
                     .find(|(name, _)| name == dev_name)
                     .ok_or(FsError::NotFound)?;
                 check_readonly_open_flags(NodeKind::Regular, flags, raw_path)?;
-                let body =
-                    format!("DEVNAME={dev_name}\nSUBSYSTEM={class_name}\nFERRIC_SCHEME={scheme}\n");
+                let body = if let Some((major, minor)) = class_dev_numbers(class_name, dev_name) {
+                    let devnode = match class_name {
+                        "drm" => format!("dri/{dev_name}"),
+                        "input" => format!("input/{dev_name}"),
+                        _ => (*dev_name).to_owned(),
+                    };
+                    format!(
+                        "MAJOR={major}\nMINOR={minor}\nDEVNAME={devnode}\nSUBSYSTEM={class_name}\nFERRIC_SCHEME={scheme}\n"
+                    )
+                } else {
+                    format!("DEVNAME={dev_name}\nSUBSYSTEM={class_name}\nFERRIC_SCHEME={scheme}\n")
+                };
                 Ok(self.insert_file(
                     format!("/class/{class_name}/{dev_name}/uevent"),
                     body.into_bytes(),
@@ -507,18 +534,17 @@ pub fn normalize_pci_bdf(raw: &str) -> String {
 /// a given `/sys/class/<class>` directory.
 #[must_use]
 pub fn class_entries(class_name: &str, schemes: &[String]) -> Vec<(String, String)> {
+    if class_name == "drm" {
+        return crate::enumerate_drm_cards(schemes)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, scheme)| (format!("card{idx}"), scheme))
+            .collect();
+    }
     let mut out = Vec::new();
     let mut idx = 0usize;
     for s in schemes {
         match class_name {
-            "drm" if s.starts_with("display") => {
-                out.push((format!("card{idx}"), s.clone()));
-                idx += 1;
-            }
-            "input" if s == "input" || s.starts_with("input.") => {
-                out.push((format!("event{idx}"), s.clone()));
-                idx += 1;
-            }
             "block"
                 if s.starts_with("disk")
                     || s.starts_with("nvme")
@@ -537,7 +563,35 @@ pub fn class_entries(class_name: &str, schemes: &[String]) -> Vec<(String, Strin
             _ => {}
         }
     }
+    if class_name == "input" {
+        // Expose the two virtual evdev nodes served by `devfsd`
+        // (`/dev/input/event0` keyboard, `/dev/input/event1` pointer).
+        let input_scheme = schemes
+            .iter()
+            .find(|s| *s == "input" || s.starts_with("input."))
+            .cloned()
+            .unwrap_or_else(|| String::from("dev"));
+        out.push((String::from("event0"), input_scheme.clone()));
+        out.push((String::from("event1"), input_scheme));
+    }
     out
+}
+
+fn class_dev_numbers(class_name: &str, dev_name: &str) -> Option<(u64, u64)> {
+    match class_name {
+        "drm" => {
+            let minor = dev_name.strip_prefix("card")?.parse::<u64>().ok()?;
+            Some((ferric_linux_abi::drm_evdev::drm::MAJOR, minor))
+        }
+        "input" => {
+            let idx = dev_name.strip_prefix("event")?.parse::<u64>().ok()?;
+            Some((
+                ferric_linux_abi::drm_evdev::evdev::INPUT_MAJOR,
+                ferric_linux_abi::drm_evdev::evdev::EVDEV_MINOR_BASE.saturating_add(idx),
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -591,12 +645,30 @@ mod tests {
         let drm = fs
             .open("class/drm/card0/uevent", O_RDONLY, root)
             .expect("drm card0");
-        assert!(read_str(&mut fs, drm).contains("FERRIC_SCHEME=display.virtio-gpu"));
+        let drm_uevent = read_str(&mut fs, drm);
+        assert!(drm_uevent.contains("FERRIC_SCHEME=display.virtio-gpu"));
+        assert!(drm_uevent.contains("MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\n"));
+
+        let drm_dev = fs
+            .open("class/drm/card0/dev", O_RDONLY, root)
+            .expect("drm card0 dev");
+        assert_eq!(read_str(&mut fs, drm_dev), "226:0\n");
 
         let input = fs
             .open("class/input/event0/uevent", O_RDONLY, root)
             .expect("input event0");
-        assert!(read_str(&mut fs, input).contains("SUBSYSTEM=input"));
+        let input_uevent = read_str(&mut fs, input);
+        assert!(input_uevent.contains("SUBSYSTEM=input"));
+        assert!(input_uevent.contains("MAJOR=13\nMINOR=64\nDEVNAME=input/event0\n"));
+
+        let ev0_dev = fs
+            .open("class/input/event0/dev", O_RDONLY, root)
+            .expect("ev0 dev");
+        assert_eq!(read_str(&mut fs, ev0_dev), "13:64\n");
+        let ev1_dev = fs
+            .open("class/input/event1/dev", O_RDONLY, root)
+            .expect("ev1 dev");
+        assert_eq!(read_str(&mut fs, ev1_dev), "13:65\n");
 
         assert_eq!(
             fs.open("kernel/uevent_seqnum", O_WRONLY, root)

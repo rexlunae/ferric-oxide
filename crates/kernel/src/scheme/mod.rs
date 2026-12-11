@@ -683,6 +683,26 @@ pub fn init_globals() {
     IrqScheme::init();
 }
 
+/// Kernel-side stat result separating trusted filesystem identity (`stat.st_dev`)
+/// from a character/block device's Linux `rdev` (`(major << 8) | minor`).
+#[cfg(feature = "linux_abi")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelStat {
+    /// Redox `Stat` whose `st_dev` is always the kernel-assigned scheme ID.
+    pub stat: syscall::data::Stat,
+    /// Character/block device number `(major << 8) | minor` reported by the
+    /// backing device scheme, or `0` for non-device files.
+    pub rdev: u64,
+}
+
+#[cfg(feature = "linux_abi")]
+impl KernelStat {
+    /// Wraps a non-device `Stat` with `rdev = 0`.
+    pub const fn plain(stat: syscall::data::Stat) -> Self {
+        Self { stat, rdev: 0 }
+    }
+}
+
 #[allow(unused_variables)]
 pub trait KernelScheme: Send + Sync + 'static {
     fn scheme_root(&self, token: &mut CleanLockToken) -> Result<usize> {
@@ -915,9 +935,14 @@ pub trait KernelScheme: Send + Sync + 'static {
         Err(Error::new(EOPNOTSUPP))
     }
 
-    /// Reads `syscall::Stat` into kernel memory for Linux ABI translation.
+    /// Reads `syscall::Stat` plus character/block `rdev` into kernel memory for
+    /// Linux ABI translation.
+    ///
+    /// `stat.st_dev` always holds the kernel-trusted scheme identifier; `rdev`
+    /// carries the device `(major << 8) | minor` reported by character or block
+    /// device schemes before the kernel overwrites `st_dev`.
     #[cfg(feature = "linux_abi")]
-    fn fstat_kernel(&self, _id: usize, _token: &mut CleanLockToken) -> Result<syscall::data::Stat> {
+    fn fstat_kernel(&self, _id: usize, _token: &mut CleanLockToken) -> Result<KernelStat> {
         Err(Error::new(EBADF))
     }
 

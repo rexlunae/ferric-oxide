@@ -3,7 +3,7 @@
 //! `getrlimit`/`setrlimit`, `prctl`, `ioctl`, and `robust_list` syscalls
 //! (`x86_64` and `aarch64`), gated by `kernel.linux_abi`.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
     mem::size_of,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -11,13 +11,16 @@ use core::{
 
 use arrayvec::ArrayString;
 use ferric_linux_abi::{
+    drm_evdev::{drm, evdev, ioc},
     errno::LinuxErrno,
     proc::{ioctl, prctl, rlimit, wait_flags, CloneArgs, CloneFlags, Rlimit64, CSIGNAL},
     Abi,
 };
 use syscall::{
     data::GlobalSchemes,
-    flag::{CallFlags, F_SETFL, O_NONBLOCK as REDOX_O_NONBLOCK},
+    flag::{
+        CallFlags, F_SETFL, MODE_CHR, MODE_TYPE, O_NONBLOCK as REDOX_O_NONBLOCK,
+    },
     IntRegisters,
 };
 
@@ -762,12 +765,194 @@ pub(super) fn linux_ioctl(
             release_description(desc, token);
             Err(LinuxErrno::ENOTTY)
         }
-        _ => {
-            let desc = file_description(fd, token).map_err(map_err)?;
-            release_description(desc, token);
-            Err(LinuxErrno::ENOTTY)
-        }
+        _ => match ioc::ty(request) {
+            drm::IOCTL_BASE => linux_ioctl_drm(fd, request, arg, token),
+            evdev::IOCTL_BASE => linux_ioctl_evdev(fd, request, arg, token),
+            _ => {
+                let desc = file_description(fd, token).map_err(map_err)?;
+                release_description(desc, token);
+                Err(LinuxErrno::ENOTTY)
+            }
+        },
     }
+}
+
+/// Dispatches a Linux DRM/KMS `ioctl` (`_IOC_TYPE == b'd'`) to a Ferric
+/// `driver-graphics` scheme (`display.*`) using the `redox-ioctl::drm` flat
+/// wire buffer format.
+fn linux_ioctl_drm(
+    fd: FileHandle,
+    request: usize,
+    arg: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let desc = file_description(fd, token).map_err(map_err)?;
+    let res = (|| -> LinuxResult {
+        let (scheme, number) = {
+            let d = desc.read(token.token());
+            (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
+        };
+        let kstat = scheme.fstat_kernel(number, token).map_err(map_err)?;
+        if (kstat.stat.st_mode & MODE_TYPE) != MODE_CHR || (kstat.rdev >> 8) != drm::MAJOR {
+            return Err(LinuxErrno::ENOTTY);
+        }
+        let nr = ioc::nr(request);
+        let Some(spec) = drm::spec_for_nr(nr) else {
+            return Err(LinuxErrno::EOPNOTSUPP);
+        };
+        if ioc::size(request) != spec.user_size {
+            return Err(LinuxErrno::EINVAL);
+        }
+
+        let mut user_struct = vec![0u8; spec.user_size];
+        UserSlice::ro(arg, spec.user_size)
+            .map_err(map_err)?
+            .copy_to_slice(&mut user_struct)
+            .map_err(map_err)?;
+
+        let mut arr_descs: Vec<(usize, usize)> = Vec::with_capacity(spec.arrays.len());
+        let mut total_wire = spec.wire_header_size;
+        for arr in spec.arrays {
+            let Some((ptr, byte_len)) = spec.read_array_desc(&user_struct, arr) else {
+                return Err(LinuxErrno::EINVAL);
+            };
+            total_wire = total_wire
+                .checked_add(byte_len)
+                .ok_or(LinuxErrno::EINVAL)?;
+            if total_wire > crate::memory::PAGE_SIZE {
+                return Err(LinuxErrno::EINVAL);
+            }
+            arr_descs.push((ptr, byte_len));
+        }
+
+        let mut wire = vec![0u8; total_wire];
+        let hdr_dst = wire
+            .get_mut(..spec.wire_header_size)
+            .ok_or(LinuxErrno::EINVAL)?;
+        if !spec.pack_header(&user_struct, hdr_dst) {
+            return Err(LinuxErrno::EINVAL);
+        }
+        let mut cursor = spec.wire_header_size;
+        for &(ptr, byte_len) in &arr_descs {
+            let next = cursor.saturating_add(byte_len);
+            if ptr != 0 && byte_len > 0 {
+                let dst = wire.get_mut(cursor..next).ok_or(LinuxErrno::EINVAL)?;
+                UserSlice::ro(ptr, byte_len)
+                    .map_err(map_err)?
+                    .copy_to_slice(dst)
+                    .map_err(map_err)?;
+            }
+            cursor = next;
+        }
+
+        let call_flags = if spec.writes_back {
+            CallFlags::READ | CallFlags::WRITE
+        } else {
+            CallFlags::WRITE
+        };
+        let ret = scheme
+            .call_kernel(number, &mut wire, call_flags, &[u64::from(spec.nr)], token)
+            .map_err(map_err)?;
+
+        if spec.writes_back {
+            let hdr_src = wire
+                .get(..spec.wire_header_size)
+                .ok_or(LinuxErrno::EIO)?;
+            if !spec.unpack_header(hdr_src, &mut user_struct) {
+                return Err(LinuxErrno::EIO);
+            }
+            let mut cursor = spec.wire_header_size;
+            for &(ptr, byte_len) in &arr_descs {
+                let next = cursor.saturating_add(byte_len);
+                if ptr != 0 && byte_len > 0 {
+                    let src = wire.get(cursor..next).ok_or(LinuxErrno::EIO)?;
+                    UserSlice::wo(ptr, byte_len)
+                        .map_err(map_err)?
+                        .copy_from_slice(src)
+                        .map_err(map_err)?;
+                }
+                cursor = next;
+            }
+            UserSlice::wo(arg, spec.user_size)
+                .map_err(map_err)?
+                .copy_from_slice(&user_struct)
+                .map_err(map_err)?;
+        }
+        Ok(ret)
+    })();
+    release_description(desc, token);
+    res
+}
+
+/// Dispatches a Linux `evdev` `ioctl` (`_IOC_TYPE == b'E'`) to a `/dev/input/event*`
+/// character device served by `devfsd` via `call_kernel`.
+fn linux_ioctl_evdev(
+    fd: FileHandle,
+    request: usize,
+    arg: usize,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let desc = file_description(fd, token).map_err(map_err)?;
+    let res = (|| -> LinuxResult {
+        let (scheme, number) = {
+            let d = desc.read(token.token());
+            (d.scheme_ref.upgrade().map_err(map_err)?, d.number)
+        };
+        let kstat = scheme.fstat_kernel(number, token).map_err(map_err)?;
+        if (kstat.stat.st_mode & MODE_TYPE) != MODE_CHR || (kstat.rdev >> 8) != evdev::INPUT_MAJOR {
+            return Err(LinuxErrno::ENOTTY);
+        }
+
+        let nr = ioc::nr(request);
+        let dir = ioc::dir(request);
+        let size = ioc::size(request);
+        if size > evdev::MAX_IOCTL_PAYLOAD || size > crate::memory::PAGE_SIZE {
+            return Err(LinuxErrno::EINVAL);
+        }
+
+        let mut payload = vec![0u8; size];
+        if nr == evdev::NR_GRAB {
+            // Linux `EVIOCGRAB` passes the integer flag directly in `arg`.
+            if size >= 4
+                && let Some(dst) = payload.get_mut(..4)
+            {
+                dst.copy_from_slice(&(arg as i32).to_ne_bytes());
+            }
+        } else if (dir & ioc::WRITE) != 0 && size > 0 {
+            UserSlice::ro(arg, size)
+                .map_err(map_err)?
+                .copy_to_slice(&mut payload)
+                .map_err(map_err)?;
+        }
+
+        let mut call_flags = CallFlags::empty();
+        if (dir & ioc::READ) != 0 {
+            call_flags |= CallFlags::READ;
+        }
+        if (dir & ioc::WRITE) != 0 || nr == evdev::NR_GRAB {
+            call_flags |= CallFlags::WRITE;
+        }
+
+        let ret = scheme
+            .call_kernel(
+                number,
+                &mut payload,
+                call_flags,
+                &[evdev::EVDEV_CALL_TAG, request as u64],
+                token,
+            )
+            .map_err(map_err)?;
+
+        if (dir & ioc::READ) != 0 && size > 0 {
+            UserSlice::wo(arg, size)
+                .map_err(map_err)?
+                .copy_from_slice(&payload)
+                .map_err(map_err)?;
+        }
+        Ok(ret)
+    })();
+    release_description(desc, token);
+    res
 }
 
 /// Linux `set_robust_list(2)`.

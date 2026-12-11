@@ -79,6 +79,10 @@ impl SchemeSync for ZeroScheme {
     }
 
     fn fstat(&mut self, _id: usize, stat: &mut syscall::Stat, _ctx: &CallerCtx) -> Result<()> {
+        stat.st_dev = match self.0 {
+            Ty::Null => (1 << 8) | 3,
+            Ty::Zero => (1 << 8) | 5,
+        };
         stat.st_mode = 0o666 | MODE_CHR;
         stat.st_size = 0;
         stat.st_blocks = 0;

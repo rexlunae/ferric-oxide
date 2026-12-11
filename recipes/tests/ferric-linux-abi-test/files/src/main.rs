@@ -2,6 +2,7 @@ use std::fs::File;
 use std::process::{Command, ExitCode, Stdio};
 
 const GUEST_PATH: &str = "/usr/lib/ferric-linux-abi-guest";
+const PARITY_PATH: &str = "/usr/lib/ferric-linux-abi-parity";
 const ENOEXEC: i32 = 8;
 
 fn main() -> ExitCode {
@@ -48,6 +49,25 @@ fn main() -> ExitCode {
         if !stdout.contains(expected) {
             eprintln!(
                 "FERRIC_TEST_FAIL linux-abi: missing {expected:?} in stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if std::path::Path::new(PARITY_PATH).exists() {
+        let p_out = match Command::new(PARITY_PATH).output() {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("FERRIC_TEST_FAIL linux-abi: failed to spawn {PARITY_PATH}: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let p_stdout = String::from_utf8_lossy(&p_out.stdout);
+        let p_stderr = String::from_utf8_lossy(&p_out.stderr);
+        if p_out.status.code() != Some(0) || !p_stdout.contains("FERRIC_LINUX_PARITY_OK\n") {
+            eprintln!(
+                "FERRIC_TEST_FAIL linux-abi: parity probe failed (code={:?})\nstdout:\n{p_stdout}\nstderr:\n{p_stderr}",
+                p_out.status.code()
             );
             return ExitCode::FAILURE;
         }

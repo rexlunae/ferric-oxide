@@ -252,9 +252,11 @@ rules.
       `getsid`/`setsid`, `getuid`/`geteuid`/`getgid`/`getegid`,
       `getresuid`/`getresgid`), `umask`, `uname`, `getrandom`,
       `prlimit64`/`getrlimit`/`setrlimit`, `prctl`, `ioctl`
-      (`FIOCLEX`/`FIONCLEX`/`FIONBIO`/`ENOTTY` non-TTY detection),
-      `set_robust_list`/`get_robust_list`, and `exit`/`exit_group` (with
-      `clear_child_tid` cleanup and `vfork` wakeup on all exit paths).
+      (`FIOCLEX`/`FIONCLEX`/`FIONBIO`, DRM/KMS `_IOC_TYPE == 'd'` marshaling to
+      Ferric's `driver-graphics` `redox-ioctl` wire protocol, `evdev`
+      `_IOC_TYPE == 'E'` forwarding to `devfsd`, and `ENOTTY` non-TTY
+      detection), `set_robust_list`/`get_robust_list`, and `exit`/`exit_group`
+      (with `clear_child_tid` cleanup and `vfork` wakeup on all exit paths).
     - Process/thread lifecycle & Linux signals (`linux/proc.rs`,
       `linux/exec.rs`, `linux/signal.rs`): `clone`/`clone3`/`fork`/`vfork`
       (CoW processes, `CLONE_VFORK` parent rendezvous, and `CLONE_THREAD`
@@ -285,22 +287,35 @@ rules.
     + `proc_fd` handoff, and clean `ENOEXEC` rejection when `kernel.linux_abi`
     is disabled) plus Linux normal exit-code and fatal-signal reaping in
     `procmgr`.
-  - `recipes/tests/ferric-linux-abi-test`: end-to-end KVM smoke test executing
-    a freestanding static Linux ELF64 binary plus a freestanding `PT_INTERP`
-    dynamic ELF64 binary and interpreter in QEMU (`config/ferric-smoke.toml`),
-    verifying L2a + L2b + L2c + L3 + L4 syscalls (including caught signals on
-    `sigaltstack`, CoW `fork` + `wait4`, `SIGUSR2` fatal signal reaping,
-    `clone` worker threads + `futex` join, `vfork` + Linux-to-Linux static and
-    `PT_INTERP` `execve`, live `/proc`, `/sys`, and `/dev` scheme daemons,
-    `statfs` superblock magics, `chroot` sysroot isolation, `eventfd2`,
-    `timerfd_*` + `epoll_pwait`, `signalfd4` + `ppoll`, `memfd_create` seals +
-    zero-copy `MAP_SHARED` over `AF_UNIX` `SCM_RIGHTS`, named `AF_UNIX`
-    `bind`/`listen`/`connect`/`accept4` + `SO_PEERCRED`, and abstract
-    `SOCK_SEQPACKET` message boundaries).
-- **Remaining work (L5):**
-  - Cross-tested Linux vs Ferric behavioral test suite, full DRM/evdev ioctl
-    compatibility for unmodified Linux COSMIC Wayland workloads, and
-    performance comparisons on both `x86_64` and `aarch64` (L5).
+    - Graphics & input device endpoints (`crates/linux-abi/src/drm_evdev.rs`,
+      `driver-graphics`, `userspace/linuxfs`, `zerod`, `randd`): separate
+      kernel-trusted `st_dev` and character-device `rdev` (`KernelStat`)
+      reporting `st_rdev` (`major:minor`) in `stat`/`fstat`/`statx` across
+      `/dev/{null,zero,full,random,urandom,input/*,dri/*}`; consistent
+      multi-card `/dev/dri/cardN` and `/sys/class/drm/cardN/{dev,uevent}`
+      enumeration backed by the Linux seat VT from `inputd` with in-kernel
+      DRM/KMS `ioctl` translation (31 implemented commands including
+      `MODE_PAGE_FLIP` with `DRM_EVENT_FLIP_COMPLETE`, `MODE_GETGAMMA`, CRTC/
+      connector/encoder/plane/property/FB/dumb-buffer ioctls, and zero-copy
+      dumb-buffer `mmap`); `/dev/input/event0` (keyboard, `13:64`) and
+      `/dev/input/event1` (pointer, `13:65`) `evdev` character devices wired to
+      live `/scheme/input/consumer` events with `EVIOC*` ioctls, per-client
+      `EVIOCSCLOCKID` timestamps, deferred blocking `read(2)`, and
+      `Response::post_fevent` `poll`/`epoll` wakeups.
+  - `recipes/tests/ferric-linux-abi-test` &
+    `scripts/ferric-ci/test-linux-abi-parity.sh`: end-to-end KVM smoke test
+    executing freestanding static and `PT_INTERP` dynamic Linux ELF64 binaries
+    plus a shared Linux-vs-Ferric behavioral parity probe (`parity.c`) that runs
+    unmodified on both native Linux CI (`host-tools`) and Ferric KVM
+    (`config/ferric-smoke.toml`), verifying L2a–L5 syscalls, `/proc`/`/sys`/
+    `/dev`, `epoll`/`eventfd`/`timerfd`/`signalfd`/`memfd`/`AF_UNIX`,
+    `/dev/input/event*` `evdev`, and `/dev/dri/card0` DRM/KMS when a display
+    driver is active.
+- **Remaining work (L5 graduation):**
+  - Full unmodified Linux COSMIC Wayland desktop session boot validation,
+    overhead measurements against native Redox paths on both `x86_64` and
+    `aarch64`, and promoting `kernel.linux_abi` to default-on once those gates
+    pass.
 
 ## Clean-Room Policy and References
 

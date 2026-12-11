@@ -143,7 +143,7 @@ fn open_executable_file(
         |scheme, _locked, desc_copy, tok| scheme.fstat_kernel(desc_copy.number, tok),
     );
     let st = match stat_res {
-        Ok(st) => st,
+        Ok(kstat) => kstat.stat,
         Err(err) => {
             release_description(desc, token);
             return Err(map_err(err));
