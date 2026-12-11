@@ -449,6 +449,35 @@ fn raw_fpath_of(
     Ok(String::from(s))
 }
 
+/// Resolves the canonical Linux pathname of an open [`LockedFileDescription`]
+/// relative to the current process's root prefix.
+pub(super) fn linux_path_of_description(
+    desc: &Arc<LockedFileDescription>,
+    token: &mut CleanLockToken,
+) -> LinuxResult<String> {
+    let root_prefix = context::current()
+        .read(token.token())
+        .linux
+        .root_prefix
+        .clone();
+    let raw = raw_fpath_of(desc, token)?;
+    Ok(fpath_to_linux_in_root(&raw, &root_prefix))
+}
+
+/// Opens the target of an `AT_EMPTY_PATH` operation: the current working
+/// directory when `dirfd == AT_FDCWD`, or the descriptor identified by `dirfd`.
+fn open_empty_path_target(
+    dirfd: i32,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Arc<LockedFileDescription>> {
+    if dirfd == AT_FDCWD {
+        open_linux_description(AT_FDCWD, ".", REDOX_O_STAT, 0, token)
+    } else {
+        let fd = super::lower_fd(dirfd as usize)?;
+        file_description(fd, token).map_err(map_err)
+    }
+}
+
 /// Returns `true` when `path` contains a complete `..` path component (not a
 /// substring like `build..old`).
 #[inline]
@@ -1341,8 +1370,7 @@ fn stat_at_raw(
         if flags & AT_EMPTY_PATH == 0 {
             return Err(LinuxErrno::ENOENT);
         }
-        let fh = usize::try_from(dirfd_raw).map_err(|_| LinuxErrno::EBADF)?;
-        let desc = file_description(FileHandle::from(fh), token).map_err(map_err)?;
+        let desc = open_empty_path_target(dirfd_raw, token)?;
         let res = kstat_from_description(&desc, token);
         release_description(desc, token);
         return res;
@@ -2625,8 +2653,7 @@ pub(super) fn linux_linkat(
     };
 
     let src_desc = if old_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-        let fd = super::lower_fd(olddirfd as usize)?;
-        file_description(fd, token).map_err(map_err)?
+        open_empty_path_target(olddirfd, token)?
     } else {
         let mut open_flags = REDOX_O_STAT;
         if flags & AT_SYMLINK_FOLLOW == 0 {
@@ -2718,8 +2745,7 @@ pub(super) fn linux_utimensat(
     } else {
         let path = read_user_cstr(path_ptr)?;
         if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-            let fd = super::lower_fd(dirfd as usize)?;
-            file_description(fd, token).map_err(map_err)?
+            open_empty_path_target(dirfd, token)?
         } else {
             let mut open_flags = REDOX_O_STAT;
             if flags & AT_SYMLINK_NOFOLLOW != 0 {

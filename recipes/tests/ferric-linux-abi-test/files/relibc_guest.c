@@ -128,6 +128,22 @@ static void *bitset_waiter_fn(void *arg) {
     return (void *)(uintptr_t)1;
 }
 
+static void *affinity_child_fn(void *arg) {
+    pid_t leader_pid = *(pid_t *)arg;
+    cpu_set_t self_set, leader_set;
+    CPU_ZERO(&self_set);
+    if (sched_getaffinity(0, sizeof(self_set), &self_set) != 0 || !CPU_ISSET(0, &self_set) ||
+        CPU_ISSET(1, &self_set)) {
+        return (void *)(uintptr_t)1;
+    }
+    CPU_ZERO(&leader_set);
+    if (sched_getaffinity(leader_pid, sizeof(leader_set), &leader_set) != 0 ||
+        !CPU_ISSET(0, &leader_set) || CPU_ISSET(1, &leader_set)) {
+        return (void *)(uintptr_t)2;
+    }
+    return NULL;
+}
+
 static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     int *count = (int *)data;
     if (size < sizeof(struct dl_phdr_info) || info->dlpi_phnum == 0 || info->dlpi_phdr == NULL) {
@@ -326,6 +342,16 @@ int main(int argc, char **argv) {
         CPU_ISSET(1, &read_set)) {
         die("sched_getaffinity after pin");
     }
+    /* New pthreads must inherit the pinned affinity and be able to query the leader by pid. */
+    pid_t leader_pid = getpid();
+    pthread_t aff_thr;
+    if (pthread_create(&aff_thr, NULL, affinity_child_fn, &leader_pid) != 0) {
+        die("affinity pthread_create");
+    }
+    void *aff_ret = NULL;
+    if (pthread_join(aff_thr, &aff_ret) != 0 || aff_ret != NULL) {
+        die("affinity inheritance / leader target");
+    }
     if (sched_setaffinity(0, sizeof(orig_set), &orig_set) != 0) die("sched_setaffinity restore");
 
     /* 11. dl_iterate_phdr (callback also invokes dlsym) */
@@ -345,6 +371,7 @@ int main(int argc, char **argv) {
     struct timespec ts[2] = {{1700000000, 0}, {1700000000, 0}};
     if (futimens(fd, ts) != 0) die("futimens");
     if (utimensat(AT_FDCWD, fpath, ts, 0) != 0) die("utimensat");
+    if (utimensat(AT_FDCWD, "", NULL, AT_EMPTY_PATH) != 0) die("utimensat AT_FDCWD AT_EMPTY_PATH");
     if (ftruncate(fd, 4096) != 0) die("ftruncate /tmp file");
     void *fmp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fmp == MAP_FAILED) die("mmap /tmp file");

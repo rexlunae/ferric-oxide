@@ -549,7 +549,7 @@ fn queue_signal_on_context(
 }
 
 /// Finds a live Linux context matching `(target_pid, optional_tid)`.
-fn find_linux_context(
+pub(super) fn find_linux_context(
     target_pid: usize,
     target_tid: Option<usize>,
     token: &mut CleanLockToken,

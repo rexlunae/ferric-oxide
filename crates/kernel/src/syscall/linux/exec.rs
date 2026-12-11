@@ -486,7 +486,9 @@ pub(super) fn linux_execveat(
         let fd = super::lower_fd(dirfd as usize)?;
         let desc = file_description(fd, token).map_err(map_err)?;
         let validated = validate_executable_desc(desc, token)?;
-        (validated, String::from("/proc/self/fd"))
+        let resolved = super::fs::linux_path_of_description(&validated, token)
+            .unwrap_or_else(|_| alloc::format!("/proc/self/fd/{dirfd}"));
+        (validated, resolved)
     } else {
         let mut open_flags = REDOX_O_RDONLY;
         if flags & AT_SYMLINK_NOFOLLOW != 0 {
@@ -494,7 +496,12 @@ pub(super) fn linux_execveat(
         }
         let desc = open_linux_description(dirfd, &path, open_flags, 0, token)?;
         let validated = validate_executable_desc(desc, token)?;
-        (validated, path)
+        let resolved = if dirfd != AT_FDCWD && !path.starts_with('/') {
+            super::fs::linux_path_of_description(&validated, token).unwrap_or(path)
+        } else {
+            path
+        };
+        (validated, resolved)
     };
     linux_execve_desc(arch, main_desc, display_path, argv_ptr, envp_ptr, token)
 }

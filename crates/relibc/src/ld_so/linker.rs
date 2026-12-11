@@ -295,6 +295,8 @@ pub struct Linker {
     tls_size: usize,
     objects: BTreeMap<usize, Arc<DSO>>,
     name_to_object_id_map: BTreeMap<String, usize>,
+    phdr_iter_depth: usize,
+    deferred_unloads: Vec<usize>,
 }
 
 const ROOT_ID: usize = 1;
@@ -309,6 +311,8 @@ impl Linker {
             tls_size: 0,
             objects: BTreeMap::new(),
             name_to_object_id_map: BTreeMap::new(),
+            phdr_iter_depth: 0,
+            deferred_unloads: Vec::new(),
         }
     }
 
@@ -328,9 +332,31 @@ impl Linker {
         Ok(dso.entry_point)
     }
 
-    /// Iterates over all loaded dynamic shared objects in load order.
-    pub fn objects(&self) -> impl Iterator<Item = &Arc<DSO>> {
-        self.objects.values()
+    /// Begins a `dl_iterate_phdr` pass, pinning a snapshot of loaded DSOs and
+    /// deferring final removal of any `dlclose`d objects until
+    /// [`Self::end_phdr_iter`] runs after all snapshots are dropped.
+    pub fn begin_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
+        self.phdr_iter_depth += 1;
+        self.objects.values().cloned().collect()
+    }
+
+    /// Completes a `dl_iterate_phdr` pass after the caller has dropped its
+    /// snapshot `Vec<Arc<DSO>>`, finalizing any deferred `dlclose` unloads
+    /// once no active iteration snapshots remain.
+    pub fn end_phdr_iter(&mut self) {
+        self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
+        if self.phdr_iter_depth == 0 {
+            let pending = core::mem::take(&mut self.deferred_unloads);
+            for id in pending {
+                if let Some(dso) = self.objects.get(&id)
+                    && dso.dlopened
+                    && Arc::strong_count(dso) == 1
+                {
+                    let obj = Arc::clone(dso);
+                    self.unload(obj);
+                }
+            }
+        }
     }
 
     pub fn load_library(
@@ -432,6 +458,16 @@ impl Linker {
 
     pub fn unload(&mut self, obj: Arc<DSO>) {
         if !obj.dlopened {
+            return;
+        }
+
+        if self.phdr_iter_depth > 0 {
+            // Defer final unload until all `dl_iterate_phdr` snapshots have
+            // been dropped; `obj` is dropped here to release the caller's
+            // handle reference.
+            if !self.deferred_unloads.contains(&obj.id) {
+                self.deferred_unloads.push(obj.id);
+            }
             return;
         }
 

@@ -2,7 +2,6 @@
 //!
 //! See <https://www.man7.org/linux/man-pages/man3/dl_iterate_phdr.3.html>.
 
-use alloc::{sync::Arc, vec::Vec};
 use core::ptr;
 use object::{NativeEndian, elf::PT_PHDR, read::elf::ProgramHeader as _};
 
@@ -11,10 +10,7 @@ use crate::{
         elf::{AT_PHDR, AT_PHENT, AT_PHNUM},
         sys_auxv::getauxval,
     },
-    ld_so::{
-        dso::{DSO, ProgramHeader},
-        tcb::Tcb,
-    },
+    ld_so::{dso::ProgramHeader, tcb::Tcb},
     platform::types::{c_char, c_int, c_void, size_t},
 };
 
@@ -61,12 +57,10 @@ pub unsafe extern "C" fn dl_iterate_phdr(
         && !tcb.linker_ptr.is_null()
     {
         // Snapshot DSO references and release the linker lock before invoking
-        // the user callback so callbacks calling `dlsym`/`dlopen` cannot
-        // self-deadlock on the non-reentrant linker mutex.
-        let objects: Vec<Arc<DSO>> = {
-            let linker = unsafe { (*tcb.linker_ptr).lock() };
-            linker.objects().cloned().collect()
-        };
+        // the user callback so callbacks calling `dlsym`/`dlopen`/`dlclose`
+        // cannot self-deadlock. Any `dlclose` during iteration is finalized in
+        // `end_phdr_iter()` after this snapshot is dropped.
+        let objects = unsafe { (*tcb.linker_ptr).lock().begin_phdr_iter() };
         let count = objects.len() as u64;
         let mut ret = 0;
         for dso in &objects {
@@ -86,6 +80,8 @@ pub unsafe extern "C" fn dl_iterate_phdr(
                 break;
             }
         }
+        drop(objects);
+        unsafe { (*tcb.linker_ptr).lock().end_phdr_iter() };
         return ret;
     }
 

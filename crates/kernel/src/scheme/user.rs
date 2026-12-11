@@ -2808,10 +2808,12 @@ impl KernelScheme for UserScheme {
         // Serialize explicitly into a zero-initialized buffer so the 4 bytes of
         // trailing struct padding in each `TimeSpec` never leak stack contents.
         let mut raw = [0u8; 32];
-        for (idx, ts) in times.iter().enumerate() {
-            let base = idx * 16;
-            raw[base..base + 8].copy_from_slice(&ts.tv_sec.to_ne_bytes());
-            raw[base + 8..base + 12].copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+        for (slot, ts) in raw.chunks_exact_mut(16).zip(times.iter()) {
+            let (sec_dst, rest) = slot.split_at_mut(8);
+            sec_dst.copy_from_slice(&ts.tv_sec.to_ne_bytes());
+            if let Some(nsec_dst) = rest.get_mut(..4) {
+                nsec_dst.copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+            }
         }
         let mut address = self.inner.copy_and_capture_tail(&raw, token)?;
         let sqe = Sqe {

@@ -315,8 +315,8 @@ pub(super) fn linux_setresuid(
 ) -> LinuxResult {
     let ids = [ruid, euid, suid, u32::MAX, u32::MAX, u32::MAX];
     let mut raw = [0u8; 24];
-    for (idx, id) in ids.iter().enumerate() {
-        raw[idx * 4..idx * 4 + 4].copy_from_slice(&id.to_ne_bytes());
+    for (dst, id) in raw.chunks_exact_mut(4).zip(ids.iter()) {
+        dst.copy_from_slice(&id.to_ne_bytes());
     }
     call_procmgr(&mut raw, CallFlags::WRITE, &[PROC_CALL_SETRESUGID], token).map(|_| 0)
 }
@@ -330,8 +330,8 @@ pub(super) fn linux_setresgid(
 ) -> LinuxResult {
     let ids = [u32::MAX, u32::MAX, u32::MAX, rgid, egid, sgid];
     let mut raw = [0u8; 24];
-    for (idx, id) in ids.iter().enumerate() {
-        raw[idx * 4..idx * 4 + 4].copy_from_slice(&id.to_ne_bytes());
+    for (dst, id) in raw.chunks_exact_mut(4).zip(ids.iter()) {
+        dst.copy_from_slice(&id.to_ne_bytes());
     }
     call_procmgr(&mut raw, CallFlags::WRITE, &[PROC_CALL_SETRESUGID], token).map(|_| 0)
 }
@@ -1187,12 +1187,14 @@ pub(super) fn linux_clone(
     let arch_state = capture_parent_arch_state(token)?;
     let (proc_fh, proc_desc) = current_proc_description(token)?;
 
-    // Snapshot parent metadata, Linux context state, and shared signal table.
+    // Snapshot parent metadata, scheduler affinity, Linux context state, and
+    // shared signal table.
     let (
         parent_pid,
         parent_euid,
         parent_egid,
         parent_name,
+        parent_affinity,
         parent_linux,
         parent_files,
         parent_addrspace,
@@ -1205,6 +1207,7 @@ pub(super) fn linux_clone(
             g.euid,
             g.egid,
             g.name,
+            g.sched_affinity.to_raw(),
             g.linux.clone(),
             Arc::clone(&g.files),
             addrsp,
@@ -1441,6 +1444,7 @@ pub(super) fn linux_clone(
         child.euid = parent_euid;
         child.egid = parent_egid;
         child.name = parent_name;
+        child.sched_affinity.override_from(&parent_affinity);
         child.files = child_files;
         child.linux = child_linux;
         let old_space = child.set_addr_space(Some(child_addrspace), l4);

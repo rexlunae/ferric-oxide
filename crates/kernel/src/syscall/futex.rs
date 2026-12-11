@@ -163,7 +163,7 @@ fn futex_wake_phys(
     let is_empty = if let Some(futexes) = futexes_map.get_mut(&target_physaddr) {
         let mut idx = 0;
         while woken < max_wake && idx < futexes.len() {
-            if (futexes[idx].bitset & bitset) == 0 {
+            if futexes.get(idx).is_some_and(|e| (e.bitset & bitset) == 0) {
                 idx += 1;
                 continue;
             }

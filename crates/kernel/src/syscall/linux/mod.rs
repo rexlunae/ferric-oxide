@@ -1448,21 +1448,34 @@ fn linux_msync(addr: usize, len: usize, flags: i32, token: &mut CleanLockToken) 
     Ok(0)
 }
 
-fn check_affinity_target_self(pid: i32, token: &mut CleanLockToken) -> LinuxResult<()> {
+fn resolve_affinity_target(
+    pid: i32,
+    require_write_perm: bool,
+    token: &mut CleanLockToken,
+) -> LinuxResult<Arc<context::ContextLock>> {
     if pid < 0 {
         return Err(LinuxErrno::ESRCH);
     }
-    if pid != 0 {
-        let cur = context::current();
-        let guard = cur.read(token.token());
-        let target = pid as usize;
-        let matches_self =
-            target == guard.pid || (guard.linux.tid != 0 && target == guard.linux.tid);
-        if !matches_self {
-            return Err(LinuxErrno::ESRCH);
+    if pid == 0 {
+        return Ok(Arc::clone(&*context::current()));
+    }
+    let target =
+        signal::find_linux_context(0, Some(pid as usize), token).ok_or(LinuxErrno::ESRCH)?;
+    if require_write_perm {
+        let (caller_pid, caller_euid) = {
+            let cur = context::current();
+            let g = cur.read(token.token());
+            (g.pid, g.euid)
+        };
+        let (target_pid, target_euid) = {
+            let g = target.read(token.token());
+            (g.pid, g.euid)
+        };
+        if caller_euid != 0 && caller_pid != target_pid && caller_euid != target_euid {
+            return Err(LinuxErrno::EPERM);
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 fn linux_sched_getaffinity(
@@ -1471,7 +1484,7 @@ fn linux_sched_getaffinity(
     mask_ptr: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    check_affinity_target_self(pid, token)?;
+    let target = resolve_affinity_target(pid, false, token)?;
     let word_bytes = size_of::<usize>();
     if cpusetsize < word_bytes || !cpusetsize.is_multiple_of(word_bytes) {
         return Err(LinuxErrno::EINVAL);
@@ -1481,10 +1494,7 @@ fn linux_sched_getaffinity(
     if cpusetsize < bytes_needed {
         return Err(LinuxErrno::EINVAL);
     }
-    let raw = context::current()
-        .read(token.token())
-        .sched_affinity
-        .to_raw();
+    let raw = target.read(token.token()).sched_affinity.to_raw();
     let mut buf = vec![0u8; bytes_needed];
     let word_bits = usize::BITS as usize;
     for cpu in 0..online {
@@ -1508,7 +1518,7 @@ fn linux_sched_setaffinity(
     mask_ptr: usize,
     token: &mut CleanLockToken,
 ) -> LinuxResult {
-    check_affinity_target_self(pid, token)?;
+    let target = resolve_affinity_target(pid, true, token)?;
     if cpusetsize == 0 {
         return Err(LinuxErrno::EINVAL);
     }
@@ -1535,7 +1545,7 @@ fn linux_sched_setaffinity(
     if !any_online {
         return Err(LinuxErrno::EINVAL);
     }
-    context::current()
+    target
         .write(token.token())
         .sched_affinity
         .override_from(&new_raw);
