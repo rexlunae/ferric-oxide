@@ -154,18 +154,28 @@ pub mod x86_64 {
         pub const FSYNC: usize = 74;
         /// `fdatasync(2)`.
         pub const FDATASYNC: usize = 75;
+        /// `truncate(2)`.
+        pub const TRUNCATE: usize = 76;
         /// `ftruncate(2)`.
         pub const FTRUNCATE: usize = 77;
         /// `getcwd(2)`.
         pub const GETCWD: usize = 79;
         /// `chdir(2)`.
         pub const CHDIR: usize = 80;
+        /// `fchdir(2)`.
+        pub const FCHDIR: usize = 81;
+        /// `rename(2)`.
+        pub const RENAME: usize = 82;
         /// `mkdir(2)`.
         pub const MKDIR: usize = 83;
         /// `rmdir(2)`.
         pub const RMDIR: usize = 84;
+        /// `link(2)`.
+        pub const LINK: usize = 86;
         /// `unlink(2)`.
         pub const UNLINK: usize = 87;
+        /// `symlink(2)`.
+        pub const SYMLINK: usize = 88;
         /// `readlink(2)`.
         pub const READLINK: usize = 89;
         /// `umask(2)`.
@@ -210,6 +220,12 @@ pub mod x86_64 {
         pub const NEWFSTATAT: usize = 262;
         /// `unlinkat(2)`.
         pub const UNLINKAT: usize = 263;
+        /// `renameat(2)`.
+        pub const RENAMEAT: usize = 264;
+        /// `linkat(2)`.
+        pub const LINKAT: usize = 265;
+        /// `symlinkat(2)`.
+        pub const SYMLINKAT: usize = 266;
         /// `readlinkat(2)`.
         pub const READLINKAT: usize = 267;
         /// `faccessat(2)`.
@@ -228,6 +244,8 @@ pub mod x86_64 {
         pub const PIPE2: usize = 293;
         /// `prlimit64(2)`.
         pub const PRLIMIT64: usize = 302;
+        /// `renameat2(2)`.
+        pub const RENAMEAT2: usize = 316;
         /// `getrandom(2)`.
         pub const GETRANDOM: usize = 318;
         /// `memfd_create(2)`.
@@ -236,6 +254,8 @@ pub mod x86_64 {
         pub const STATX: usize = 332;
         /// `clone3(2)`.
         pub const CLONE3: usize = 435;
+        /// `faccessat2(2)`.
+        pub const FACCESSAT2: usize = 439;
     }
 
     /// `arch_prctl(2)` sub-operation codes on `x86_64`.
@@ -374,12 +394,22 @@ pub mod aarch64 {
         pub const MKDIRAT: usize = 34;
         /// `unlinkat(2)`.
         pub const UNLINKAT: usize = 35;
+        /// `symlinkat(2)`.
+        pub const SYMLINKAT: usize = 36;
+        /// `linkat(2)`.
+        pub const LINKAT: usize = 37;
+        /// `renameat(2)`.
+        pub const RENAMEAT: usize = 38;
+        /// `truncate(2)`.
+        pub const TRUNCATE: usize = 45;
         /// `ftruncate(2)`.
         pub const FTRUNCATE: usize = 46;
         /// `faccessat(2)`.
         pub const FACCESSAT: usize = 48;
         /// `chdir(2)`.
         pub const CHDIR: usize = 49;
+        /// `fchdir(2)`.
+        pub const FCHDIR: usize = 50;
         /// `openat(2)`.
         pub const OPENAT: usize = 56;
         /// `close(2)`.
@@ -498,6 +528,8 @@ pub mod aarch64 {
         pub const WAIT4: usize = 260;
         /// `prlimit64(2)`.
         pub const PRLIMIT64: usize = 261;
+        /// `renameat2(2)`.
+        pub const RENAMEAT2: usize = 276;
         /// `getrandom(2)`.
         pub const GETRANDOM: usize = 278;
         /// `memfd_create(2)`.
@@ -506,6 +538,8 @@ pub mod aarch64 {
         pub const STATX: usize = 291;
         /// `clone3(2)`.
         pub const CLONE3: usize = 435;
+        /// `faccessat2(2)`.
+        pub const FACCESSAT2: usize = 439;
     }
 
     /// Linux `aarch64` (asm-generic 64-bit) `struct stat` (128 bytes).
@@ -653,6 +687,8 @@ pub enum LinuxSyscall {
     Access,
     /// `faccessat(2)`.
     FaccessAt,
+    /// `faccessat2(2)`.
+    FaccessAt2,
     /// `pipe(2)` (`x86_64` legacy).
     Pipe,
     /// `pipe2(2)`.
@@ -731,22 +767,40 @@ pub enum LinuxSyscall {
     Fsync,
     /// `fdatasync(2)`.
     Fdatasync,
+    /// `truncate(2)`.
+    Truncate,
     /// `ftruncate(2)`.
     Ftruncate,
     /// `getcwd(2)`.
     Getcwd,
     /// `chdir(2)`.
     Chdir,
+    /// `fchdir(2)`.
+    Fchdir,
+    /// `rename(2)` (`x86_64` legacy).
+    Rename,
+    /// `renameat(2)`.
+    RenameAt,
+    /// `renameat2(2)`.
+    RenameAt2,
     /// `mkdir(2)` (`x86_64` legacy).
     Mkdir,
     /// `mkdirat(2)`.
     MkdirAt,
     /// `rmdir(2)` (`x86_64` legacy).
     Rmdir,
+    /// `link(2)` (`x86_64` legacy).
+    Link,
+    /// `linkat(2)`.
+    LinkAt,
     /// `unlink(2)` (`x86_64` legacy).
     Unlink,
     /// `unlinkat(2)`.
     UnlinkAt,
+    /// `symlink(2)` (`x86_64` legacy).
+    Symlink,
+    /// `symlinkat(2)`.
+    SymlinkAt,
     /// `readlink(2)` (`x86_64` legacy).
     Readlink,
     /// `readlinkat(2)`.
@@ -847,12 +901,17 @@ impl LinuxSyscall {
             n::FCNTL => Some(Self::Fcntl),
             n::FSYNC => Some(Self::Fsync),
             n::FDATASYNC => Some(Self::Fdatasync),
+            n::TRUNCATE => Some(Self::Truncate),
             n::FTRUNCATE => Some(Self::Ftruncate),
             n::GETCWD => Some(Self::Getcwd),
             n::CHDIR => Some(Self::Chdir),
+            n::FCHDIR => Some(Self::Fchdir),
+            n::RENAME => Some(Self::Rename),
             n::MKDIR => Some(Self::Mkdir),
             n::RMDIR => Some(Self::Rmdir),
+            n::LINK => Some(Self::Link),
             n::UNLINK => Some(Self::Unlink),
+            n::SYMLINK => Some(Self::Symlink),
             n::READLINK => Some(Self::Readlink),
             n::UMASK => Some(Self::Umask),
             n::GETUID => Some(Self::Getuid),
@@ -875,6 +934,9 @@ impl LinuxSyscall {
             n::MKDIRAT => Some(Self::MkdirAt),
             n::NEWFSTATAT => Some(Self::NewFstatAt),
             n::UNLINKAT => Some(Self::UnlinkAt),
+            n::RENAMEAT => Some(Self::RenameAt),
+            n::LINKAT => Some(Self::LinkAt),
+            n::SYMLINKAT => Some(Self::SymlinkAt),
             n::READLINKAT => Some(Self::ReadlinkAt),
             n::FACCESSAT => Some(Self::FaccessAt),
             n::PPOLL => Some(Self::Ppoll),
@@ -884,10 +946,12 @@ impl LinuxSyscall {
             n::DUP3 => Some(Self::Dup3),
             n::PIPE2 => Some(Self::Pipe2),
             n::PRLIMIT64 => Some(Self::Prlimit64),
+            n::RENAMEAT2 => Some(Self::RenameAt2),
             n::GETRANDOM => Some(Self::Getrandom),
             n::MEMFD_CREATE => Some(Self::MemfdCreate),
             n::STATX => Some(Self::Statx),
             n::CLONE3 => Some(Self::Clone3),
+            n::FACCESSAT2 => Some(Self::FaccessAt2),
             _ => None,
         }
     }
@@ -906,9 +970,14 @@ impl LinuxSyscall {
             n::IOCTL => Some(Self::Ioctl),
             n::MKDIRAT => Some(Self::MkdirAt),
             n::UNLINKAT => Some(Self::UnlinkAt),
+            n::SYMLINKAT => Some(Self::SymlinkAt),
+            n::LINKAT => Some(Self::LinkAt),
+            n::RENAMEAT => Some(Self::RenameAt),
+            n::TRUNCATE => Some(Self::Truncate),
             n::FTRUNCATE => Some(Self::Ftruncate),
             n::FACCESSAT => Some(Self::FaccessAt),
             n::CHDIR => Some(Self::Chdir),
+            n::FCHDIR => Some(Self::Fchdir),
             n::OPENAT => Some(Self::OpenAt),
             n::CLOSE => Some(Self::Close),
             n::PIPE2 => Some(Self::Pipe2),
@@ -968,10 +1037,12 @@ impl LinuxSyscall {
             n::MADVISE => Some(Self::Madvise),
             n::WAIT4 => Some(Self::Wait4),
             n::PRLIMIT64 => Some(Self::Prlimit64),
+            n::RENAMEAT2 => Some(Self::RenameAt2),
             n::GETRANDOM => Some(Self::Getrandom),
             n::MEMFD_CREATE => Some(Self::MemfdCreate),
             n::STATX => Some(Self::Statx),
             n::CLONE3 => Some(Self::Clone3),
+            n::FACCESSAT2 => Some(Self::FaccessAt2),
             _ => None,
         }
     }

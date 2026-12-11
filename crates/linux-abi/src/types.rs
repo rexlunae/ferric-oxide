@@ -13,6 +13,41 @@ use crate::arch::Arch;
 /// Special `dirfd` sentinel meaning "current working directory" for `*at(2)`
 /// syscalls (`openat`, `newfstatat`, `unlinkat`, etc.).
 pub const AT_FDCWD: i32 = -100;
+/// Do not follow symbolic links (`AT_SYMLINK_NOFOLLOW`).
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+/// Remove directory instead of unlinking file (`AT_REMOVEDIR`), or check
+/// access using effective IDs (`AT_EACCESS`).
+pub const AT_REMOVEDIR: u32 = 0x200;
+/// Check access using effective IDs (`AT_EACCESS`).
+pub const AT_EACCESS: u32 = 0x200;
+/// Follow symbolic links (`AT_SYMLINK_FOLLOW`).
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+/// Operate on `dirfd` itself when `pathname` is empty (`AT_EMPTY_PATH`).
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// Fail `renameat2(2)` with `EEXIST` if the destination exists (`RENAME_NOREPLACE`).
+pub const RENAME_NOREPLACE: u32 = 1 << 0;
+/// Atomically exchange source and destination (`RENAME_EXCHANGE`).
+pub const RENAME_EXCHANGE: u32 = 1 << 1;
+
+/// Permit `mremap(2)` to move the mapping to a new address (`MREMAP_MAYMOVE`).
+pub const MREMAP_MAYMOVE: usize = 1;
+/// Move the mapping to the exact address in `new_address` (`MREMAP_FIXED`).
+pub const MREMAP_FIXED: usize = 2;
+/// Do not unmap the old mapping (`MREMAP_DONTUNMAP`).
+pub const MREMAP_DONTUNMAP: usize = 4;
+
+/// `access(2)` / `faccessat(2)` existence test (`F_OK`).
+pub const F_OK: u32 = 0;
+/// `access(2)` / `faccessat(2)` execute permission test (`X_OK`).
+pub const X_OK: u32 = 1;
+/// `access(2)` / `faccessat(2)` write permission test (`W_OK`).
+pub const W_OK: u32 = 2;
+/// `access(2)` / `faccessat(2)` read permission test (`R_OK`).
+pub const R_OK: u32 = 4;
+
+/// `statx(2)` basic stats mask (`STATX_BASIC_STATS`).
+pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 
 /// Maximum `iovec` entries accepted by `readv(2)` / `writev(2)` (`UIO_MAXIOV`).
 pub const UIO_MAXIOV: usize = 1024;
@@ -278,12 +313,24 @@ impl FcntlCmd {
     }
 }
 
-/// Linux `O_CLOEXEC` flag bit (identical on `x86_64` and `aarch64`).
-pub const O_CLOEXEC: u32 = 0o200_0000;
+/// Linux `O_CREAT` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_CREAT: u32 = 0o000_0100;
+/// Linux `O_EXCL` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_EXCL: u32 = 0o000_0200;
+/// Linux `O_TRUNC` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_TRUNC: u32 = 0o000_1000;
 /// Linux `O_APPEND` flag bit (identical on `x86_64` and `aarch64`).
 pub const O_APPEND: u32 = 0o000_2000;
 /// Linux `O_NONBLOCK` flag bit (identical on `x86_64` and `aarch64`).
 pub const O_NONBLOCK: u32 = 0o000_4000;
+/// Linux `O_DSYNC` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_DSYNC: u32 = 0o001_0000;
+/// Linux `O_CLOEXEC` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_CLOEXEC: u32 = 0o200_0000;
+/// Linux `O_SYNC` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_SYNC: u32 = 0o401_0000;
+/// Linux `O_PATH` flag bit (identical on `x86_64` and `aarch64`).
+pub const O_PATH: u32 = 0o1000_0000;
 /// Linux `O_ACCMODE` mask (`O_RDONLY = 0`, `O_WRONLY = 1`, `O_RDWR = 2`).
 pub const O_ACCMODE: u32 = 0o3;
 /// Linux `O_RDONLY`.
@@ -295,13 +342,257 @@ pub const O_RDWR: u32 = 2;
 /// Linux `FD_CLOEXEC` descriptor flag for `F_GETFD`/`F_SETFD`.
 pub const FD_CLOEXEC: usize = 1;
 
-// Redox `syscall::flag::O_*` bit positions (for `F_GETFL`/`F_SETFL` translation).
+// Redox `syscall::flag::O_*` bit positions (for `openat` and `F_GETFL`/`F_SETFL` translation).
 const REDOX_O_RDONLY: u32 = 0x0001_0000;
 const REDOX_O_WRONLY: u32 = 0x0002_0000;
 const REDOX_O_RDWR: u32 = 0x0003_0000;
 const REDOX_O_ACCMODE: u32 = REDOX_O_RDONLY | REDOX_O_WRONLY | REDOX_O_RDWR;
 const REDOX_O_NONBLOCK: u32 = 0x0004_0000;
 const REDOX_O_APPEND: u32 = 0x0008_0000;
+const REDOX_O_FSYNC: u32 = 0x0080_0000;
+const REDOX_O_CREAT: u32 = 0x0200_0000;
+const REDOX_O_TRUNC: u32 = 0x0400_0000;
+const REDOX_O_EXCL: u32 = 0x0800_0000;
+const REDOX_O_DIRECTORY: u32 = 0x1000_0000;
+const REDOX_O_STAT: u32 = 0x2000_0000;
+const REDOX_O_NOFOLLOW: u32 = 0x8000_0000;
+const REDOX_O_FCNTL_MASK: u32 = REDOX_O_NONBLOCK | REDOX_O_APPEND | REDOX_O_FSYNC;
+
+/// Result of translating Linux `open(2)`/`openat(2)` flags and mode into
+/// Ferric/Redox scheme `kopenat` parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxOpenTranslation {
+    /// Redox `O_*` open flags combined with the masked creation mode in bits `0..12`.
+    pub redox_flags: usize,
+    /// Redox `O_FCNTL_MASK` subset passed as `fcntl_flags`.
+    pub redox_fcntl_flags: u32,
+    /// Whether `FD_CLOEXEC` must be set on the installed descriptor.
+    pub cloexec: bool,
+    /// Whether `O_NOFOLLOW` was requested.
+    pub nofollow: bool,
+    /// Whether `O_DIRECTORY` was requested.
+    pub directory: bool,
+    /// Whether `O_PATH` was requested (opens a metadata-only handle).
+    pub path_only: bool,
+}
+
+/// Translates Linux `openat(2)` `flags`, `mode`, and `umask` for `arch` into
+/// Ferric/Redox `kopenat` flags.
+pub const fn linux_open_flags_to_redox(
+    arch: Arch,
+    linux_flags: u32,
+    mode: u32,
+    umask: u32,
+) -> LinuxOpenTranslation {
+    let path_only = linux_flags & O_PATH != 0;
+    let cloexec = linux_flags & O_CLOEXEC != 0;
+    let directory = linux_flags & o_directory_bit(arch) != 0;
+    let nofollow = linux_flags & o_nofollow_bit(arch) != 0;
+
+    let mut redox = if path_only {
+        REDOX_O_STAT
+    } else {
+        match linux_flags & O_ACCMODE {
+            O_WRONLY => REDOX_O_WRONLY,
+            O_RDWR => REDOX_O_RDWR,
+            _ => REDOX_O_RDONLY,
+        }
+    };
+
+    if !path_only {
+        if linux_flags & O_NONBLOCK != 0 {
+            redox |= REDOX_O_NONBLOCK;
+        }
+        if linux_flags & O_APPEND != 0 {
+            redox |= REDOX_O_APPEND;
+        }
+        if linux_flags & (O_SYNC | O_DSYNC) != 0 {
+            redox |= REDOX_O_FSYNC;
+        }
+        if linux_flags & O_CREAT != 0 {
+            redox |= REDOX_O_CREAT;
+            let masked_mode = (mode & 0o7777) & !(umask & 0o777);
+            redox |= masked_mode;
+        }
+        if linux_flags & O_TRUNC != 0 {
+            redox |= REDOX_O_TRUNC;
+        }
+        if linux_flags & O_EXCL != 0 {
+            redox |= REDOX_O_EXCL;
+        }
+    }
+    if directory {
+        redox |= REDOX_O_DIRECTORY;
+    }
+    if nofollow {
+        redox |= REDOX_O_NOFOLLOW;
+    }
+
+    LinuxOpenTranslation {
+        redox_flags: redox as usize,
+        redox_fcntl_flags: redox & REDOX_O_FCNTL_MASK,
+        cloexec,
+        nofollow,
+        directory,
+        path_only,
+    }
+}
+
+/// Linux `struct statx_timestamp` (16 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct StatxTimestamp {
+    /// Whole seconds since the Unix epoch.
+    pub tv_sec: i64,
+    /// Nanoseconds (`0..1_000_000_000`).
+    pub tv_nsec: u32,
+    /// Reserved padding.
+    pub _reserved: i32,
+}
+
+const _: () = assert!(size_of::<StatxTimestamp>() == 16);
+
+/// Linux `struct statx` (256 bytes, identical on `x86_64` and `aarch64`).
+///
+/// Reference: Linux `statx(2)` manual page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Statx {
+    /// Mask of filled fields (`STATX_*`).
+    pub stx_mask: u32,
+    /// Preferred I/O block size.
+    pub stx_blksize: u32,
+    /// Extra file attribute indicators.
+    pub stx_attributes: u64,
+    /// Number of hard links.
+    pub stx_nlink: u32,
+    /// Owner user ID.
+    pub stx_uid: u32,
+    /// Owner group ID.
+    pub stx_gid: u32,
+    /// File type and mode.
+    pub stx_mode: u16,
+    /// Reserved padding.
+    pub _spare0: [u16; 1],
+    /// Inode number.
+    pub stx_ino: u64,
+    /// Total size in bytes.
+    pub stx_size: u64,
+    /// Number of 512-byte blocks allocated.
+    pub stx_blocks: u64,
+    /// Mask of supported `stx_attributes` bits.
+    pub stx_attributes_mask: u64,
+    /// Last access timestamp.
+    pub stx_atime: StatxTimestamp,
+    /// Creation (birth) timestamp.
+    pub stx_btime: StatxTimestamp,
+    /// Last status change timestamp.
+    pub stx_ctime: StatxTimestamp,
+    /// Last modification timestamp.
+    pub stx_mtime: StatxTimestamp,
+    /// Major device number (for device files).
+    pub stx_rdev_major: u32,
+    /// Minor device number (for device files).
+    pub stx_rdev_minor: u32,
+    /// Major device number of containing filesystem.
+    pub stx_dev_major: u32,
+    /// Minor device number of containing filesystem.
+    pub stx_dev_minor: u32,
+    /// Mount ID.
+    pub stx_mnt_id: u64,
+    /// Direct I/O memory alignment.
+    pub stx_dio_mem_align: u32,
+    /// Direct I/O offset alignment.
+    pub stx_dio_offset_align: u32,
+    /// Reserved trailing padding.
+    pub _spare3: [u64; 12],
+}
+
+const _: () = assert!(size_of::<Statx>() == 256);
+
+impl Statx {
+    /// Serializes this `struct statx` into its exact 256-byte native-endian
+    /// ABI layout without `unsafe`.
+    pub fn to_bytes(&self) -> [u8; 256] {
+        let mut out = [0u8; 256];
+        let mut put = |off: usize, src: &[u8]| {
+            if let Some(dst) = out.get_mut(off..off.saturating_add(src.len())) {
+                dst.copy_from_slice(src);
+            }
+        };
+        put(0, &self.stx_mask.to_ne_bytes());
+        put(4, &self.stx_blksize.to_ne_bytes());
+        put(8, &self.stx_attributes.to_ne_bytes());
+        put(16, &self.stx_nlink.to_ne_bytes());
+        put(20, &self.stx_uid.to_ne_bytes());
+        put(24, &self.stx_gid.to_ne_bytes());
+        put(28, &self.stx_mode.to_ne_bytes());
+        put(32, &self.stx_ino.to_ne_bytes());
+        put(40, &self.stx_size.to_ne_bytes());
+        put(48, &self.stx_blocks.to_ne_bytes());
+        put(56, &self.stx_attributes_mask.to_ne_bytes());
+        put(64, &self.stx_atime.tv_sec.to_ne_bytes());
+        put(72, &self.stx_atime.tv_nsec.to_ne_bytes());
+        put(80, &self.stx_btime.tv_sec.to_ne_bytes());
+        put(88, &self.stx_btime.tv_nsec.to_ne_bytes());
+        put(96, &self.stx_ctime.tv_sec.to_ne_bytes());
+        put(104, &self.stx_ctime.tv_nsec.to_ne_bytes());
+        put(112, &self.stx_mtime.tv_sec.to_ne_bytes());
+        put(120, &self.stx_mtime.tv_nsec.to_ne_bytes());
+        put(128, &self.stx_rdev_major.to_ne_bytes());
+        put(132, &self.stx_rdev_minor.to_ne_bytes());
+        put(136, &self.stx_dev_major.to_ne_bytes());
+        put(140, &self.stx_dev_minor.to_ne_bytes());
+        put(144, &self.stx_mnt_id.to_ne_bytes());
+        put(152, &self.stx_dio_mem_align.to_ne_bytes());
+        put(156, &self.stx_dio_offset_align.to_ne_bytes());
+        out
+    }
+}
+
+/// Encodes one 8-byte-aligned Linux `struct linux_dirent64` entry into `out`.
+///
+/// Layout: `d_ino: u64` (0..8), `d_off: i64` (8..16), `d_reclen: u16` (16..18),
+/// `d_type: u8` (18), `d_name: [u8]` + NUL + zero padding to an 8-byte boundary.
+///
+/// Returns `Some(reclen)` on success, or `None` if `out` is too small or
+/// `name` is too long to represent in `u16`.
+pub fn encode_linux_dirent64(
+    ino: u64,
+    off: i64,
+    d_type: u8,
+    name: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let raw_len = 19usize.checked_add(name.len())?.checked_add(1)?;
+    let reclen = raw_len.checked_next_multiple_of(8)?;
+    let reclen_u16 = u16::try_from(reclen).ok()?;
+    let dst = out.get_mut(..reclen)?;
+    dst.fill(0);
+    dst.get_mut(0..8)?.copy_from_slice(&ino.to_ne_bytes());
+    dst.get_mut(8..16)?.copy_from_slice(&off.to_ne_bytes());
+    dst.get_mut(16..18)?
+        .copy_from_slice(&reclen_u16.to_ne_bytes());
+    *dst.get_mut(18)? = d_type;
+    dst.get_mut(19..19usize.checked_add(name.len())?)?
+        .copy_from_slice(name);
+    Some(reclen)
+}
+
+/// Maps a POSIX/Redox `st_mode` file-type field (`st_mode & 0xF000`) to a
+/// Linux `d_type` byte for `getdents64(2)`.
+pub const fn mode_to_linux_d_type(mode: u16) -> u8 {
+    match mode & 0xF000 {
+        0x1000 => 1,  // DT_FIFO
+        0x2000 => 2,  // DT_CHR
+        0x4000 => 4,  // DT_DIR
+        0x6000 => 6,  // DT_BLK
+        0x8000 => 8,  // DT_REG
+        0xA000 => 10, // DT_LNK
+        0xC000 => 12, // DT_SOCK
+        _ => 0,       // DT_UNKNOWN
+    }
+}
 
 /// Translates Redox open/status flags (`O_RDONLY`/`O_WRONLY`/`O_RDWR`,
 /// `O_NONBLOCK`, `O_APPEND`) into Linux `fcntl(F_GETFL)` flags.
@@ -417,6 +708,49 @@ mod tests {
         assert_eq!(
             redox_status_flags_to_linux(kept_mode),
             O_RDONLY | O_NONBLOCK
+        );
+    }
+
+    #[test]
+    fn open_flags_statx_and_dirent64_encode_cleanly() {
+        let tr = linux_open_flags_to_redox(
+            Arch::X86_64,
+            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+            0o666,
+            0o022,
+        );
+        assert!(tr.cloexec);
+        assert_eq!(tr.redox_flags & 0o777, 0o644);
+        assert_ne!(tr.redox_flags & (REDOX_O_CREAT as usize), 0);
+        assert_ne!(tr.redox_flags & (REDOX_O_TRUNC as usize), 0);
+
+        let aarch_dir = linux_open_flags_to_redox(
+            Arch::Aarch64,
+            o_directory_bit(Arch::Aarch64) | o_nofollow_bit(Arch::Aarch64),
+            0,
+            0o022,
+        );
+        assert!(aarch_dir.directory);
+        assert!(aarch_dir.nofollow);
+
+        let stx = Statx {
+            stx_mask: STATX_BASIC_STATS,
+            stx_mode: 0o100_644,
+            stx_size: 1234,
+            ..Default::default()
+        };
+        assert_eq!(stx.to_bytes().len(), 256);
+
+        let mut buf = [0u8; 64];
+        let len = encode_linux_dirent64(42, 7, mode_to_linux_d_type(0x8000), b"hello", &mut buf)
+            .expect("dirent fits");
+        assert_eq!(len % 8, 0);
+        assert_eq!(len, 32);
+        assert_eq!(buf[18], 8);
+        assert_eq!(&buf[19..25], b"hello\0");
+        assert_eq!(
+            encode_linux_dirent64(42, 7, 8, b"hello", &mut buf[..16]),
+            None
         );
     }
 }

@@ -459,6 +459,24 @@ impl UserInner {
         buf: &[u8],
         token: &mut CleanLockToken,
     ) -> Result<CaptureGuard<false, false>> {
+        if buf.is_empty() {
+            return Ok(CaptureGuard {
+                destroyed: false,
+                base: DANGLING,
+                len: 0,
+                head: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                tail: CopyInfo {
+                    src: None,
+                    dst: None,
+                },
+                span: PageSpan::empty(),
+                middle: Bounce::none(),
+                addrsp: None,
+            });
+        }
         let dst_addr_space = {
             Arc::clone(
                 self.context
@@ -504,6 +522,80 @@ impl UserInner {
         let base = dst_page.start_address().data();
         let len = buf.len();
 
+        Ok(CaptureGuard {
+            base,
+            len,
+            destroyed: false,
+            head: CopyInfo {
+                src: Some(tail),
+                dst: None,
+            },
+            tail: CopyInfo {
+                src: None,
+                dst: None,
+            },
+            span: {
+                let (first_page, page_count, _offset) = page_range_containing(base, len);
+                PageSpan::new(first_page, page_count)
+            },
+            middle: Bounce::none(),
+            addrsp: Some(dst_addr_space),
+        })
+    }
+
+    /// Maps a zeroed kernel-owned `BorrowedHtBuf` page (`len <= PAGE_SIZE`)
+    /// read-write into the scheme daemon's address space so kernel callers
+    /// (such as the Linux ABI translator) can invoke scheme operations and
+    /// copy the daemon's reply into kernel memory without touching user pages.
+    #[cfg(feature = "linux_abi")]
+    fn capture_kernel_wo(
+        &self,
+        len: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<CaptureGuard<false, false>> {
+        if len == 0 || len > PAGE_SIZE {
+            return Err(Error::new(EINVAL));
+        }
+        let dst_addr_space = {
+            Arc::clone(
+                self.context
+                    .upgrade()
+                    .ok_or(Error::new(ENODEV))?
+                    .read(token.token())
+                    .addr_space()?,
+            )
+        };
+        let mut tail = BorrowedHtBuf::tail_locked(token.downgrade())?;
+        let tail_frame = tail.frame();
+        if let Some(slice) = tail.buf_mut().get_mut(..len) {
+            slice.fill(0);
+        }
+
+        let is_pinned = true;
+        let dst_page = {
+            let mut lock_token = token.token();
+            dst_addr_space
+                .acquire_write(lock_token.downgrade())
+                .mmap_anywhere(
+                    &dst_addr_space,
+                    ONE,
+                    MapFlags::PROT_READ | MapFlags::PROT_WRITE,
+                    |dst_page, flags, mapper, flusher| {
+                        Grant::allocated_shared_one_page(
+                            tail_frame, dst_page, flags, mapper, flusher, is_pinned,
+                        )
+                    },
+                )
+        };
+        let dst_page = match dst_page {
+            Ok(page) => page,
+            Err(error) => {
+                tail.into_drop(token);
+                return Err(error);
+            }
+        };
+
+        let base = dst_page.start_address().data();
         Ok(CaptureGuard {
             base,
             len,
@@ -861,7 +953,7 @@ impl UserInner {
                     );
                 }
                 Ok(byte_count)
-            },
+            }
             // If there were no requests and O_NONBLOCK was used (EAGAIN), or some other error
             // occurred, return that.
             Err(error) => Err(error),
@@ -1555,6 +1647,43 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
         // Safe to ignore as we're already dropped all that need drop
         let _ = ManuallyDrop::new(self);
         result.and(cleanup)
+    }
+
+    /// Unmaps the scheme-visible page first, copies `copy_len` bytes from the
+    /// kernel-owned `head` buffer into `dst`, and releases the frame cleanly.
+    #[cfg(feature = "linux_abi")]
+    pub fn release_copy_to(
+        mut self,
+        dst: &mut [u8],
+        copy_len: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        self.destroyed = true;
+        let mut unmap_res = Ok(());
+        if let Some(addrsp) = self.addrsp.take() {
+            let unpin = true;
+            if !self.span.is_empty() {
+                unmap_res = addrsp.munmap(self.span, unpin, token).map(|res| {
+                    handle_notify_files(res, token);
+                });
+            }
+            if let Some(addrsp) = Arc::into_inner(addrsp) {
+                addrsp.into_drop(token);
+            }
+        }
+        if let Some(src) = self.head.src.take() {
+            let n = copy_len.min(dst.len()).min(self.len);
+            if let (Some(d), Some(s)) = (dst.get_mut(..n), src.buf().get(..n)) {
+                d.copy_from_slice(s);
+            }
+            src.into_drop(token);
+        }
+        if let Some(src) = self.tail.src.take() {
+            src.into_drop(token);
+        }
+        drop(mem::take(&mut self.middle));
+        let _ = ManuallyDrop::new(self);
+        unmap_res
     }
 }
 impl<const READ: bool, const WRITE: bool> Drop for CaptureGuard<READ, WRITE> {
@@ -2332,6 +2461,193 @@ impl KernelScheme for UserScheme {
         };
         let metadata = StdFsCallMeta::new(kind, arg1, arg2);
         self.kstdfscall(fds, kind, desc, payload, flags, metadata, token)
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn fstat_kernel(&self, file: usize, token: &mut CleanLockToken) -> Result<syscall::data::Stat> {
+        let mut st = syscall::data::Stat::default();
+        let stat_len = size_of::<syscall::data::Stat>();
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(stat_len, token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Fstat,
+            [file, address.base(), address.len()],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(_) => {
+                address.release_copy_to(&mut st, stat_len, token)?;
+                st.st_dev = self.inner.scheme_id.get() as u64;
+                Ok(st)
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn fpath_kernel(
+        &self,
+        file: usize,
+        buf: &mut [u8],
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let req_len = buf.len().min(PAGE_SIZE);
+        if req_len == 0 {
+            return Ok(0);
+        }
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(req_len, token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Fpath,
+            [file, address.base(), address.len()],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(n) => {
+                address.release_copy_to(buf, n, token)?;
+                Ok(n.min(req_len))
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn read_kernel(
+        &self,
+        file: usize,
+        buf: &mut [u8],
+        offset: u64,
+        flags: u32,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let req_len = buf.len().min(PAGE_SIZE);
+        if req_len == 0 {
+            return Ok(0);
+        }
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(req_len, token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Read,
+            [
+                file as u64,
+                address.base() as u64,
+                address.len() as u64,
+                offset,
+                u64::from(flags),
+            ],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(n) => {
+                address.release_copy_to(buf, n, token)?;
+                Ok(n.min(req_len))
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn getdents_kernel(
+        &self,
+        file: usize,
+        buf: &mut [u8],
+        header_size: u16,
+        opaque_id_start: u64,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let req_len = buf.len().min(PAGE_SIZE);
+        if req_len == 0 {
+            return Ok(0);
+        }
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.capture_kernel_wo(req_len, token)?;
+        let meta = StdFsCallMeta::new(
+            StdFsCallKind::Getdents,
+            opaque_id_start,
+            u64::from(header_size),
+        );
+        let sqe = Sqe {
+            opcode: Opcode::StdFsCall as u8,
+            sqe_flags: SqeFlags::empty(),
+            _rsvd: 0,
+            tag: match self.inner.next_id(token) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = address.release(token);
+                    return Err(err);
+                }
+            },
+            caller: ctx.pid as u64,
+            args: [
+                file as u64,
+                address.base() as u64,
+                address.len() as u64,
+                meta[0],
+                meta[1],
+                meta[2],
+            ],
+        };
+        let call_res = self.inner.call_inner(
+            Vec::new(),
+            sqe,
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        match call_res.and_then(Response::into_regular) {
+            Ok(n) => {
+                address.release_copy_to(buf, n, token)?;
+                Ok(n.min(req_len))
+            }
+            Err(err) => {
+                let _ = address.release(token);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn ftruncate_kernel(&self, file: usize, len: u64, token: &mut CleanLockToken) -> Result<()> {
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let meta = StdFsCallMeta::new(StdFsCallKind::Ftruncate, len, 0);
+        let sqe = Sqe {
+            opcode: Opcode::StdFsCall as u8,
+            sqe_flags: SqeFlags::empty(),
+            _rsvd: 0,
+            tag: self.inner.next_id(token)?,
+            caller: ctx.pid as u64,
+            args: [file as u64, DANGLING as u64, 0, meta[0], meta[1], meta[2]],
+        };
+        let res = self.inner.call_inner(
+            Vec::new(),
+            sqe,
+            &mut PageSpan::empty(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        )?;
+        res.into_regular()?;
+        Ok(())
     }
 }
 

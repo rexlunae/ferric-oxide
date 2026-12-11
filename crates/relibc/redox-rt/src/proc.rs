@@ -634,9 +634,16 @@ pub fn fexec_impl(
     }
 
     if let Some(abi_fd) = linux_abi_fd {
-        let cfg =
-            ferric_linux_abi::AbiConfig::new(ferric_linux_abi::Abi::Linux, initial_brk as u64);
-        let _ = abi_fd.write(&cfg.to_wire())?;
+        let cfg = ferric_linux_abi::AbiConfig {
+            abi: ferric_linux_abi::Abi::Linux,
+            initial_brk: initial_brk as u64,
+            umask: extrainfo.umask,
+            ns_fd: extrainfo.ns_fd.map(|fd| fd as u64),
+            cwd_fd: extrainfo.cwd_fd.map(|fd| fd as u64),
+            proc_fd: Some(extrainfo.proc_fd as u64),
+        };
+        let wire = cfg.to_wire_extended(extrainfo.cwd);
+        let _ = abi_fd.write(&wire)?;
     }
 
     let addrspace_selection_fd = thread_fd.dup_into_upper(b"current-addrspace")?;

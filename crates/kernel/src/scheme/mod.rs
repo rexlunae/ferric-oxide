@@ -904,6 +904,59 @@ pub trait KernelScheme: Send + Sync + 'static {
         Err(Error::new(EOPNOTSUPP))
     }
 
+    /// Reads `syscall::Stat` into kernel memory for Linux ABI translation.
+    #[cfg(feature = "linux_abi")]
+    fn fstat_kernel(&self, _id: usize, _token: &mut CleanLockToken) -> Result<syscall::data::Stat> {
+        Err(Error::new(EBADF))
+    }
+
+    /// Reads a descriptor's canonical path into a kernel buffer for Linux ABI
+    /// translation (`fchdir`, `/proc/self/fd`).
+    #[cfg(feature = "linux_abi")]
+    fn fpath_kernel(
+        &self,
+        _id: usize,
+        _buf: &mut [u8],
+        _token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Err(Error::new(EBADF))
+    }
+
+    /// Reads up to `buf.len().min(PAGE_SIZE)` bytes into kernel memory for
+    /// Linux ABI symlink resolution (`readlinkat`).
+    #[cfg(feature = "linux_abi")]
+    fn read_kernel(
+        &self,
+        _id: usize,
+        _buf: &mut [u8],
+        _offset: u64,
+        _flags: u32,
+        _token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Err(Error::new(EBADF))
+    }
+
+    /// Reads Redox `DirentHeader` directory entries into kernel memory for
+    /// Linux `getdents64(2)` translation.
+    #[cfg(feature = "linux_abi")]
+    fn getdents_kernel(
+        &self,
+        _id: usize,
+        _buf: &mut [u8],
+        _header_size: u16,
+        _opaque_id_start: u64,
+        _token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Err(Error::new(ENOTDIR))
+    }
+
+    /// Truncates an open file description via `StdFsCallKind::Ftruncate` for
+    /// Linux `ftruncate(2)` / `truncate(2)`.
+    #[cfg(feature = "linux_abi")]
+    fn ftruncate_kernel(&self, _id: usize, _len: u64, _token: &mut CleanLockToken) -> Result<()> {
+        Err(Error::new(EINVAL))
+    }
+
     fn translate_std_fs_call(
         &self,
         fds: &[usize],
