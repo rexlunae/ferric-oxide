@@ -666,11 +666,13 @@ pub struct InitialStackSpec<'a> {
     pub argv: &'a [&'a str],
     /// Environment variables (`envp`).
     pub envp: &'a [&'a str],
-    /// Auxiliary vector entries excluding `AT_RANDOM` and `AT_NULL`, which are
-    /// appended automatically.
+    /// Auxiliary vector entries excluding `AT_RANDOM`, optional `AT_EXECFN`,
+    /// and `AT_NULL`, which are appended automatically.
     pub auxv: &'a [AuxvEntry],
     /// 16 random bytes exposed via `AT_RANDOM`.
     pub random_bytes: [u8; 16],
+    /// Optional executed pathname exposed via `AT_EXECFN`.
+    pub execfn: Option<&'a str>,
 }
 
 /// Serialized Linux initial stack image ready to be copied to `[sp..stack_top]`.
@@ -743,6 +745,13 @@ pub fn build_initial_stack(
 
     let random_va = push_down(&mut cursor, &mut payload, &spec.random_bytes)?;
 
+    let execfn_va = if let Some(execfn) = spec.execfn {
+        let _nul = push_down(&mut cursor, &mut payload, &[0])?;
+        Some(push_down(&mut cursor, &mut payload, execfn.as_bytes())?)
+    } else {
+        None
+    };
+
     let mut envp_vas = Vec::with_capacity(spec.envp.len());
     for s in spec.envp.iter().rev() {
         let _nul = push_down(&mut cursor, &mut payload, &[0])?;
@@ -760,11 +769,12 @@ pub fn build_initial_stack(
     argv_vas.reverse();
 
     // 2. Count the 64-bit words below the string payload:
-    //    argc (1) + argv (N + 1) + envp (M + 1) + auxv ((K + 2) * 2).
+    //    argc (1) + argv (N + 1) + envp (M + 1) + auxv ((K + 2 + has_execfn) * 2).
+    let extra_aux = if execfn_va.is_some() { 3usize } else { 2usize };
     let aux_count = spec
         .auxv
         .len()
-        .checked_add(2)
+        .checked_add(extra_aux)
         .ok_or(StackBuildError::AddressUnderflow)?;
     let word_count = 1usize
         .checked_add(argv_vas.len())
@@ -826,6 +836,10 @@ pub fn build_initial_stack(
     }
     write_u64(AuxvType::Random as u64)?;
     write_u64(random_va)?;
+    if let Some(va) = execfn_va {
+        write_u64(AuxvType::Execfn as u64)?;
+        write_u64(va)?;
+    }
     write_u64(AuxvType::Null as u64)?;
     write_u64(0)?;
 
@@ -1002,6 +1016,7 @@ mod tests {
                 AuxvEntry::new(AuxvType::Entry, 0x401000),
             ],
             random_bytes: [0x5a; 16],
+            execfn: Some("/usr/local/bin/hello"),
         })
         .unwrap();
 
@@ -1024,8 +1039,10 @@ mod tests {
         assert_eq!(read_word(10), 0x401000);
         assert_eq!(read_word(11), AuxvType::Random as u64);
         let rand_va = read_word(12);
-        assert_eq!(read_word(13), AuxvType::Null as u64);
-        assert_eq!(read_word(14), 0);
+        assert_eq!(read_word(13), AuxvType::Execfn as u64);
+        let execfn_va = read_word(14);
+        assert_eq!(read_word(15), AuxvType::Null as u64);
+        assert_eq!(read_word(16), 0);
 
         let read_cstr = |va: u64| -> &str {
             let rel = (va - built.sp) as usize;
@@ -1035,6 +1052,7 @@ mod tests {
         assert_eq!(read_cstr(argv0_va), "/bin/hello");
         assert_eq!(read_cstr(argv1_va), "--flag");
         assert_eq!(read_cstr(env0_va), "PATH=/usr/bin");
+        assert_eq!(read_cstr(execfn_va), "/usr/local/bin/hello");
         let rand_rel = (rand_va - built.sp) as usize;
         assert_eq!(&built.bytes[rand_rel..rand_rel + 16], &[0x5a; 16]);
     }

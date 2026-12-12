@@ -110,6 +110,7 @@ pub mod langinfo;
 // TODO: libintl.h
 pub mod libgen;
 pub mod limits;
+pub mod link;
 pub mod locale;
 pub mod malloc;
 // TODO unfinished, unguard feature when ready
@@ -156,16 +157,19 @@ pub mod strings;
 // TODO: stropts.h (deprecated)
 pub mod sys_auxv;
 pub mod sys_epoll;
+pub mod sys_eventfd;
 pub mod sys_file;
 pub mod sys_ioctl;
 pub mod sys_ipc;
 pub mod sys_mman;
+pub mod sys_prctl;
 // TODO: sys/msg.h
 pub mod sys_ptrace;
 pub mod sys_resource;
 pub mod sys_select;
 // TODO: sys/sem.h
 pub mod sys_shm;
+pub mod sys_signalfd;
 pub mod sys_socket;
 pub mod sys_stat;
 pub mod sys_statvfs;
@@ -173,6 +177,7 @@ pub mod sys_syscall;
 pub mod sys_time;
 #[deprecated]
 pub mod sys_timeb;
+pub mod sys_timerfd;
 //pub mod sys_times;
 pub mod arch_aarch64_user;
 pub mod arch_riscv64_user;

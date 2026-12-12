@@ -192,7 +192,7 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
     let mut all = snapshots(token);
     all.sort_by_key(|s| (s.pid, s.id));
     let mut report = String::new();
-    for snapshot in &all {
+    for mut snapshot in all {
         let _ = write!(
             report,
             "{}",
@@ -209,8 +209,17 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
                 name: Name(&snapshot.name),
             }
         );
-        let (memory, grants, images) = match &snapshot.addr_space {
-            Some(addr_space) => memory(addr_space, snapshot.kernel_bytes, token),
+        let (memory, grants, images) = match snapshot.addr_space.take() {
+            Some(addr_space) => {
+                let res = memory(&addr_space, snapshot.kernel_bytes, token);
+                // If the snapshotted context exited after `snapshots` released its lock,
+                // this snapshot may hold the final `Arc` reference; tear it down with the
+                // caller's lock token instead of triggering `AddrSpace::drop`.
+                if let Some(addr_space) = Arc::into_inner(addr_space) {
+                    addr_space.into_drop(token);
+                }
+                res
+            }
             None => (
                 MemoryLine {
                     private: 0,

@@ -144,11 +144,18 @@ optional isolated Linux sysroot/distro rootfs namespaces:
 Because the kernel and ABI filesystems implement the real Linux syscall ABI for
 `x86_64` and `aarch64`, the execution layer is **libc-agnostic**:
 
-- **First-party MIT-licensed libc (`relibc`):** `crates/relibc/src/platform/linux/`
-  already contains a Linux syscall backend for `relibc`. Ferric can compile
-  first-party Linux-ABI test suites and MIT-licensed utilities against `relibc`
-  targeting Linux, and share reusable Rust runtime code between `relibc` and
-  Linux userspace services without introducing GPL/LGPL code into the tree.
+    - **First-party MIT-licensed libc (`relibc` via `relibc-linux`):**
+      `crates/relibc/src/platform/linux/` implements a native Linux syscall
+      backend and built-in dynamic linker (`ld_so`) for `x86_64` and `aarch64`.
+      `recipes/core/relibc-linux` (included automatically when
+      `kernel.linux_abi = true`) installs `relibc`'s Linux `libc.a`, `libc.so.6`,
+      CRT objects, Linux headers (`<sys/eventfd.h>`, `<sys/timerfd.h>`,
+      `<sys/signalfd.h>`, `<sys/prctl.h>`, `<link.h>`, `<sched.h>`,
+      `memfd_create`, `accept4`, `F_ADD_SEALS`), and dynamic linker symlink
+      (`/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`) into
+      multiarch paths (`/usr/lib/{x86_64,aarch64}-linux-gnu`) with zero
+      collision against Redox's `/usr/lib`. This is the primary MIT-licensed
+      C library for Ferric's Linux-ABI userspace and COSMIC desktop stack.
 - **Unmodified Linux binaries (`glibc`, `musl`, static Rust/Go):** Statically
   linked Linux binaries (whether built with `relibc`, `musl`, Rust, or Go) talk
   directly to the Linux syscall ABI. Dynamically linked Linux binaries bring
@@ -243,14 +250,20 @@ rules.
       `getdents64`, `readlink`/`readlinkat` (including live `/proc/self/{exe,
       cwd,fd/<n>}`), `mkdir`/`mkdirat`, `unlink`/`rmdir`/`unlinkat`,
       `rename`/`renameat`/`renameat2` (`flags = 0`; unsupported flags return
-      `-EINVAL`), `truncate`/`ftruncate`.
+      `-EINVAL`), `symlink`/`symlinkat`, `link`/`linkat`,
+      `chmod`/`fchmod`/`fchmodat`, `chown`/`lchown`/`fchown`/`fchownat`,
+      `utimensat`, `truncate`/`ftruncate`.
     - Memory, TLS, sync, and identity: `brk`, `mmap` (anonymous and
       file-backed), `mremap` (shrink/move and private anonymous growth),
-      `munmap`, `mprotect`, `arch_prctl`, `futex`
-      (with relative-to-monotonic timeout conversion), clocks/sleep, identity
+      `munmap`, `mprotect`, `madvise`, `msync`, `arch_prctl`, `futex`
+      (`FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`,
+      including `FUTEX_CLOCK_REALTIME` and relative/absolute monotonic
+      deadlines), clocks/sleep (`clock_gettime`, `clock_getres`, `nanosleep`,
+      `clock_nanosleep`, `gettimeofday`, `getrusage`), scheduling
+      (`sched_yield`, `sched_getaffinity`, `sched_setaffinity`), identity
       (`getpid`, `getppid`, `gettid`, `getpgid`/`getpgrp`/`setpgid`,
-      `getsid`/`setsid`, `getuid`/`geteuid`/`getgid`/`getegid`,
-      `getresuid`/`getresgid`), `umask`, `uname`, `getrandom`,
+      `getsid`/`setsid`, `getuid`/`geteuid`/`getgid`/`getegid`, `getgroups`,
+      `getresuid`/`getresgid`/`setresuid`/`setresgid`), `umask`, `uname`, `getrandom`,
       `prlimit64`/`getrlimit`/`setrlimit`, `prctl`, `ioctl`
       (`FIOCLEX`/`FIONCLEX`/`FIONBIO`, DRM/KMS `_IOC_TYPE == 'd'` marshaling to
       Ferric's `driver-graphics` `redox-ioctl` wire protocol, `evdev`
@@ -261,7 +274,7 @@ rules.
       `linux/exec.rs`, `linux/signal.rs`): `clone`/`clone3`/`fork`/`vfork`
       (CoW processes, `CLONE_VFORK` parent rendezvous, and `CLONE_THREAD`
       threads with TLS and `PARENT_SETTID`/`CHILD_SETTID`/`CHILD_CLEARTID`),
-      Linux-to-Linux `execve` (static `ET_EXEC`/`ET_DYN` PIE and `PT_INTERP`
+      Linux-to-Linux `execve`/`execveat` (static `ET_EXEC`/`ET_DYN` PIE and `PT_INTERP`
       dynamic ELF64 loading with atomic address-space rollback, `FD_CLOEXEC`
       teardown, and `SIG_IGN` preservation), `wait4`/`waitid`,
       `kill`/`tgkill`/`tkill`, and full `x86_64` + `aarch64` `rt_sigframe`
@@ -302,9 +315,22 @@ rules.
       live `/scheme/input/consumer` events with `EVIOC*` ioctls, per-client
       `EVIOCSCLOCKID` timestamps, deferred blocking `read(2)`, and
       `Response::post_fevent` `poll`/`epoll` wakeups.
+  - `recipes/core/relibc-linux`: MIT-licensed Linux-ABI build of `relibc`
+    (`USE_RUST_LIBM=1`, zero undefined symbols in `libc.so.6`, built-in `ld_so`
+    searching multiarch `/usr/lib/{x86_64,aarch64}-linux-gnu` before `/lib`),
+    including `EXIT_GROUP` process termination, detached-thread stack-unmapping
+    `exit_thread`, POSIX `dup2(fd, fd)` and `posix_spawn`, `<sys/eventfd.h>`,
+    `<sys/timerfd.h>`, `<sys/signalfd.h>`, `<sys/prctl.h>`, `<link.h>`
+    (`dl_iterate_phdr`), `memfd_create`, `F_ADD_SEALS`/`F_GET_SEALS`, `accept4`,
+    and `sched_getaffinity`/`sched_setaffinity`.
   - `recipes/tests/ferric-linux-abi-test` &
     `scripts/ferric-ci/test-linux-abi-parity.sh`: end-to-end KVM smoke test
-    executing freestanding static and `PT_INTERP` dynamic Linux ELF64 binaries
+    executing freestanding static and `PT_INTERP` dynamic Linux ELF64 binaries,
+    `relibc-linux`-linked static (`libc.a`) and dynamic (`libc.so.6` via
+    `/lib64/ld-linux-x86-64.so.2`) C binaries (`relibc_guest.c`) exercising
+    stdio, `malloc`, `pthread_create`/`pthread_cond_wait` (`FUTEX_WAIT_BITSET`),
+    `eventfd`/`timerfd`/`signalfd`/`memfd`, `AF_UNIX` `accept4`, `prctl`,
+    `sched_getaffinity`, `dl_iterate_phdr`, and `fchmod`/`symlink`/`utimensat`,
     plus a shared Linux-vs-Ferric behavioral parity probe (`parity.c`) that runs
     unmodified on both native Linux CI (`host-tools`) and Ferric KVM
     (`config/ferric-smoke.toml`), verifying L2a–L5 syscalls, `/proc`/`/sys`/

@@ -17,7 +17,7 @@ use object::{
 use crate::{
     c_str::CStr,
     header::{
-        elf::{AT_BASE, AT_ENTRY, AT_PHDR, AT_PHENT, AT_PHNUM},
+        elf::{AT_BASE, AT_ENTRY, AT_EXECFN, AT_PHDR, AT_PHENT, AT_PHNUM},
         unistd,
     },
     ld_so::{
@@ -27,7 +27,7 @@ use crate::{
         },
         linker::{DebugFlags, Me},
     },
-    platform::{auxv_iter, get_auxvs, logger::RELIBC_LOG_ENV_VAR_STR, types::c_char},
+    platform::{auxv_iter, get_auxv, get_auxvs, logger::RELIBC_LOG_ENV_VAR_STR, types::c_char},
     start::Stack,
     sync::mutex::Mutex,
 };
@@ -478,7 +478,29 @@ fn stage2(
         unsafe { adjust_stack(sp) };
         argv[1].clone()
     } else {
-        argv[0].clone()
+        // Prefer kernel-supplied AT_EXECFN (or /proc/self/exe on Linux) over
+        // argv[0] so executables outside PATH launched with a bare argv[0] still
+        // resolve their own ELF image while keeping argv[0] intact.
+        get_auxv(&auxv, AT_EXECFN)
+            .filter(|&ptr| ptr != 0)
+            .and_then(|ptr| unsafe { CStr::from_ptr(ptr as *const c_char).to_str().ok() })
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                if s.contains('/') {
+                    accessible(s, unistd::F_OK).ok().map(|()| s.to_owned())
+                } else {
+                    let rel = format!("./{s}");
+                    accessible(&rel, unistd::F_OK).ok().map(|()| rel)
+                }
+            })
+            .or_else(|| {
+                #[cfg(target_os = "linux")]
+                if accessible("/proc/self/exe", unistd::F_OK).is_ok() {
+                    return Some(String::from("/proc/self/exe"));
+                }
+                None
+            })
+            .unwrap_or_else(|| argv[0].clone())
     };
 
     {

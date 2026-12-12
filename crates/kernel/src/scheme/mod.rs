@@ -1004,6 +1004,39 @@ pub trait KernelScheme: Send + Sync + 'static {
         Err(Error::new(EINVAL))
     }
 
+    /// Changes file mode bits via `StdFsCallKind::Fchmod` for Linux
+    /// `chmod(2)` / `fchmod(2)` / `fchmodat(2)`.
+    #[cfg(feature = "linux_abi")]
+    fn fchmod_kernel(&self, _id: usize, _mode: u16, _token: &mut CleanLockToken) -> Result<()> {
+        Err(Error::new(EOPNOTSUPP))
+    }
+
+    /// Updates file access and modification timestamps via
+    /// `StdFsCallKind::Futimens` for Linux `utimensat(2)`.
+    #[cfg(feature = "linux_abi")]
+    fn futimens_kernel(
+        &self,
+        _id: usize,
+        _times: &[syscall::data::TimeSpec; 2],
+        _token: &mut CleanLockToken,
+    ) -> Result<()> {
+        Err(Error::new(EOPNOTSUPP))
+    }
+
+    /// Writes up to `buf.len().min(PAGE_SIZE)` bytes from kernel memory for
+    /// Linux `symlinkat(2)` target creation.
+    #[cfg(feature = "linux_abi")]
+    fn write_kernel(
+        &self,
+        _id: usize,
+        _buf: &[u8],
+        _offset: u64,
+        _flags: u32,
+        _token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Err(Error::new(EBADF))
+    }
+
     /// Duplicates a scheme handle with a kernel-owned sub-path buffer (used
     /// by Linux `fork`/`clone` to request `fork`/`thread-0`/`new-thread` from
     /// `procmgr`).

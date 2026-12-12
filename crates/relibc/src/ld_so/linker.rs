@@ -12,8 +12,11 @@ use object::{
     read::elf::{Rela as _, Sym},
 };
 
+#[cfg(target_os = "redox")]
 use core::ptr;
 
+#[cfg(target_os = "redox")]
+use crate::platform::{Pal, Sys};
 use crate::{
     c_str::{CStr, CString},
     header::{
@@ -22,7 +25,7 @@ use crate::{
         unistd::F_OK,
     },
     ld_so::dso::{Dyn, SymbolBinding},
-    platform::{Pal, Sys, types::c_void},
+    platform::types::c_void,
     sync::rwlock::RwLock,
 };
 
@@ -292,6 +295,9 @@ pub struct Linker {
     tls_size: usize,
     objects: BTreeMap<usize, Arc<DSO>>,
     name_to_object_id_map: BTreeMap<String, usize>,
+    phdr_iter_depth: usize,
+    pending_drop_depth: usize,
+    deferred_unloads: Vec<usize>,
 }
 
 const ROOT_ID: usize = 1;
@@ -306,6 +312,9 @@ impl Linker {
             tls_size: 0,
             objects: BTreeMap::new(),
             name_to_object_id_map: BTreeMap::new(),
+            phdr_iter_depth: 0,
+            pending_drop_depth: 0,
+            deferred_unloads: Vec::new(),
         }
     }
 
@@ -323,6 +332,90 @@ impl Linker {
             ScopeKind::Global,
         )?;
         Ok(dso.entry_point)
+    }
+
+    /// Begins a `dl_iterate_phdr` pass, pinning a snapshot of loaded DSOs and
+    /// deferring final removal of any `dlclose`d objects until
+    /// [`Self::end_phdr_iter`] runs after all snapshots are dropped.
+    pub fn begin_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
+        self.phdr_iter_depth += 1;
+        self.objects.values().cloned().collect()
+    }
+
+    /// Completes a `dl_iterate_phdr` pass after the caller has dropped its
+    /// snapshot `Vec<Arc<DSO>>`, detaching any deferred `dlclose` unloads once
+    /// no active iteration snapshots remain.
+    ///
+    /// Returns detached `Arc<DSO>` handles for the caller to drop **after**
+    /// releasing the linker mutex so library destructors (`DSO::drop`) can
+    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking. When the
+    /// returned `Vec` is non-empty, the caller must drop it outside the mutex
+    /// and call [`Self::finish_drop_and_drain`] in a loop until empty so
+    /// dependencies previously retained by the dropped objects' local scopes
+    /// are also unloaded.
+    #[must_use]
+    pub fn end_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
+        self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
+        self.drain_deferred_unloads()
+    }
+
+    /// Marks the caller's previous non-empty detached batch as dropped outside
+    /// the linker mutex, then drains any newly eligible deferred unloads.
+    #[must_use]
+    pub fn finish_drop_and_drain(&mut self) -> Vec<Arc<DSO>> {
+        self.pending_drop_depth = self.pending_drop_depth.saturating_sub(1);
+        self.drain_deferred_unloads()
+    }
+
+    /// Drains any pending deferred unloads whose reference count has reached 1
+    /// (held only by `self.objects`), detaching them to be dropped outside the
+    /// linker mutex.
+    ///
+    /// While `pending_drop_depth > 0` (an outer caller is still dropping a
+    /// detached batch whose destructors may invoke `dl_iterate_phdr`), or when
+    /// this pass detaches at least one object, remaining pending IDs are kept
+    /// so they are rechecked after the outer batch releases its local scopes.
+    #[must_use]
+    fn drain_deferred_unloads(&mut self) -> Vec<Arc<DSO>> {
+        let mut to_drop = Vec::new();
+        if self.phdr_iter_depth > 0 {
+            return to_drop;
+        }
+        let pending = core::mem::take(&mut self.deferred_unloads);
+        let mut still_referenced = Vec::new();
+        for id in pending {
+            if let Some(dso) = self.objects.get(&id)
+                && Self::is_unloadable(dso)
+            {
+                if Arc::strong_count(dso) == 1 {
+                    let obj = Arc::clone(dso);
+                    self.detach_unloaded(obj, &mut to_drop);
+                } else if !still_referenced.contains(&id) {
+                    still_referenced.push(id);
+                }
+            }
+        }
+        if !to_drop.is_empty() {
+            self.pending_drop_depth += 1;
+        }
+        if !to_drop.is_empty() || self.pending_drop_depth > 0 {
+            for id in still_referenced {
+                if !self.deferred_unloads.contains(&id) {
+                    self.deferred_unloads.push(id);
+                }
+            }
+        }
+        to_drop
+    }
+
+    /// Returns `true` if `dso` may be unmapped on `dlclose`.
+    ///
+    /// Objects with a registered TLS master (`tls_module_id != 0`) cannot be
+    /// unmapped because `Tcb::append_masters` permanently records raw pointers
+    /// into their TLS template image for future `pthread_create` calls.
+    #[inline]
+    fn is_unloadable(dso: &DSO) -> bool {
+        dso.dlopened && dso.tls_module_id == 0
     }
 
     pub fn load_library(
@@ -422,8 +515,36 @@ impl Linker {
         })
     }
 
-    pub fn unload(&mut self, obj: Arc<DSO>) {
-        if !obj.dlopened {
+    /// Detaches `obj` (and any dependencies that become unreferenced) from the
+    /// linker tables and returns the owning `Arc<DSO>` handles so the caller
+    /// can drop them (running `DT_FINI`/`DT_FINI_ARRAY` destructors) after
+    /// releasing the linker mutex.
+    #[must_use]
+    pub fn unload(&mut self, obj: Arc<DSO>) -> Vec<Arc<DSO>> {
+        let mut to_drop = Vec::new();
+        if !Self::is_unloadable(&obj) {
+            return to_drop;
+        }
+
+        if self.phdr_iter_depth > 0 {
+            // Defer final unload until all `dl_iterate_phdr` snapshots have
+            // been dropped; `obj` is dropped here to release the caller's
+            // handle reference.
+            if !self.deferred_unloads.contains(&obj.id) {
+                self.deferred_unloads.push(obj.id);
+            }
+            return to_drop;
+        }
+
+        self.detach_unloaded(obj, &mut to_drop);
+        if !to_drop.is_empty() {
+            self.pending_drop_depth += 1;
+        }
+        to_drop
+    }
+
+    fn detach_unloaded(&mut self, obj: Arc<DSO>, to_drop: &mut Vec<Arc<DSO>>) {
+        if !Self::is_unloadable(&obj) {
             return;
         }
 
@@ -448,18 +569,27 @@ impl Linker {
 
             let _ = self.objects.remove(&obj.id).unwrap();
             for dep in obj.dependencies() {
-                if let Some(name) = self.name_to_object_id_map.get(*dep)
-                    && let Some(object_name) = self.objects.get(name)
+                if let Some(&dep_id) = self.name_to_object_id_map.get(*dep)
+                    && let Some(dep_obj) = self.objects.get(&dep_id)
                 {
-                    self.unload(object_name.clone());
+                    if !Self::is_unloadable(dep_obj) {
+                        continue;
+                    }
+                    if Arc::strong_count(dep_obj) == 1 {
+                        let dep_clone = Arc::clone(dep_obj);
+                        self.detach_unloaded(dep_clone, to_drop);
+                    } else if !self.deferred_unloads.contains(&dep_id) {
+                        // `obj` (queued in `to_drop` below) may hold a strong
+                        // reference to `dep_obj` in its local `Scope`; recheck
+                        // `dep_id` once `to_drop` is dropped outside the mutex.
+                        self.deferred_unloads.push(dep_id);
+                    }
                 }
             }
             self.name_to_object_id_map.remove(&obj.name);
             assert!(Arc::strong_count(&obj) == 1);
-            drop(obj);
+            to_drop.push(obj);
         }
-
-        // obj is dropped here.
     }
 
     pub fn fini(&self) {

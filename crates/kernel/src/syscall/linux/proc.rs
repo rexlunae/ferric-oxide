@@ -18,9 +18,7 @@ use ferric_linux_abi::{
 };
 use syscall::{
     data::GlobalSchemes,
-    flag::{
-        CallFlags, F_SETFL, MODE_CHR, MODE_TYPE, O_NONBLOCK as REDOX_O_NONBLOCK,
-    },
+    flag::{CallFlags, F_SETFL, MODE_CHR, MODE_TYPE, O_NONBLOCK as REDOX_O_NONBLOCK},
     IntRegisters,
 };
 
@@ -45,6 +43,7 @@ use super::{map_err, LinuxResult};
 const PROC_CALL_WAITPID: u64 = 0;
 const PROC_CALL_EXIT: u64 = 2;
 const PROC_CALL_WAITPGID: u64 = 3;
+const PROC_CALL_SETRESUGID: u64 = 4;
 const PROC_CALL_SETPGID: u64 = 5;
 const PROC_CALL_GETSID: u64 = 6;
 const PROC_CALL_SETSID: u64 = 7;
@@ -285,6 +284,56 @@ pub(super) fn linux_setsid(token: &mut CleanLockToken) -> LinuxResult {
     let mut empty = [];
     call_procmgr(&mut empty, CallFlags::empty(), &[PROC_CALL_SETSID], token)?;
     Ok(context::current().read(token.token()).pid)
+}
+
+/// Linux `getuid(2)` — returns the real UID from `procmgr` (falling back to
+/// the kernel context's `euid` when no `procmgr` handle is attached).
+pub(super) fn linux_getuid(token: &mut CleanLockToken) -> LinuxResult {
+    match read_current_proc_meta(token) {
+        Ok([_, _, _, ruid, _, _, _, _, _, _, _]) => Ok(ruid as usize),
+        Err(LinuxErrno::ENOSYS) => Ok(context::current().read(token.token()).euid as usize),
+        Err(err) => Err(err),
+    }
+}
+
+/// Linux `getgid(2)` — returns the real GID from `procmgr` (falling back to
+/// the kernel context's `egid` when no `procmgr` handle is attached).
+pub(super) fn linux_getgid(token: &mut CleanLockToken) -> LinuxResult {
+    match read_current_proc_meta(token) {
+        Ok([_, _, _, _, _, _, rgid, _, _, _, _]) => Ok(rgid as usize),
+        Err(LinuxErrno::ENOSYS) => Ok(context::current().read(token.token()).egid as usize),
+        Err(err) => Err(err),
+    }
+}
+
+/// Linux `setresuid(2)`.
+pub(super) fn linux_setresuid(
+    ruid: u32,
+    euid: u32,
+    suid: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let ids = [ruid, euid, suid, u32::MAX, u32::MAX, u32::MAX];
+    let mut raw = [0u8; 24];
+    for (dst, id) in raw.chunks_exact_mut(4).zip(ids.iter()) {
+        dst.copy_from_slice(&id.to_ne_bytes());
+    }
+    call_procmgr(&mut raw, CallFlags::WRITE, &[PROC_CALL_SETRESUGID], token).map(|_| 0)
+}
+
+/// Linux `setresgid(2)`.
+pub(super) fn linux_setresgid(
+    rgid: u32,
+    egid: u32,
+    sgid: u32,
+    token: &mut CleanLockToken,
+) -> LinuxResult {
+    let ids = [u32::MAX, u32::MAX, u32::MAX, rgid, egid, sgid];
+    let mut raw = [0u8; 24];
+    for (dst, id) in raw.chunks_exact_mut(4).zip(ids.iter()) {
+        dst.copy_from_slice(&id.to_ne_bytes());
+    }
+    call_procmgr(&mut raw, CallFlags::WRITE, &[PROC_CALL_SETRESUGID], token).map(|_| 0)
 }
 
 /// Linux `getresuid(2)`.
@@ -816,9 +865,7 @@ fn linux_ioctl_drm(
             let Some((ptr, byte_len)) = spec.read_array_desc(&user_struct, arr) else {
                 return Err(LinuxErrno::EINVAL);
             };
-            total_wire = total_wire
-                .checked_add(byte_len)
-                .ok_or(LinuxErrno::EINVAL)?;
+            total_wire = total_wire.checked_add(byte_len).ok_or(LinuxErrno::EINVAL)?;
             if total_wire > crate::memory::PAGE_SIZE {
                 return Err(LinuxErrno::EINVAL);
             }
@@ -855,9 +902,7 @@ fn linux_ioctl_drm(
             .map_err(map_err)?;
 
         if spec.writes_back {
-            let hdr_src = wire
-                .get(..spec.wire_header_size)
-                .ok_or(LinuxErrno::EIO)?;
+            let hdr_src = wire.get(..spec.wire_header_size).ok_or(LinuxErrno::EIO)?;
             if !spec.unpack_header(hdr_src, &mut user_struct) {
                 return Err(LinuxErrno::EIO);
             }
@@ -1142,12 +1187,14 @@ pub(super) fn linux_clone(
     let arch_state = capture_parent_arch_state(token)?;
     let (proc_fh, proc_desc) = current_proc_description(token)?;
 
-    // Snapshot parent metadata, Linux context state, and shared signal table.
+    // Snapshot parent metadata, scheduler affinity, Linux context state, and
+    // shared signal table.
     let (
         parent_pid,
         parent_euid,
         parent_egid,
         parent_name,
+        parent_affinity,
         parent_linux,
         parent_files,
         parent_addrspace,
@@ -1160,6 +1207,7 @@ pub(super) fn linux_clone(
             g.euid,
             g.egid,
             g.name,
+            g.sched_affinity.to_raw(),
             g.linux.clone(),
             Arc::clone(&g.files),
             addrsp,
@@ -1396,6 +1444,7 @@ pub(super) fn linux_clone(
         child.euid = parent_euid;
         child.egid = parent_egid;
         child.name = parent_name;
+        child.sched_affinity.override_from(&parent_affinity);
         child.files = child_files;
         child.linux = child_linux;
         let old_space = child.set_addr_space(Some(child_addrspace), l4);

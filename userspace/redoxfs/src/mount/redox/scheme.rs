@@ -1141,10 +1141,14 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         truncated
     }
 
-    fn futimens(&mut self, id: usize, times: &[TimeSpec], _ctx: &CallerCtx) -> Result<()> {
+    fn futimens(&mut self, id: usize, times: &[TimeSpec], ctx: &CallerCtx) -> Result<()> {
         // println!("Futimens {}, {}", id, times.len());
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
-        self.fs.tx(|tx| file.utimens(times, tx))
+        let caller = ferric_abi::id::Caller {
+            uid: ctx.uid,
+            gid: ctx.gid,
+        };
+        self.fs.tx(|tx| file.utimens(times, caller, tx))
     }
 
     fn getdents<'buf>(

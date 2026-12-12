@@ -68,6 +68,11 @@ impl<'a, T: Zero> Iterator for NulTerminated<'a, T> {
 }
 
 impl<'a, T: Zero> NulTerminated<'a, T> {
+    /// Returns the raw pointer to the current element of this NUL-terminated array.
+    pub const fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr().cast_const()
+    }
+
     /// Constructs a new iterator, starting at `ptr`, yielding elements of
     /// type `&T` up to (but not including) the terminating nul.
     ///

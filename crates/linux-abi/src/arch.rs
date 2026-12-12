@@ -102,6 +102,8 @@ pub mod x86_64 {
         pub const SCHED_YIELD: usize = 24;
         /// `mremap(2)`.
         pub const MREMAP: usize = 25;
+        /// `msync(2)`.
+        pub const MSYNC: usize = 26;
         /// `madvise(2)`.
         pub const MADVISE: usize = 28;
         /// `dup(2)`.
@@ -160,6 +162,8 @@ pub mod x86_64 {
         pub const UNAME: usize = 63;
         /// `fcntl(2)`.
         pub const FCNTL: usize = 72;
+        /// `flock(2)`.
+        pub const FLOCK: usize = 73;
         /// `fsync(2)`.
         pub const FSYNC: usize = 74;
         /// `fdatasync(2)`.
@@ -188,10 +192,24 @@ pub mod x86_64 {
         pub const SYMLINK: usize = 88;
         /// `readlink(2)`.
         pub const READLINK: usize = 89;
+        /// `chmod(2)`.
+        pub const CHMOD: usize = 90;
+        /// `fchmod(2)`.
+        pub const FCHMOD: usize = 91;
+        /// `chown(2)`.
+        pub const CHOWN: usize = 92;
+        /// `fchown(2)`.
+        pub const FCHOWN: usize = 93;
+        /// `lchown(2)`.
+        pub const LCHOWN: usize = 94;
         /// `umask(2)`.
         pub const UMASK: usize = 95;
+        /// `gettimeofday(2)`.
+        pub const GETTIMEOFDAY: usize = 96;
         /// `getrlimit(2)`.
         pub const GETRLIMIT: usize = 97;
+        /// `getrusage(2)`.
+        pub const GETRUSAGE: usize = 98;
         /// `getuid(2)`.
         pub const GETUID: usize = 102;
         /// `getgid(2)`.
@@ -208,8 +226,14 @@ pub mod x86_64 {
         pub const GETPGRP: usize = 111;
         /// `setsid(2)`.
         pub const SETSID: usize = 112;
+        /// `getgroups(2)`.
+        pub const GETGROUPS: usize = 115;
+        /// `setresuid(2)`.
+        pub const SETRESUID: usize = 117;
         /// `getresuid(2)`.
         pub const GETRESUID: usize = 118;
+        /// `setresgid(2)`.
+        pub const SETRESGID: usize = 119;
         /// `getresgid(2)`.
         pub const GETRESGID: usize = 120;
         /// `getpgid(2)`.
@@ -238,6 +262,10 @@ pub mod x86_64 {
         pub const TKILL: usize = 200;
         /// `futex(2)`.
         pub const FUTEX: usize = 202;
+        /// `sched_setaffinity(2)`.
+        pub const SCHED_SETAFFINITY: usize = 203;
+        /// `sched_getaffinity(2)`.
+        pub const SCHED_GETAFFINITY: usize = 204;
         /// `epoll_create(2)` (legacy).
         pub const EPOLL_CREATE: usize = 213;
         /// `getdents64(2)`.
@@ -248,6 +276,8 @@ pub mod x86_64 {
         pub const CLOCK_GETTIME: usize = 228;
         /// `clock_getres(2)`.
         pub const CLOCK_GETRES: usize = 229;
+        /// `clock_nanosleep(2)`.
+        pub const CLOCK_NANOSLEEP: usize = 230;
         /// `exit_group(2)`.
         pub const EXIT_GROUP: usize = 231;
         /// `epoll_wait(2)`.
@@ -262,6 +292,8 @@ pub mod x86_64 {
         pub const OPENAT: usize = 257;
         /// `mkdirat(2)`.
         pub const MKDIRAT: usize = 258;
+        /// `fchownat(2)`.
+        pub const FCHOWNAT: usize = 260;
         /// `newfstatat(2)`.
         pub const NEWFSTATAT: usize = 262;
         /// `unlinkat(2)`.
@@ -274,6 +306,8 @@ pub mod x86_64 {
         pub const SYMLINKAT: usize = 266;
         /// `readlinkat(2)`.
         pub const READLINKAT: usize = 267;
+        /// `fchmodat(2)`.
+        pub const FCHMODAT: usize = 268;
         /// `faccessat(2)`.
         pub const FACCESSAT: usize = 269;
         /// `ppoll(2)`.
@@ -282,6 +316,8 @@ pub mod x86_64 {
         pub const SET_ROBUST_LIST: usize = 273;
         /// `get_robust_list(2)`.
         pub const GET_ROBUST_LIST: usize = 274;
+        /// `utimensat(2)`.
+        pub const UTIMENSAT: usize = 280;
         /// `epoll_pwait(2)`.
         pub const EPOLL_PWAIT: usize = 281;
         /// `signalfd(2)` (legacy).
@@ -314,6 +350,8 @@ pub mod x86_64 {
         pub const GETRANDOM: usize = 318;
         /// `memfd_create(2)`.
         pub const MEMFD_CREATE: usize = 319;
+        /// `execveat(2)`.
+        pub const EXECVEAT: usize = 322;
         /// `statx(2)`.
         pub const STATX: usize = 332;
         /// `clone3(2)`.
@@ -454,6 +492,8 @@ pub mod aarch64 {
         pub const FCNTL: usize = 25;
         /// `ioctl(2)`.
         pub const IOCTL: usize = 29;
+        /// `flock(2)`.
+        pub const FLOCK: usize = 32;
         /// `mkdirat(2)`.
         pub const MKDIRAT: usize = 34;
         /// `unlinkat(2)`.
@@ -480,6 +520,14 @@ pub mod aarch64 {
         pub const FCHDIR: usize = 50;
         /// `chroot(2)`.
         pub const CHROOT: usize = 51;
+        /// `fchmod(2)`.
+        pub const FCHMOD: usize = 52;
+        /// `fchmodat(2)`.
+        pub const FCHMODAT: usize = 53;
+        /// `fchownat(2)`.
+        pub const FCHOWNAT: usize = 54;
+        /// `fchown(2)`.
+        pub const FCHOWN: usize = 55;
         /// `openat(2)`.
         pub const OPENAT: usize = 56;
         /// `close(2)`.
@@ -522,6 +570,8 @@ pub mod aarch64 {
         pub const TIMERFD_SETTIME: usize = 86;
         /// `timerfd_gettime(2)`.
         pub const TIMERFD_GETTIME: usize = 87;
+        /// `utimensat(2)`.
+        pub const UTIMENSAT: usize = 88;
         /// `_exit(2)`.
         pub const EXIT: usize = 93;
         /// `exit_group(2)`.
@@ -542,6 +592,12 @@ pub mod aarch64 {
         pub const CLOCK_GETTIME: usize = 113;
         /// `clock_getres(2)`.
         pub const CLOCK_GETRES: usize = 114;
+        /// `clock_nanosleep(2)`.
+        pub const CLOCK_NANOSLEEP: usize = 115;
+        /// `sched_setaffinity(2)`.
+        pub const SCHED_SETAFFINITY: usize = 122;
+        /// `sched_getaffinity(2)`.
+        pub const SCHED_GETAFFINITY: usize = 123;
         /// `sched_yield(2)`.
         pub const SCHED_YIELD: usize = 124;
         /// `kill(2)`.
@@ -560,8 +616,12 @@ pub mod aarch64 {
         pub const RT_SIGPENDING: usize = 136;
         /// `rt_sigreturn(2)`.
         pub const RT_SIGRETURN: usize = 139;
+        /// `setresuid(2)`.
+        pub const SETRESUID: usize = 147;
         /// `getresuid(2)`.
         pub const GETRESUID: usize = 148;
+        /// `setresgid(2)`.
+        pub const SETRESGID: usize = 149;
         /// `getresgid(2)`.
         pub const GETRESGID: usize = 150;
         /// `setpgid(2)`.
@@ -572,12 +632,18 @@ pub mod aarch64 {
         pub const GETSID: usize = 156;
         /// `setsid(2)`.
         pub const SETSID: usize = 157;
+        /// `getgroups(2)`.
+        pub const GETGROUPS: usize = 158;
         /// `uname(2)`.
         pub const UNAME: usize = 160;
+        /// `getrusage(2)`.
+        pub const GETRUSAGE: usize = 165;
         /// `umask(2)`.
         pub const UMASK: usize = 166;
         /// `prctl(2)`.
         pub const PRCTL: usize = 167;
+        /// `gettimeofday(2)`.
+        pub const GETTIMEOFDAY: usize = 169;
         /// `getpid(2)`.
         pub const GETPID: usize = 172;
         /// `getppid(2)`.
@@ -636,6 +702,8 @@ pub mod aarch64 {
         pub const MMAP: usize = 222;
         /// `mprotect(2)`.
         pub const MPROTECT: usize = 226;
+        /// `msync(2)`.
+        pub const MSYNC: usize = 227;
         /// `madvise(2)`.
         pub const MADVISE: usize = 233;
         /// `accept4(2)`.
@@ -650,6 +718,8 @@ pub mod aarch64 {
         pub const GETRANDOM: usize = 278;
         /// `memfd_create(2)`.
         pub const MEMFD_CREATE: usize = 279;
+        /// `execveat(2)`.
+        pub const EXECVEAT: usize = 281;
         /// `statx(2)`.
         pub const STATX: usize = 291;
         /// `clone3(2)`.
@@ -787,6 +857,8 @@ pub enum LinuxSyscall {
     Brk,
     /// `mremap(2)`.
     Mremap,
+    /// `msync(2)`.
+    Msync,
     /// `madvise(2)`.
     Madvise,
     /// `rt_sigaction(2)`.
@@ -817,6 +889,10 @@ pub enum LinuxSyscall {
     Pipe2,
     /// `sched_yield(2)`.
     SchedYield,
+    /// `sched_getaffinity(2)`.
+    SchedGetaffinity,
+    /// `sched_setaffinity(2)`.
+    SchedSetaffinity,
     /// `dup(2)`.
     Dup,
     /// `dup2(2)` (`x86_64` legacy).
@@ -825,6 +901,12 @@ pub enum LinuxSyscall {
     Dup3,
     /// `nanosleep(2)`.
     Nanosleep,
+    /// `clock_nanosleep(2)`.
+    ClockNanosleep,
+    /// `gettimeofday(2)`.
+    Gettimeofday,
+    /// `getrusage(2)`.
+    Getrusage,
     /// `getpid(2)`.
     Getpid,
     /// `getppid(2)`.
@@ -839,6 +921,8 @@ pub enum LinuxSyscall {
     Getgid,
     /// `getegid(2)`.
     Getegid,
+    /// `getgroups(2)`.
+    Getgroups,
     /// `umask(2)`.
     Umask,
     /// `socket(2)`.
@@ -871,6 +955,8 @@ pub enum LinuxSyscall {
     Vfork,
     /// `execve(2)`.
     Execve,
+    /// `execveat(2)`.
+    ExecveAt,
     /// `_exit(2)`.
     Exit,
     /// `exit_group(2)`.
@@ -905,8 +991,12 @@ pub enum LinuxSyscall {
     Getsid,
     /// `setsid(2)`.
     Setsid,
+    /// `setresuid(2)`.
+    Setresuid,
     /// `getresuid(2)`.
     Getresuid,
+    /// `setresgid(2)`.
+    Setresgid,
     /// `getresgid(2)`.
     Getresgid,
     /// `set_robust_list(2)`.
@@ -917,6 +1007,8 @@ pub enum LinuxSyscall {
     Uname,
     /// `fcntl(2)`.
     Fcntl,
+    /// `flock(2)`.
+    Flock,
     /// `fsync(2)`.
     Fsync,
     /// `fdatasync(2)`.
@@ -959,6 +1051,22 @@ pub enum LinuxSyscall {
     Readlink,
     /// `readlinkat(2)`.
     ReadlinkAt,
+    /// `chmod(2)` (`x86_64` legacy).
+    Chmod,
+    /// `fchmod(2)`.
+    Fchmod,
+    /// `fchmodat(2)`.
+    FchmodAt,
+    /// `chown(2)` (`x86_64` legacy).
+    Chown,
+    /// `fchown(2)`.
+    Fchown,
+    /// `lchown(2)` (`x86_64` legacy).
+    Lchown,
+    /// `fchownat(2)`.
+    FchownAt,
+    /// `utimensat(2)`.
+    Utimensat,
     /// `getdents64(2)`.
     Getdents64,
     /// `arch_prctl(2)` (`x86_64`).
@@ -1055,6 +1163,7 @@ impl LinuxSyscall {
             n::PIPE => Some(Self::Pipe),
             n::SCHED_YIELD => Some(Self::SchedYield),
             n::MREMAP => Some(Self::Mremap),
+            n::MSYNC => Some(Self::Msync),
             n::MADVISE => Some(Self::Madvise),
             n::DUP => Some(Self::Dup),
             n::DUP2 => Some(Self::Dup2),
@@ -1084,6 +1193,7 @@ impl LinuxSyscall {
             n::KILL => Some(Self::Kill),
             n::UNAME => Some(Self::Uname),
             n::FCNTL => Some(Self::Fcntl),
+            n::FLOCK => Some(Self::Flock),
             n::FSYNC => Some(Self::Fsync),
             n::FDATASYNC => Some(Self::Fdatasync),
             n::TRUNCATE => Some(Self::Truncate),
@@ -1098,8 +1208,15 @@ impl LinuxSyscall {
             n::UNLINK => Some(Self::Unlink),
             n::SYMLINK => Some(Self::Symlink),
             n::READLINK => Some(Self::Readlink),
+            n::CHMOD => Some(Self::Chmod),
+            n::FCHMOD => Some(Self::Fchmod),
+            n::CHOWN => Some(Self::Chown),
+            n::FCHOWN => Some(Self::Fchown),
+            n::LCHOWN => Some(Self::Lchown),
             n::UMASK => Some(Self::Umask),
+            n::GETTIMEOFDAY => Some(Self::Gettimeofday),
             n::GETRLIMIT => Some(Self::Getrlimit),
+            n::GETRUSAGE => Some(Self::Getrusage),
             n::GETUID => Some(Self::Getuid),
             n::GETGID => Some(Self::Getgid),
             n::GETEUID => Some(Self::Geteuid),
@@ -1108,7 +1225,10 @@ impl LinuxSyscall {
             n::GETPPID => Some(Self::Getppid),
             n::GETPGRP => Some(Self::Getpgrp),
             n::SETSID => Some(Self::Setsid),
+            n::GETGROUPS => Some(Self::Getgroups),
+            n::SETRESUID => Some(Self::Setresuid),
             n::GETRESUID => Some(Self::Getresuid),
+            n::SETRESGID => Some(Self::Setresgid),
             n::GETRESGID => Some(Self::Getresgid),
             n::GETPGID => Some(Self::Getpgid),
             n::GETSID => Some(Self::Getsid),
@@ -1123,11 +1243,14 @@ impl LinuxSyscall {
             n::GETTID => Some(Self::Gettid),
             n::TKILL => Some(Self::Tkill),
             n::FUTEX => Some(Self::Futex),
+            n::SCHED_SETAFFINITY => Some(Self::SchedSetaffinity),
+            n::SCHED_GETAFFINITY => Some(Self::SchedGetaffinity),
             n::EPOLL_CREATE => Some(Self::EpollCreate),
             n::GETDENTS64 => Some(Self::Getdents64),
             n::SET_TID_ADDRESS => Some(Self::SetTidAddress),
             n::CLOCK_GETTIME => Some(Self::ClockGettime),
             n::CLOCK_GETRES => Some(Self::ClockGetres),
+            n::CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
             n::EXIT_GROUP => Some(Self::ExitGroup),
             n::EPOLL_WAIT => Some(Self::EpollWait),
             n::EPOLL_CTL => Some(Self::EpollCtl),
@@ -1135,16 +1258,19 @@ impl LinuxSyscall {
             n::WAITID => Some(Self::Waitid),
             n::OPENAT => Some(Self::OpenAt),
             n::MKDIRAT => Some(Self::MkdirAt),
+            n::FCHOWNAT => Some(Self::FchownAt),
             n::NEWFSTATAT => Some(Self::NewFstatAt),
             n::UNLINKAT => Some(Self::UnlinkAt),
             n::RENAMEAT => Some(Self::RenameAt),
             n::LINKAT => Some(Self::LinkAt),
             n::SYMLINKAT => Some(Self::SymlinkAt),
             n::READLINKAT => Some(Self::ReadlinkAt),
+            n::FCHMODAT => Some(Self::FchmodAt),
             n::FACCESSAT => Some(Self::FaccessAt),
             n::PPOLL => Some(Self::Ppoll),
             n::SET_ROBUST_LIST => Some(Self::SetRobustList),
             n::GET_ROBUST_LIST => Some(Self::GetRobustList),
+            n::UTIMENSAT => Some(Self::Utimensat),
             n::EPOLL_PWAIT => Some(Self::EpollPwait),
             n::SIGNALFD => Some(Self::Signalfd),
             n::TIMERFD_CREATE => Some(Self::TimerfdCreate),
@@ -1161,6 +1287,7 @@ impl LinuxSyscall {
             n::RENAMEAT2 => Some(Self::RenameAt2),
             n::GETRANDOM => Some(Self::Getrandom),
             n::MEMFD_CREATE => Some(Self::MemfdCreate),
+            n::EXECVEAT => Some(Self::ExecveAt),
             n::STATX => Some(Self::Statx),
             n::CLONE3 => Some(Self::Clone3),
             n::FACCESSAT2 => Some(Self::FaccessAt2),
@@ -1180,6 +1307,7 @@ impl LinuxSyscall {
             n::DUP3 => Some(Self::Dup3),
             n::FCNTL => Some(Self::Fcntl),
             n::IOCTL => Some(Self::Ioctl),
+            n::FLOCK => Some(Self::Flock),
             n::MKDIRAT => Some(Self::MkdirAt),
             n::UNLINKAT => Some(Self::UnlinkAt),
             n::SYMLINKAT => Some(Self::SymlinkAt),
@@ -1193,6 +1321,10 @@ impl LinuxSyscall {
             n::CHDIR => Some(Self::Chdir),
             n::FCHDIR => Some(Self::Fchdir),
             n::CHROOT => Some(Self::Chroot),
+            n::FCHMOD => Some(Self::Fchmod),
+            n::FCHMODAT => Some(Self::FchmodAt),
+            n::FCHOWNAT => Some(Self::FchownAt),
+            n::FCHOWN => Some(Self::Fchown),
             n::OPENAT => Some(Self::OpenAt),
             n::CLOSE => Some(Self::Close),
             n::PIPE2 => Some(Self::Pipe2),
@@ -1214,6 +1346,7 @@ impl LinuxSyscall {
             n::TIMERFD_CREATE => Some(Self::TimerfdCreate),
             n::TIMERFD_SETTIME => Some(Self::TimerfdSettime),
             n::TIMERFD_GETTIME => Some(Self::TimerfdGettime),
+            n::UTIMENSAT => Some(Self::Utimensat),
             n::EXIT => Some(Self::Exit),
             n::EXIT_GROUP => Some(Self::ExitGroup),
             n::WAITID => Some(Self::Waitid),
@@ -1224,6 +1357,9 @@ impl LinuxSyscall {
             n::NANOSLEEP => Some(Self::Nanosleep),
             n::CLOCK_GETTIME => Some(Self::ClockGettime),
             n::CLOCK_GETRES => Some(Self::ClockGetres),
+            n::CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
+            n::SCHED_SETAFFINITY => Some(Self::SchedSetaffinity),
+            n::SCHED_GETAFFINITY => Some(Self::SchedGetaffinity),
             n::SCHED_YIELD => Some(Self::SchedYield),
             n::KILL => Some(Self::Kill),
             n::TKILL => Some(Self::Tkill),
@@ -1233,15 +1369,20 @@ impl LinuxSyscall {
             n::RT_SIGPROCMASK => Some(Self::RtSigprocmask),
             n::RT_SIGPENDING => Some(Self::RtSigpending),
             n::RT_SIGRETURN => Some(Self::RtSigreturn),
+            n::SETRESUID => Some(Self::Setresuid),
             n::GETRESUID => Some(Self::Getresuid),
+            n::SETRESGID => Some(Self::Setresgid),
             n::GETRESGID => Some(Self::Getresgid),
             n::SETPGID => Some(Self::Setpgid),
             n::GETPGID => Some(Self::Getpgid),
             n::GETSID => Some(Self::Getsid),
             n::SETSID => Some(Self::Setsid),
+            n::GETGROUPS => Some(Self::Getgroups),
             n::UNAME => Some(Self::Uname),
+            n::GETRUSAGE => Some(Self::Getrusage),
             n::UMASK => Some(Self::Umask),
             n::PRCTL => Some(Self::Prctl),
+            n::GETTIMEOFDAY => Some(Self::Gettimeofday),
             n::GETPID => Some(Self::Getpid),
             n::GETPPID => Some(Self::Getppid),
             n::GETUID => Some(Self::Getuid),
@@ -1271,6 +1412,7 @@ impl LinuxSyscall {
             n::EXECVE => Some(Self::Execve),
             n::MMAP => Some(Self::Mmap),
             n::MPROTECT => Some(Self::Mprotect),
+            n::MSYNC => Some(Self::Msync),
             n::MADVISE => Some(Self::Madvise),
             n::ACCEPT4 => Some(Self::Accept4),
             n::WAIT4 => Some(Self::Wait4),
@@ -1278,6 +1420,7 @@ impl LinuxSyscall {
             n::RENAMEAT2 => Some(Self::RenameAt2),
             n::GETRANDOM => Some(Self::Getrandom),
             n::MEMFD_CREATE => Some(Self::MemfdCreate),
+            n::EXECVEAT => Some(Self::ExecveAt),
             n::STATX => Some(Self::Statx),
             n::CLONE3 => Some(Self::Clone3),
             n::FACCESSAT2 => Some(Self::FaccessAt2),
@@ -1325,6 +1468,61 @@ mod tests {
                 x86_64::nr::CLONE3,
                 aarch64::nr::CLONE3,
                 LinuxSyscall::Clone3,
+            ),
+            (
+                x86_64::nr::GETTIMEOFDAY,
+                aarch64::nr::GETTIMEOFDAY,
+                LinuxSyscall::Gettimeofday,
+            ),
+            (
+                x86_64::nr::CLOCK_NANOSLEEP,
+                aarch64::nr::CLOCK_NANOSLEEP,
+                LinuxSyscall::ClockNanosleep,
+            ),
+            (
+                x86_64::nr::SCHED_GETAFFINITY,
+                aarch64::nr::SCHED_GETAFFINITY,
+                LinuxSyscall::SchedGetaffinity,
+            ),
+            (
+                x86_64::nr::FCHMOD,
+                aarch64::nr::FCHMOD,
+                LinuxSyscall::Fchmod,
+            ),
+            (
+                x86_64::nr::FCHMODAT,
+                aarch64::nr::FCHMODAT,
+                LinuxSyscall::FchmodAt,
+            ),
+            (
+                x86_64::nr::FCHOWN,
+                aarch64::nr::FCHOWN,
+                LinuxSyscall::Fchown,
+            ),
+            (
+                x86_64::nr::FCHOWNAT,
+                aarch64::nr::FCHOWNAT,
+                LinuxSyscall::FchownAt,
+            ),
+            (
+                x86_64::nr::UTIMENSAT,
+                aarch64::nr::UTIMENSAT,
+                LinuxSyscall::Utimensat,
+            ),
+            (
+                x86_64::nr::EXECVEAT,
+                aarch64::nr::EXECVEAT,
+                LinuxSyscall::ExecveAt,
+            ),
+            (
+                x86_64::nr::SETRESUID,
+                aarch64::nr::SETRESUID,
+                LinuxSyscall::Setresuid,
+            ),
+            (
+                x86_64::nr::SETRESGID,
+                aarch64::nr::SETRESGID,
+                LinuxSyscall::Setresgid,
             ),
         ];
 

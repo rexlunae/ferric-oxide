@@ -1415,7 +1415,8 @@ impl UserInner {
         let mut abort_flags = MunmapFlags::empty();
         abort_flags.set(
             MunmapFlags::NEEDS_SYNC,
-            map.flags.contains(MapFlags::MAP_SHARED | MapFlags::PROT_WRITE),
+            map.flags
+                .contains(MapFlags::MAP_SHARED | MapFlags::PROT_WRITE),
         );
 
         let mut lock_token = token.token();
@@ -2545,7 +2546,11 @@ impl KernelScheme for UserScheme {
     }
 
     #[cfg(feature = "linux_abi")]
-    fn fstat_kernel(&self, file: usize, token: &mut CleanLockToken) -> Result<crate::scheme::KernelStat> {
+    fn fstat_kernel(
+        &self,
+        file: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<crate::scheme::KernelStat> {
         let mut st = syscall::data::Stat::default();
         let stat_len = size_of::<syscall::data::Stat>();
         let ctx = { context::current().read(token.token()).caller_ctx() };
@@ -2768,6 +2773,108 @@ impl KernelScheme for UserScheme {
     }
 
     #[cfg(feature = "linux_abi")]
+    fn fchmod_kernel(&self, file: usize, mode: u16, token: &mut CleanLockToken) -> Result<()> {
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let meta = StdFsCallMeta::new(StdFsCallKind::Fchmod, u64::from(mode), 0);
+        let sqe = Sqe {
+            opcode: Opcode::StdFsCall as u8,
+            sqe_flags: SqeFlags::empty(),
+            _rsvd: 0,
+            tag: self.inner.next_id(token)?,
+            caller: ctx.pid as u64,
+            args: [file as u64, DANGLING as u64, 0, meta[0], meta[1], meta[2]],
+        };
+        let res = self.inner.call_inner(
+            Vec::new(),
+            sqe,
+            &mut PageSpan::empty(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        )?;
+        res.into_regular()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn futimens_kernel(
+        &self,
+        file: usize,
+        times: &[syscall::data::TimeSpec; 2],
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        const _: () = assert!(core::mem::size_of::<syscall::data::TimeSpec>() == 16);
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let meta = StdFsCallMeta::new(StdFsCallKind::Futimens, 0, 0);
+        // Serialize explicitly into a zero-initialized buffer so the 4 bytes of
+        // trailing struct padding in each `TimeSpec` never leak stack contents.
+        let mut raw = [0u8; 32];
+        for (slot, ts) in raw.chunks_exact_mut(16).zip(times.iter()) {
+            let (sec_dst, rest) = slot.split_at_mut(8);
+            sec_dst.copy_from_slice(&ts.tv_sec.to_ne_bytes());
+            if let Some(nsec_dst) = rest.get_mut(..4) {
+                nsec_dst.copy_from_slice(&ts.tv_nsec.to_ne_bytes());
+            }
+        }
+        let mut address = self.inner.copy_and_capture_tail(&raw, token)?;
+        let sqe = Sqe {
+            opcode: Opcode::StdFsCall as u8,
+            sqe_flags: SqeFlags::empty(),
+            _rsvd: 0,
+            tag: self.inner.next_id(token)?,
+            caller: ctx.pid as u64,
+            args: [
+                file as u64,
+                address.base() as u64,
+                address.len() as u64,
+                meta[0],
+                meta[1],
+                meta[2],
+            ],
+        };
+        let call_res = self.inner.call_inner(
+            Vec::new(),
+            sqe,
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        address.release(token)?;
+        call_res?.into_regular()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "linux_abi")]
+    fn write_kernel(
+        &self,
+        file: usize,
+        buf: &[u8],
+        offset: u64,
+        flags: u32,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        let req_len = buf.len().min(PAGE_SIZE);
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let mut address = self.inner.copy_and_capture_tail(&buf[..req_len], token)?;
+        let call_res = self.inner.call(
+            ctx,
+            Vec::new(),
+            Opcode::Write,
+            [
+                file,
+                address.base(),
+                address.len(),
+                offset as usize,
+                flags as usize,
+            ],
+            address.span(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        );
+        address.release(token)?;
+        call_res?.into_regular()
+    }
+
+    #[cfg(feature = "linux_abi")]
     fn dup_kernel(
         &self,
         file: usize,
@@ -2844,13 +2951,9 @@ impl KernelScheme for UserScheme {
         };
         let allow_direct_switch =
             flags.contains(CallFlags::ALLOW_DIRECT_SWITCH) || DEF_ALLOW_DIRECT_SWITCH;
-        let call_res = self.inner.call_inner(
-            Vec::new(),
-            sqe,
-            address.span(),
-            token,
-            allow_direct_switch,
-        );
+        let call_res =
+            self.inner
+                .call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch);
         match call_res.and_then(Response::into_regular) {
             Ok(ret) => {
                 if !buf.is_empty() && flags.contains(CallFlags::READ) {

@@ -49,6 +49,56 @@ pub const R_OK: u32 = 4;
 /// `statx(2)` basic stats mask (`STATX_BASIC_STATS`).
 pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
 
+/// `clock_nanosleep(2)` flag requesting an absolute wakeup time (`TIMER_ABSTIME`).
+pub const TIMER_ABSTIME: u32 = 1;
+
+/// `utimensat(2)` sentinel setting a timestamp to the current time (`UTIME_NOW`).
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+/// `utimensat(2)` sentinel leaving a timestamp unchanged (`UTIME_OMIT`).
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+/// `madvise(2)` advice values shared across `x86_64` and `aarch64`.
+pub const MADV_NORMAL: i32 = 0;
+/// `madvise(2)`: expect random page references (`MADV_RANDOM`).
+pub const MADV_RANDOM: i32 = 1;
+/// `madvise(2)`: expect sequential page references (`MADV_SEQUENTIAL`).
+pub const MADV_SEQUENTIAL: i32 = 2;
+/// `madvise(2)`: expect access in the near future (`MADV_WILLNEED`).
+pub const MADV_WILLNEED: i32 = 3;
+/// `madvise(2)`: pages are not needed (`MADV_DONTNEED`).
+pub const MADV_DONTNEED: i32 = 4;
+/// `madvise(2)`: pages may be lazily freed (`MADV_FREE`).
+pub const MADV_FREE: i32 = 8;
+/// `madvise(2)`: do not inherit across fork (`MADV_DONTFORK`).
+pub const MADV_DONTFORK: i32 = 10;
+/// `madvise(2)`: undo `MADV_DONTFORK` (`MADV_DOFORK`).
+pub const MADV_DOFORK: i32 = 11;
+/// `madvise(2)`: enable transparent huge pages (`MADV_HUGEPAGE`).
+pub const MADV_HUGEPAGE: i32 = 14;
+/// `madvise(2)`: disable transparent huge pages (`MADV_NOHUGEPAGE`).
+pub const MADV_NOHUGEPAGE: i32 = 15;
+/// `madvise(2)`: exclude from core dumps (`MADV_DONTDUMP`).
+pub const MADV_DONTDUMP: i32 = 16;
+/// `madvise(2)`: undo `MADV_DONTDUMP` (`MADV_DODUMP`).
+pub const MADV_DODUMP: i32 = 17;
+
+/// `msync(2)` asynchronous sync flag (`MS_ASYNC`).
+pub const MS_ASYNC: i32 = 1;
+/// `msync(2)` invalidate cached mappings (`MS_INVALIDATE`).
+pub const MS_INVALIDATE: i32 = 2;
+/// `msync(2)` synchronous flush flag (`MS_SYNC`).
+pub const MS_SYNC: i32 = 4;
+
+/// `getrusage(2)` selector: calling process (`RUSAGE_SELF`).
+pub const RUSAGE_SELF: i32 = 0;
+/// `getrusage(2)` selector: terminated children (`RUSAGE_CHILDREN`).
+pub const RUSAGE_CHILDREN: i32 = -1;
+/// `getrusage(2)` selector: calling thread (`RUSAGE_THREAD`).
+pub const RUSAGE_THREAD: i32 = 1;
+
+/// Size in bytes of Linux 64-bit `struct rusage` (`2 * timeval` + `14 * c_long`).
+pub const RUSAGE_SIZE: usize = 144;
+
 /// Maximum `iovec` entries accepted by `readv(2)` / `writev(2)` (`UIO_MAXIOV`).
 pub const UIO_MAXIOV: usize = 1024;
 

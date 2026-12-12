@@ -1,0 +1,6 @@
+# Non-POSIX Linux spec: https://www.man7.org/linux/man-pages/man2/prctl.2.html
+include_guard = "_RELIBC_SYS_PRCTL_H"
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true

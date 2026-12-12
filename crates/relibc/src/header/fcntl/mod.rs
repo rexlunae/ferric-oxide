@@ -50,6 +50,21 @@ pub const F_OFD_SETLK: c_int = 37;
 pub const F_OFD_SETLKW: c_int = 38;
 /// Duplicate file descriptor with the close-on-exec flag `FD_CLOEXEC` set.
 pub const F_DUPFD_CLOEXEC: c_int = 1030;
+/// Add seals to a memfd file descriptor (Linux extension).
+pub const F_ADD_SEALS: c_int = 1033;
+/// Get current seals on a memfd file descriptor (Linux extension).
+pub const F_GET_SEALS: c_int = 1034;
+
+/// Prevent further seals from being set (`F_SEAL_SEAL`).
+pub const F_SEAL_SEAL: c_int = 0x0001;
+/// Prevent file from shrinking (`F_SEAL_SHRINK`).
+pub const F_SEAL_SHRINK: c_int = 0x0002;
+/// Prevent file from growing (`F_SEAL_GROW`).
+pub const F_SEAL_GROW: c_int = 0x0004;
+/// Prevent writes (`F_SEAL_WRITE`).
+pub const F_SEAL_WRITE: c_int = 0x0008;
+/// Prevent future writable mappings (`F_SEAL_FUTURE_WRITE`).
+pub const F_SEAL_FUTURE_WRITE: c_int = 0x0010;
 
 // Used for `l_type` to describe the type of lock {
 /// Shared or read lock.
@@ -116,7 +131,9 @@ pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) -> 
     // c_ulonglong
     let arg = match cmd {
         F_DUPFD | F_SETFD | F_SETFL | F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK
-        | F_OFD_SETLKW | F_DUPFD_CLOEXEC => unsafe { __valist.next_arg::<c_ulonglong>() },
+        | F_OFD_SETLKW | F_DUPFD_CLOEXEC | F_ADD_SEALS => unsafe {
+            __valist.next_arg::<c_ulonglong>()
+        },
         _ => 0,
     };
 

@@ -90,3 +90,75 @@ pub extern "C" fn sched_setscheduler(
 pub extern "C" fn sched_yield() -> c_int {
     Sys::sched_yield().map(|()| 0).or_minus_one_errno()
 }
+
+/// Fixed-size 1024-CPU bitmask matching Linux `cpu_set_t` (`128` bytes).
+/// cbindgen:ignore
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(non_camel_case_types)]
+pub struct cpu_set_t {
+    /// Bitset words (`16 * 8 = 128` bytes = `1024` CPUs on 64-bit targets).
+    pub __bits: [usize; 128 / core::mem::size_of::<usize>()],
+}
+
+/// Non-POSIX Linux interface, see <https://www.man7.org/linux/man-pages/man2/sched_getaffinity.2.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_getaffinity(
+    pid: pid_t,
+    cpusetsize: crate::platform::types::size_t,
+    mask: *mut cpu_set_t,
+) -> c_int {
+    #[cfg(target_os = "linux")]
+    {
+        if mask.is_null() {
+            crate::platform::ERRNO.set(crate::header::errno::EFAULT);
+            return -1;
+        }
+        match unsafe { Sys::sched_getaffinity(pid, cpusetsize, mask.cast()) } {
+            Ok(written) => {
+                // Zero any trailing bytes beyond what the kernel filled, matching glibc.
+                if written < cpusetsize {
+                    unsafe {
+                        core::ptr::write_bytes(
+                            mask.cast::<u8>().add(written),
+                            0,
+                            cpusetsize - written,
+                        );
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                crate::platform::ERRNO.set(e.0);
+                -1
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, cpusetsize, mask);
+        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
+        -1
+    }
+}
+
+/// Non-POSIX Linux interface, see <https://www.man7.org/linux/man-pages/man2/sched_setaffinity.2.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_setaffinity(
+    pid: pid_t,
+    cpusetsize: crate::platform::types::size_t,
+    mask: *const cpu_set_t,
+) -> c_int {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { Sys::sched_setaffinity(pid, cpusetsize, mask.cast()) }
+            .map(|()| 0)
+            .or_minus_one_errno()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, cpusetsize, mask);
+        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
+        -1
+    }
+}

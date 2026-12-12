@@ -1,8 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ferric_abi::id::{times_access, Caller, TimesAccess};
+use ferric_abi::time::{TimeChange, UTIME_NOW};
 use syscall::data::{Stat, TimeSpec};
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
-use syscall::error::{Error, Result, EBADF, EINVAL, EISDIR, ENOTDIR, EPERM};
+use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EISDIR, ENOTDIR, EPERM};
 use syscall::flag::{
     MapFlags, F_GETFL, F_SETFL, MODE_PERM, O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY,
     PROT_READ, PROT_WRITE,
@@ -150,7 +152,89 @@ pub trait Resource<D: Disk> {
 
     fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()>;
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()>;
+    fn utimens(
+        &mut self,
+        times: &[TimeSpec],
+        caller: Caller,
+        tx: &mut Transaction<D>,
+    ) -> Result<()> {
+        let [atime_ts, mtime_ts] = match times {
+            [] => [
+                TimeSpec {
+                    tv_sec: 0,
+                    tv_nsec: UTIME_NOW as i32,
+                },
+                TimeSpec {
+                    tv_sec: 0,
+                    tv_nsec: UTIME_NOW as i32,
+                },
+            ],
+            &[atime, mtime] => [atime, mtime],
+            _ => return Err(Error::new(EINVAL)),
+        };
+        let accessed = TimeChange::from_timespec(atime_ts.tv_sec, i64::from(atime_ts.tv_nsec))
+            .map_err(|_| Error::new(EINVAL))?;
+        let modified = TimeChange::from_timespec(mtime_ts.tv_sec, i64::from(mtime_ts.tv_nsec))
+            .map_err(|_| Error::new(EINVAL))?;
+
+        let mut node = tx.read_tree(self.node_ptr())?;
+        match times_access(caller, node.data().uid(), accessed, modified) {
+            TimesAccess::Permitted => {}
+            TimesAccess::NeedsWrite => {
+                if !node
+                    .data()
+                    .permission(caller.uid, caller.gid, Node::MODE_WRITE)
+                {
+                    return Err(Error::new(EACCES));
+                }
+            }
+            TimesAccess::NotOwner => return Err(Error::new(EPERM)),
+        }
+        if (accessed, modified) == (TimeChange::Omit, TimeChange::Omit) {
+            return Ok(());
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        // RedoxFS stores timestamps as unsigned seconds since the Unix epoch;
+        // reject pre-1970 timestamps with EINVAL rather than clamping or
+        // wrapping into unsigned values that break chronological comparisons
+        // and host FUSE `SystemTime` conversions.
+        let resolve = |change: TimeChange| -> Result<Option<(u64, u32)>> {
+            match change {
+                TimeChange::Now => Ok(Some((now.as_secs(), now.subsec_nanos()))),
+                TimeChange::Omit => Ok(None),
+                TimeChange::At {
+                    seconds,
+                    nanoseconds,
+                } => {
+                    let secs = u64::try_from(seconds).map_err(|_| Error::new(EINVAL))?;
+                    Ok(Some((secs, nanoseconds)))
+                }
+            }
+        };
+        let resolved_atime = resolve(accessed)?;
+        let resolved_mtime = resolve(modified)?;
+
+        let mut node_changed = false;
+        if let Some(new_mtime) = resolved_mtime {
+            if node.data().mtime() != new_mtime {
+                node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
+                node_changed = true;
+            }
+        }
+        if let Some(new_atime) = resolved_atime {
+            if node.data().atime() != new_atime {
+                node.data_mut().set_atime(new_atime.0, new_atime.1);
+                node_changed = true;
+            }
+        }
+        if node_changed {
+            tx.sync_tree(node)?;
+        }
+        Ok(())
+    }
 
     fn getdents<'buf>(
         &mut self,
@@ -267,37 +351,6 @@ impl<D: Disk> Resource<D> for DirResource {
 
     fn truncate(&mut self, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {
         Err(Error::new(EBADF))
-    }
-
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
-        let mut node = tx.read_tree(self.node_ptr)?;
-
-        if node.data().uid() == self.uid || self.uid == 0 {
-            if let &[atime, mtime] = times {
-                let mut node_changed = false;
-
-                let old_mtime = node.data().mtime();
-                let new_mtime = (mtime.tv_sec as u64, mtime.tv_nsec as u32);
-                if old_mtime != new_mtime {
-                    node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
-                    node_changed = true;
-                }
-
-                let old_atime = node.data().atime();
-                let new_atime = (atime.tv_sec as u64, atime.tv_nsec as u32);
-                if old_atime != new_atime {
-                    node.data_mut().set_atime(new_atime.0, new_atime.1);
-                    node_changed = true;
-                }
-
-                if node_changed {
-                    tx.sync_tree(node)?;
-                }
-            }
-            Ok(())
-        } else {
-            Err(Error::new(EPERM))
-        }
     }
 
     fn getdents<'buf>(
@@ -557,37 +610,6 @@ impl<D: Disk> Resource<D> for FileResource {
             Ok(())
         } else {
             Err(Error::new(EBADF))
-        }
-    }
-
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
-        let mut node = tx.read_tree(self.node_ptr)?;
-
-        if node.data().uid() == self.uid || self.uid == 0 {
-            if let &[atime, mtime] = times {
-                let mut node_changed = false;
-
-                let old_mtime = node.data().mtime();
-                let new_mtime = (mtime.tv_sec as u64, mtime.tv_nsec as u32);
-                if old_mtime != new_mtime {
-                    node.data_mut().set_mtime(new_mtime.0, new_mtime.1);
-                    node_changed = true;
-                }
-
-                let old_atime = node.data().atime();
-                let new_atime = (atime.tv_sec as u64, atime.tv_nsec as u32);
-                if old_atime != new_atime {
-                    node.data_mut().set_atime(new_atime.0, new_atime.1);
-                    node_changed = true;
-                }
-
-                if node_changed {
-                    tx.sync_tree(node)?;
-                }
-            }
-            Ok(())
-        } else {
-            Err(Error::new(EPERM))
         }
     }
 

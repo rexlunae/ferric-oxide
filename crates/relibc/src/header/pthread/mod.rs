@@ -322,6 +322,16 @@ pub(crate) struct CleanupLinkedListEntry {
     prev: *const c_void,
 }
 
+impl CleanupLinkedListEntry {
+    pub(crate) const fn new(routine: extern "C" fn(*mut c_void), arg: *mut c_void) -> Self {
+        Self {
+            routine,
+            arg,
+            prev: core::ptr::null(),
+        }
+    }
+}
+
 #[thread_local]
 pub(crate) static CLEANUP_LL_HEAD: Cell<*const CleanupLinkedListEntry> =
     Cell::new(core::ptr::null());

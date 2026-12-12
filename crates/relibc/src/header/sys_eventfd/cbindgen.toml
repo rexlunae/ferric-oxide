@@ -1,0 +1,10 @@
+# Non-POSIX Linux spec: https://www.man7.org/linux/man-pages/man2/eventfd.2.html
+include_guard = "_RELIBC_SYS_EVENTFD_H"
+after_includes = """
+#include <stdint.h>
+#include <bits/open-flags.h>
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true

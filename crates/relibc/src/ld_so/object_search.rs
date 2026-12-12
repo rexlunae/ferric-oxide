@@ -11,7 +11,29 @@ use crate::{error::Errno, header::errno::ENOENT};
 /// Separator between dynamic-loader library search directories.
 pub const PATH_SEP: char = ':';
 
-/// Searches the direct path, parent runpath, environment path and `/lib`, in order.
+/// Default system library directories searched after `RUNPATH` and
+/// `LD_LIBRARY_PATH`. On Linux ABI targets, multiarch directories come before
+/// `/lib` so Linux shared libraries never collide with Redox `/usr/lib`.
+const fn default_library_paths() -> &'static [&'static str] {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        &["/usr/lib/x86_64-linux-gnu", "/lib64", "/lib"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        &["/usr/lib/aarch64-linux-gnu", "/lib"]
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        &["/lib"]
+    }
+}
+
+/// Searches the direct path, parent runpath, environment path and default system
+/// directories, in order.
 ///
 /// # Errors
 /// Returns [`DlError::Search`] with the searched directories and last non-absence access
@@ -37,7 +59,7 @@ pub(super) fn find<'a>(
     if let Some(path) = library_path {
         paths.extend(path.split(PATH_SEP));
     }
-    paths.push("/lib");
+    paths.extend_from_slice(default_library_paths());
     for part in &paths {
         let path = format!("{part}/{name}");
         match accessible(&path) {
@@ -66,20 +88,22 @@ mod tests {
             Err(Errno(ENOENT))
         })
         .unwrap_err();
-        assert_eq!(
-            tried,
-            vec![
-                "/parent/missing.so",
-                "/env/missing.so",
-                "/other/missing.so",
-                "/lib/missing.so"
-            ]
-        );
+        let mut expected = vec![
+            "/parent/missing.so".to_string(),
+            "/env/missing.so".to_string(),
+            "/other/missing.so".to_string(),
+        ];
+        for dir in default_library_paths() {
+            expected.push(format!("{dir}/missing.so"));
+        }
+        assert_eq!(tried, expected);
         let output = format!("{}", error.fatal("/bin/ion"));
         assert!(output.starts_with("[ld.so]: failed to link '/bin/ion': Search"));
-        assert!(output.contains(
-            "\n[ld.so]: 'missing.so' is in none of [\"/parent\", \"/env\", \"/other\", \"/lib\"]\n"
-        ));
+        assert!(
+            output.contains(
+                "\n[ld.so]: 'missing.so' is in none of [\"/parent\", \"/env\", \"/other\""
+            )
+        );
     }
 
     #[test]

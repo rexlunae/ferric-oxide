@@ -36,6 +36,8 @@ type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
 pub struct FutexEntry {
     // Context to wake up, and compare address spaces.
     context_lock: Weak<ContextLock>,
+    // Linux FUTEX_WAIT_BITSET / FUTEX_WAKE_BITSET mask (`u32::MAX` for unmasked waits).
+    bitset: u32,
 }
 
 // TODO: Process-private futexes? In that case, put the futex table in each AddrSpace, or just
@@ -127,48 +129,70 @@ pub fn futex(
                 op,
                 val,
                 timeout_opt.map(|time| time.to_nanos()),
+                u32::MAX,
                 token,
             )
         }
         FUTEX_WAKE => {
-            let mut woken = 0;
-
-            {
-                drop(addr_space_guard);
-                let mut futexes_map = FUTEXES.lock(token.token());
-                let (futexes_map, mut token) = futexes_map.token_split();
-
-                let is_empty = if let Some(futexes) = futexes_map.get_mut(&target_physaddr) {
-                    while woken < val && !futexes.is_empty() {
-                        let futex = futexes.swap_remove(0);
-                        if let Some(ctx) = futex.context_lock.upgrade() {
-                            unblock_context(&ctx, &mut token.token().downgrade());
-                            woken += 1;
-                        }
-                    }
-
-                    futexes.is_empty()
-                } else {
-                    false
-                };
-                if is_empty {
-                    futexes_map.remove(&target_physaddr);
-                }
-
-                // A resumed waiter must take this lock in finish_wait before recording
-                // completion, so publish the wake before it can publish its resume.
-                crate::trace::trace_event!(
-                    ferric_trace::kernel::SCHED_FUTEX_WAKE,
-                    target_physaddr.data(),
-                    addr,
-                    val,
-                    woken,
-                );
-            }
-            Ok(woken)
+            drop(addr_space_guard);
+            Ok(futex_wake_phys(
+                target_physaddr,
+                #[cfg(feature = "trace")]
+                addr,
+                val,
+                u32::MAX,
+                token,
+            ))
         }
         _ => Err(Error::new(EINVAL)),
     }
+}
+
+fn futex_wake_phys(
+    target_physaddr: PhysicalAddress,
+    #[cfg(feature = "trace")] addr: usize,
+    max_wake: usize,
+    bitset: u32,
+    token: &mut CleanLockToken,
+) -> usize {
+    let mut woken = 0;
+
+    let mut futexes_map = FUTEXES.lock(token.token());
+    let (futexes_map, mut token) = futexes_map.token_split();
+
+    let is_empty = if let Some(futexes) = futexes_map.get_mut(&target_physaddr) {
+        let mut idx = 0;
+        while woken < max_wake && idx < futexes.len() {
+            if futexes.get(idx).is_some_and(|e| (e.bitset & bitset) == 0) {
+                idx += 1;
+                continue;
+            }
+            let futex = futexes.swap_remove(idx);
+            if let Some(ctx) = futex.context_lock.upgrade() {
+                unblock_context(&ctx, &mut token.token().downgrade());
+                woken += 1;
+            }
+        }
+
+        futexes.is_empty()
+    } else {
+        false
+    };
+    if is_empty {
+        futexes_map.remove(&target_physaddr);
+    }
+
+    // A resumed waiter must take this lock in finish_wait before recording
+    // completion, so publish the wake before it can publish its resume.
+    crate::trace::trace_event!(
+        ferric_trace::kernel::SCHED_FUTEX_WAKE,
+        target_physaddr.data(),
+        addr,
+        max_wake,
+        woken,
+    );
+
+    woken
 }
 
 /// Removes a resumed caller's queued entry and determines its syscall result before tracing it.
@@ -227,13 +251,14 @@ fn finish_wait(
 }
 
 /// Waits on a 32-bit futex word with an optional absolute monotonic deadline
-/// in nanoseconds. Used by the Linux ABI dispatcher after converting Linux's
-/// relative `FUTEX_WAIT` timeout into an absolute monotonic deadline.
+/// in nanoseconds and a `FUTEX_WAIT_BITSET` mask (`u32::MAX` for unmasked
+/// `FUTEX_WAIT`).
 #[cfg(feature = "linux_abi")]
-pub(crate) fn futex_wait_deadline(
+pub(crate) fn futex_wait_bitset_deadline(
     addr: usize,
     val: usize,
     deadline_ns: Option<u128>,
+    bitset: u32,
     token: &mut CleanLockToken,
 ) -> Result<usize> {
     let target_virtaddr = VirtualAddress::new(addr);
@@ -255,7 +280,60 @@ pub(crate) fn futex_wait_deadline(
             })?;
     }
 
-    futex_wait_with_deadline(&current_addrsp, addr, FUTEX_WAIT, val, deadline_ns, token)
+    futex_wait_with_deadline(
+        &current_addrsp,
+        addr,
+        FUTEX_WAIT,
+        val,
+        deadline_ns,
+        bitset,
+        token,
+    )
+}
+
+/// Wakes up to `max_wake` waiters queued on `addr` whose bitset intersects
+/// `bitset` (`u32::MAX` for unmasked `FUTEX_WAKE`).
+#[cfg(feature = "linux_abi")]
+pub(crate) fn futex_wake_bitset(
+    addr: usize,
+    max_wake: usize,
+    bitset: u32,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    let target_virtaddr = VirtualAddress::new(addr);
+    let page = Page::containing_address(target_virtaddr);
+    let current_addrsp = AddrSpace::current()?;
+
+    let addr_space_guard = current_addrsp.acquire_read(token.downgrade());
+    let needs_correction = match addr_space_guard.grants.contains(page) {
+        Some((_, info)) => matches!(info.provider, Provider::Allocated { .. }),
+        None => false,
+    };
+    let addr_space_guard = if needs_correction {
+        drop(addr_space_guard);
+        crate::context::memory::try_correcting_page_tables(page, AccessMode::Write, token)
+            .map_err(|err| match err {
+                crate::context::memory::PfError::Oom => Error::new(ENOMEM),
+                crate::context::memory::PfError::Segv => Error::new(EFAULT),
+                _ => Error::new(EFAULT),
+            })?;
+        current_addrsp.acquire_read(token.downgrade())
+    } else {
+        addr_space_guard
+    };
+
+    let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
+        .ok_or(Error::new(EFAULT))?;
+    drop(addr_space_guard);
+
+    Ok(futex_wake_phys(
+        target_physaddr,
+        #[cfg(feature = "trace")]
+        addr,
+        max_wake,
+        bitset,
+        token,
+    ))
 }
 
 fn futex_wait_with_deadline(
@@ -264,6 +342,7 @@ fn futex_wait_with_deadline(
     op: usize,
     val: usize,
     deadline_ns: Option<u128>,
+    bitset: u32,
     token: &mut CleanLockToken,
 ) -> Result<usize> {
     let target_virtaddr = VirtualAddress::new(addr);
@@ -343,6 +422,7 @@ fn futex_wait_with_deadline(
             .or_insert_with(Vec::new)
             .push(FutexEntry {
                 context_lock: Arc::downgrade(&context_lock),
+                bitset,
             });
         crate::trace::trace_event!(
             ferric_trace::kernel::SCHED_FUTEX_WAIT,
