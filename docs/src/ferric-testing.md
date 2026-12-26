@@ -824,8 +824,14 @@ its section headers. It also runs the actual `DSO::new` path against hand-built
 objects: a load that fails after mapping unmaps its segment mapping and leaves no
 `_r_debug` link-map entry, a successful load registers an entry until the DSO is
 dropped, and caller-mapped `base_addr` memory is never unmapped by the loader.
-Platform I/O, file guards, errno storage
-and its message table use host adapters; this is not an end-to-end dynamic-link
+With the actual `Linker`, `dlfcn` and a host filesystem of hand-built ELF
+objects, it also checks that a final or deferred `dlclose` announces `RtDelete`
+before removing the link-map entry and `RtConsistent` afterwards through the
+rendezvous hook, that failed-load cleanup preserves the enclosing `RtAdd`
+transaction, and that a failed `RTLD_GLOBAL` load rolls back dependencies it
+promoted so `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols
+while entries that were already global stay visible. Platform I/O, file guards
+and errno storage use host adapters; this is not an end-to-end dynamic-link
 or guest-boot test.
 
 relibc's `pthread_create` (and so Rust's `thread::spawn`) reports every

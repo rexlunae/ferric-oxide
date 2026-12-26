@@ -1,13 +1,18 @@
-//! Host harness for the actual loader search, fatal formatter and relibc Errno.
-//! Only platform errno storage, its message table and io::Error are host adapters.
+//! Host harness for the actual loader, linker, dlfcn, object search, fatal
+//! formatter and relibc Errno. Only platform errno storage, its message table
+//! and io::Error are host adapters.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
+#![allow(non_camel_case_types)]
 #![feature(linkage)]
+#![feature(thread_local)]
 extern crate alloc;
 mod platform {
     pub mod types {
         #[allow(non_camel_case_types)]
         pub type c_int = i32;
+        #[allow(non_camel_case_types)]
+        pub type c_uint = u32;
         #[allow(non_camel_case_types)]
         pub type off_t = i64;
         #[allow(non_camel_case_types)]
@@ -15,6 +20,8 @@ mod platform {
         pub use core::ffi::c_void;
     }
     use crate::{c_str::CStr, error::Errno, header::sys_stat::stat, out::Out};
+    #[allow(non_upper_case_globals)]
+    pub static mut environ: *mut *mut types::c_char = core::ptr::null_mut();
     pub struct Sys;
     pub trait Pal {
         fn open(path: CStr, flags: i32, mode: u32) -> Result<i32, Errno>;
@@ -33,16 +40,26 @@ mod platform {
         unsafe fn munmap(addr: *mut types::c_void, size: usize) -> Result<(), Errno>;
     }
     impl Pal for Sys {
-        fn open(_: CStr, _: i32, _: u32) -> Result<i32, Errno> {
+        fn open(path: CStr, _: i32, _: u32) -> Result<i32, Errno> {
+            if let Some(result) = crate::linker_tests::with_fs(|fs| fs.open(path.as_str())) {
+                return result;
+            }
             crate::mapping_tests::step("open")?;
             Ok(42)
         }
-        fn fstat(_: i32, out: Out<stat>) -> Result<(), Errno> {
+        fn fstat(fd: i32, out: Out<stat>) -> Result<(), Errno> {
+            if let Some(size) = crate::linker_tests::with_fs(|fs| fs.size(fd)) {
+                out.0.st_size = size?;
+                return Ok(());
+            }
             crate::mapping_tests::step("stat")?;
             out.0.st_size = crate::mapping_tests::STATE.with(|s| s.borrow().size);
             Ok(())
         }
-        fn pread(_: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+        fn pread(fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+            if let Some(result) = crate::linker_tests::with_fs(|fs| fs.pread(fd, buf, offset)) {
+                return result;
+            }
             crate::mapping_tests::step("read")?;
             crate::mapping_tests::STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -71,9 +88,12 @@ mod platform {
             size: usize,
             _: i32,
             _: i32,
-            _: i32,
-            _: i64,
+            fd: i32,
+            offset: i64,
         ) -> Result<*mut types::c_void, Errno> {
+            if let Some(result) = crate::linker_tests::with_fs(|fs| fs.mmap(size, fd, offset)) {
+                return result;
+            }
             crate::mapping_tests::step("map")?;
             crate::mapping_tests::STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -85,10 +105,16 @@ mod platform {
             })
         }
         unsafe fn mprotect(_: *mut types::c_void, _: usize, _: i32) -> Result<(), Errno> {
+            if crate::linker_tests::with_fs(|_| ()).is_some() {
+                return Ok(());
+            }
             crate::mapping_tests::step("mprotect")?;
             Ok(())
         }
-        unsafe fn munmap(_: *mut types::c_void, size: usize) -> Result<(), Errno> {
+        unsafe fn munmap(addr: *mut types::c_void, size: usize) -> Result<(), Errno> {
+            if let Some(result) = crate::linker_tests::with_fs(|fs| fs.munmap(addr)) {
+                return result;
+            }
             crate::mapping_tests::step("unmap")?;
             crate::mapping_tests::STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -133,10 +159,38 @@ mod header {
             core::ptr::null_mut()
         }
     }
+    pub mod fcntl {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_CLOEXEC: i32 = 0;
+    }
+    pub mod unistd {
+        pub const F_OK: i32 = 0;
+    }
 }
 mod c_str {
-    pub type CStr<'a> = &'a str;
     pub use alloc::ffi::CString;
+
+    #[derive(Clone, Copy)]
+    pub struct CStr<'a>(pub &'a str);
+
+    impl<'a> CStr<'a> {
+        pub fn borrow(string: &'a CString) -> Self {
+            Self(core::str::from_utf8(string.as_bytes()).expect("CString is UTF-8"))
+        }
+
+        pub unsafe fn from_ptr(ptr: *const core::ffi::c_char) -> Self {
+            let bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
+            Self(unsafe { core::str::from_utf8_unchecked(bytes) })
+        }
+
+        pub fn to_bytes(self) -> &'a [u8] {
+            self.0.as_bytes()
+        }
+
+        pub fn as_str(self) -> &'a str {
+            self.0
+        }
+    }
 }
 mod out {
     pub struct Out<'a, T>(pub &'a mut T);
@@ -157,7 +211,9 @@ mod fs {
     }
     impl Drop for File {
         fn drop(&mut self) {
-            crate::mapping_tests::step("close").unwrap();
+            if crate::linker_tests::with_fs(|fs| fs.close(self.fd)).is_none() {
+                crate::mapping_tests::step("close").unwrap();
+            }
         }
     }
 }
@@ -179,6 +235,11 @@ mod mmap_file;
 mod image;
 
 mod tcb {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::ptr;
+
     #[derive(Debug, Clone)]
     pub struct Master {
         pub ptr: *const u8,
@@ -196,68 +257,108 @@ mod tcb {
     pub struct Tcb {
         pub generic: GenericTcb,
         pub dtv_ptr: *mut *mut u8,
+        pub dtv_len: usize,
+        pub tls_end: *mut u8,
+        pub tls_len: usize,
+        pub linker_ptr: *const crate::sync::Mutex<crate::linker::Linker>,
+        masters: Vec<Master>,
+    }
+
+    std::thread_local! {
+        static CURRENT: Cell<*mut Tcb> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    impl Tcb {
+        pub fn empty_for_test(
+            linker_ptr: *const crate::sync::Mutex<crate::linker::Linker>,
+        ) -> Self {
+            Self {
+                generic: GenericTcb {
+                    tcb_ptr: ptr::null_mut(),
+                },
+                dtv_ptr: ptr::null_mut(),
+                dtv_len: 0,
+                tls_end: ptr::null_mut(),
+                tls_len: 0,
+                linker_ptr,
+                masters: Vec::new(),
+            }
+        }
+
+        pub fn set_current(tcb: &'static mut Self) {
+            CURRENT.with(|current| current.set(ptr::from_mut(tcb)));
+        }
+
+        pub fn clear_current() {
+            CURRENT.with(|current| current.set(ptr::null_mut()));
+        }
+
+        pub unsafe fn new(_size: usize) -> Result<&'static mut Self, crate::load_error::DlError> {
+            Ok(Box::leak(Box::new(Self::empty_for_test(ptr::null()))))
+        }
+
+        pub unsafe fn current() -> Option<&'static mut Self> {
+            let ptr = CURRENT.with(Cell::get);
+            if ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &mut *ptr })
+            }
+        }
+
+        pub fn setup_dtv(&mut self, n: usize) {
+            if self.dtv_ptr.is_null() {
+                let mut dtv = alloc::vec![ptr::null_mut(); n];
+                self.dtv_ptr = dtv.as_mut_ptr();
+                self.dtv_len = dtv.len();
+                core::mem::forget(dtv);
+            }
+        }
+
+        pub fn dtv_mut(&mut self) -> &'static mut [*mut u8] {
+            if self.dtv_len == 0 {
+                &mut []
+            } else {
+                unsafe { core::slice::from_raw_parts_mut(self.dtv_ptr, self.dtv_len) }
+            }
+        }
+
+        pub fn append_masters(&mut self, masters: Vec<Master>) {
+            self.masters.extend(masters);
+        }
+
+        pub fn copy_masters(&mut self) -> Result<(), crate::load_error::DlError> {
+            Ok(())
+        }
+
+        pub fn activate(&mut self) {}
     }
 }
 
-mod linker {
-    use super::dso::SymbolBinding;
-    use alloc::sync::Arc;
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum Resolve {
-        Now,
-        Lazy,
-    }
-
-    pub struct Symbol<'a> {
-        pub name: &'a str,
-        pub value: usize,
-        pub base: usize,
-        pub size: usize,
-        pub sym_type: u8,
-    }
-
-    impl Symbol<'_> {
-        pub fn as_ptr(&self) -> *mut core::ffi::c_void {
-            (self.base + self.value) as *mut core::ffi::c_void
-        }
-    }
-
-    pub struct Scope;
-
-    impl Scope {
-        pub(crate) fn get_sym<'a>(
-            &self,
-            _name: &'a str,
-        ) -> Option<(Symbol<'a>, SymbolBinding, Arc<super::dso::DSO>)> {
-            None
-        }
-
-        pub(crate) fn _get_sym<'a>(
-            &self,
-            _name: &'a str,
-            _skip: usize,
-        ) -> Option<(Symbol<'a>, SymbolBinding, Arc<super::dso::DSO>)> {
-            None
-        }
-    }
-
-    static GLOBAL: Scope = Scope;
-
-    pub struct GlobalScope;
-
-    impl GlobalScope {
-        pub(crate) fn read(&self) -> &'static Scope {
-            &GLOBAL
-        }
-    }
-
-    pub static GLOBAL_SCOPE: GlobalScope = GlobalScope;
-
-    pub(crate) extern "C" fn __plt_resolve_trampoline() -> usize {
-        0
+mod sync {
+    pub use spin::Mutex;
+    pub mod rwlock {
+        pub use spin::RwLock;
     }
 }
+
+mod access {
+    use crate::error::Errno;
+
+    pub fn accessible(path: &str, _mode: i32) -> Result<(), Errno> {
+        crate::linker_tests::accessible(path)
+    }
+}
+
+mod ld_so {
+    pub(crate) use crate::{dso, linker, tcb};
+}
+
+#[path = "../../crates/relibc/src/ld_so/linker.rs"]
+pub mod linker;
+
+#[path = "../../crates/relibc/src/header/dlfcn/mod.rs"]
+mod dlfcn;
 
 #[path = "../../crates/relibc/src/ld_so/debug.rs"]
 mod debug;
@@ -411,6 +512,7 @@ mod image_tests {
 
 mod mapping_tests {
     use super::{
+        c_str::CStr,
         error::Errno,
         load_error::ObjectIoOperation,
         mmap_file::{MmapFile, PROBE_LEN},
@@ -484,7 +586,9 @@ mod mapping_tests {
             ),
         ] {
             reset(Some(fail), 16);
-            let error = MmapFile::open("/lib/test.so", 0, whole).err().unwrap();
+            let error = MmapFile::open(CStr("/lib/test.so"), 0, whole)
+                .err()
+                .unwrap();
             assert_eq!(error.operation, operation);
             assert_eq!(error.source.0, 12);
             STATE.with(|s| assert_eq!(s.borrow().calls, calls));
@@ -493,7 +597,9 @@ mod mapping_tests {
     #[test]
     fn invalid_file_size_is_typed_and_closes_the_descriptor() {
         reset(None, -1);
-        let error = MmapFile::open("/lib/test.so", 0, whole).err().unwrap();
+        let error = MmapFile::open(CStr("/lib/test.so"), 0, whole)
+            .err()
+            .unwrap();
         assert_eq!(error.operation, ObjectIoOperation::Stat);
         assert_eq!(error.source.0, 75);
         STATE.with(|s| assert_eq!(s.borrow().calls, ["open", "stat", "close"]));
@@ -501,7 +607,7 @@ mod mapping_tests {
     #[test]
     fn successful_mapping_keeps_descriptor_until_after_unmap() {
         reset(None, 16);
-        let map = MmapFile::open("/lib/test.so", 0, whole).unwrap();
+        let map = MmapFile::open(CStr("/lib/test.so"), 0, whole).unwrap();
         assert_eq!(map.data(), [7; 16]);
         STATE.with(|s| assert_eq!(s.borrow().calls, ["open", "stat", "read", "map"]));
         drop(map);
@@ -517,7 +623,7 @@ mod mapping_tests {
     #[test]
     fn only_the_needed_start_of_the_file_is_mapped() {
         reset(None, 1 << 30);
-        let map = MmapFile::open("/lib/test.so", 0, |probe, size| {
+        let map = MmapFile::open(CStr("/lib/test.so"), 0, |probe, size| {
             assert_eq!(probe, [5; PROBE_LEN]);
             assert_eq!(size, 1 << 30);
             100
@@ -537,7 +643,7 @@ mod mapping_tests {
             s.interrupts = 2;
             s.chunk = 1000;
         });
-        let map = MmapFile::open("/lib/test.so", 0, |probe, _| {
+        let map = MmapFile::open(CStr("/lib/test.so"), 0, |probe, _| {
             assert_eq!(probe, [5; PROBE_LEN]);
             64
         })
@@ -555,7 +661,7 @@ mod mapping_tests {
     #[test]
     fn short_files_are_probed_and_mapped_to_their_end() {
         reset(None, 16);
-        let map = MmapFile::open("/lib/test.so", 0, |probe, _| {
+        let map = MmapFile::open(CStr("/lib/test.so"), 0, |probe, _| {
             assert_eq!(probe.len(), 16);
             usize::MAX
         })
@@ -565,11 +671,16 @@ mod mapping_tests {
     }
 }
 
+/// Serializes tests that mutate the process-wide `_r_debug` link map or
+/// `GLOBAL_SCOPE`.
+static LOADER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Loading and ownership checks for the actual `DSO::new` path: failed loads
 /// release the segment mapping and leave no `_r_debug` link-map entry, while a
 /// successful load registers one until the DSO drops.
 mod dso_tests {
     use super::{
+        LOADER_TEST_LOCK,
         debug::_r_debug,
         dso::DSO,
         load_error::LoadError,
@@ -580,9 +691,7 @@ mod dso_tests {
         elf::{self, Dyn64, FileHeader64, HashHeader, Ident, ProgramHeader64},
         pod::bytes_of,
     };
-    use std::sync::Mutex;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
     const PAGE: usize = 0x1000;
     const HEADER_SIZE: usize = size_of::<FileHeader64<E>>();
     const PHDR_SIZE: usize = size_of::<ProgramHeader64<E>>();
@@ -711,7 +820,7 @@ mod dso_tests {
 
     #[test]
     fn failed_load_after_mmap_unmaps_segments_and_has_no_debug_entry() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 0);
         assert!(_r_debug.lock().is_empty());
         let error = DSO::new(
@@ -744,7 +853,7 @@ mod dso_tests {
 
     #[test]
     fn successful_load_registers_debug_entry_until_drop() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 0);
         assert!(_r_debug.lock().is_empty());
         let (dso, tls, phdrs) =
@@ -776,7 +885,7 @@ mod dso_tests {
 
     #[test]
     fn failed_load_from_caller_mapped_base_does_not_unmap_it() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 0);
         let mut backing = vec![0u8; PAGE * 2];
         let base = backing.as_mut_ptr() as usize;
@@ -802,5 +911,533 @@ mod dso_tests {
             );
             assert!(s.mapping.is_none());
         });
+    }
+}
+
+/// End-to-end loader checks with real `dlopen`/`dlsym`/`dlclose`, the actual
+/// `Linker`, `DSO`, `_r_debug` and a host filesystem holding hand-built ELF
+/// objects.
+mod linker_tests {
+    use super::{
+        LOADER_TEST_LOCK,
+        debug::{_dl_debug_state, _r_debug, RTLDState},
+        dlfcn::{RTLD_DEFAULT, RTLD_GLOBAL, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym},
+        error::Errno,
+        header::errno::ENOENT,
+        linker::{Config, GLOBAL_SCOPE, Linker, Me, Scope},
+        tcb::Tcb,
+    };
+    use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+    use core::{cell::RefCell, ffi::c_void, ptr};
+    use object::{
+        NativeEndian as E, U16, U32, U64,
+        elf::{self, Dyn64, FileHeader64, HashHeader, Ident, ProgramHeader64, Sym64},
+        pod::bytes_of,
+    };
+
+    std::thread_local! {
+        static FS: RefCell<Option<HostFs>> = const { RefCell::new(None) };
+        static DEBUG_EVENTS: RefCell<Vec<(RTLDState, bool)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Host filesystem and mapping table used by the real loader during these
+    /// tests: files are matched by basename, descriptors and mappings are kept
+    /// per thread so several loaded objects can coexist.
+    pub(crate) struct HostFs {
+        files: Vec<(&'static str, Vec<u8>)>,
+        fds: BTreeMap<i32, usize>,
+        mappings: Vec<Box<[u8]>>,
+        next_fd: i32,
+    }
+
+    impl HostFs {
+        fn new(files: &[(&'static str, Vec<u8>)]) -> Self {
+            Self {
+                files: files.to_vec(),
+                fds: BTreeMap::new(),
+                mappings: Vec::new(),
+                next_fd: 100,
+            }
+        }
+
+        fn index(&self, path: &str) -> Option<usize> {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            self.files.iter().position(|(file, _)| *file == name)
+        }
+
+        pub(crate) fn accessible(&self, path: &str) -> Result<(), Errno> {
+            if self.index(path).is_some() {
+                Ok(())
+            } else {
+                Err(Errno(ENOENT))
+            }
+        }
+
+        pub(crate) fn open(&mut self, path: &str) -> Result<i32, Errno> {
+            let index = self.index(path).ok_or(Errno(ENOENT))?;
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.fds.insert(fd, index);
+            Ok(fd)
+        }
+
+        pub(crate) fn close(&mut self, fd: i32) {
+            self.fds.remove(&fd);
+        }
+
+        pub(crate) fn size(&self, fd: i32) -> Result<i64, Errno> {
+            let index = *self.fds.get(&fd).ok_or(Errno(ENOENT))?;
+            Ok(self.files[index].1.len() as i64)
+        }
+
+        pub(crate) fn pread(&self, fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+            let index = *self.fds.get(&fd).ok_or(Errno(ENOENT))?;
+            let data = &self.files[index].1;
+            let offset = usize::try_from(offset).unwrap();
+            if offset >= data.len() {
+                return Ok(0);
+            }
+            let count = buf.len().min(data.len() - offset);
+            buf[..count].copy_from_slice(&data[offset..offset + count]);
+            Ok(count)
+        }
+
+        pub(crate) fn mmap(
+            &mut self,
+            size: usize,
+            fd: i32,
+            offset: i64,
+        ) -> Result<*mut c_void, Errno> {
+            let mut bytes = vec![0u8; size].into_boxed_slice();
+            if fd >= 0 {
+                let index = *self.fds.get(&fd).ok_or(Errno(ENOENT))?;
+                let data = &self.files[index].1;
+                let offset = usize::try_from(offset).unwrap();
+                if offset < data.len() {
+                    let count = size.min(data.len() - offset);
+                    bytes[..count].copy_from_slice(&data[offset..offset + count]);
+                }
+            }
+            let ptr = bytes.as_mut_ptr().cast();
+            self.mappings.push(bytes);
+            Ok(ptr)
+        }
+
+        pub(crate) fn munmap(&mut self, addr: *mut c_void) -> Result<(), Errno> {
+            let position = self
+                .mappings
+                .iter()
+                .position(|mapping| mapping.as_ptr().cast::<c_void>() == addr);
+            match position {
+                Some(index) => {
+                    self.mappings.remove(index);
+                    Ok(())
+                }
+                None => Err(Errno(22)),
+            }
+        }
+    }
+
+    pub(crate) fn with_fs<R>(f: impl FnOnce(&mut HostFs) -> R) -> Option<R> {
+        FS.with(|state| state.borrow_mut().as_mut().map(f))
+    }
+
+    pub(crate) fn accessible(path: &str) -> Result<(), Errno> {
+        with_fs(|fs| fs.accessible(path)).unwrap_or(Err(Errno(ENOENT)))
+    }
+
+    extern "C" fn record_debug_event() {
+        let (state, empty) = {
+            let debug = _r_debug.lock();
+            (debug.state, debug.is_empty())
+        };
+        DEBUG_EVENTS.with(|events| events.borrow_mut().push((state, empty)));
+    }
+
+    /// Installs a recording rendezvous hook and restores `_dl_debug_state` on drop.
+    struct DebugRecorder;
+
+    impl DebugRecorder {
+        fn install() -> Self {
+            DEBUG_EVENTS.with(|events| events.borrow_mut().clear());
+            _r_debug.lock().r_brk = record_debug_event;
+            Self
+        }
+    }
+
+    impl Drop for DebugRecorder {
+        fn drop(&mut self) {
+            _r_debug.lock().r_brk = _dl_debug_state;
+        }
+    }
+
+    fn clear_debug_events() {
+        DEBUG_EVENTS.with(|events| events.borrow_mut().clear());
+    }
+
+    fn debug_events() -> Vec<(RTLDState, bool)> {
+        DEBUG_EVENTS.with(|events| events.borrow().clone())
+    }
+
+    fn global_scope_empty() -> bool {
+        match *GLOBAL_SCOPE.read() {
+            Scope::Global { ref objs } => objs.is_empty(),
+            _ => unreachable!(),
+        }
+    }
+
+    struct LoaderFixture {
+        linker: &'static super::sync::Mutex<Linker>,
+    }
+
+    impl Drop for LoaderFixture {
+        fn drop(&mut self) {
+            Tcb::clear_current();
+            FS.with(|state| *state.borrow_mut() = None);
+        }
+    }
+
+    fn setup_loader(files: &[(&'static str, Vec<u8>)]) -> LoaderFixture {
+        FS.with(|state| *state.borrow_mut() = Some(HostFs::new(files)));
+        let linker = Linker::new(
+            Me {
+                base: ptr::null(),
+                phdrs: &[],
+                dyns: &[],
+            },
+            Config::default(),
+        );
+        let linker: &'static super::sync::Mutex<Linker> =
+            Box::leak(Box::new(super::sync::Mutex::new(linker)));
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(linker as *const _)));
+        Tcb::set_current(tcb);
+        LoaderFixture { linker }
+    }
+
+    fn open_library(name: &'static core::ffi::CStr, flags: i32) -> *mut c_void {
+        let handle = unsafe { dlopen(name.as_ptr(), flags) };
+        if handle.is_null() {
+            let error = dlerror();
+            let message = if error.is_null() {
+                None
+            } else {
+                Some(unsafe { core::ffi::CStr::from_ptr(error) })
+            };
+            eprintln!("dlopen({name:?}) failed: {message:?}");
+        }
+        handle
+    }
+
+    const PAGE: usize = 0x1000;
+    const HEADER_SIZE: usize = size_of::<FileHeader64<E>>();
+    const PHDR_SIZE: usize = size_of::<ProgramHeader64<E>>();
+    const DYN_SIZE: usize = size_of::<Dyn64<E>>();
+    const SYM_SIZE: usize = size_of::<Sym64<E>>();
+
+    fn put(bytes: &mut [u8], offset: usize, data: &[u8]) {
+        bytes[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    fn header(phnum: u16) -> FileHeader64<E> {
+        FileHeader64::<E> {
+            e_ident: Ident {
+                magic: elf::ELFMAG,
+                class: elf::ELFCLASS64,
+                data: elf::ELFDATA2LSB,
+                version: elf::EV_CURRENT,
+                os_abi: elf::ELFOSABI_SYSV,
+                abi_version: 0,
+                padding: [0; 7],
+            },
+            e_type: U16::new(E, elf::ET_DYN),
+            e_machine: U16::new(E, elf::EM_X86_64),
+            e_version: U32::new(E, elf::EV_CURRENT.into()),
+            e_entry: U64::new(E, 0),
+            e_phoff: U64::new(E, HEADER_SIZE as u64),
+            e_shoff: U64::new(E, 0),
+            e_flags: U32::new(E, 0),
+            e_ehsize: U16::new(E, HEADER_SIZE as u16),
+            e_phentsize: U16::new(E, PHDR_SIZE as u16),
+            e_phnum: U16::new(E, phnum),
+            e_shentsize: U16::new(E, 0),
+            e_shnum: U16::new(E, 0),
+            e_shstrndx: U16::new(E, 0),
+        }
+    }
+
+    fn phdr(
+        kind: u32,
+        offset: u64,
+        vaddr: u64,
+        filesz: u64,
+        memsz: u64,
+        align: u64,
+    ) -> ProgramHeader64<E> {
+        ProgramHeader64::<E> {
+            p_type: U32::new(E, kind),
+            p_flags: U32::new(E, elf::PF_R | elf::PF_W),
+            p_offset: U64::new(E, offset),
+            p_vaddr: U64::new(E, vaddr),
+            p_paddr: U64::new(E, vaddr),
+            p_filesz: U64::new(E, filesz),
+            p_memsz: U64::new(E, memsz),
+            p_align: U64::new(E, align),
+        }
+    }
+
+    fn intern(strtab: &mut Vec<u8>, text: &str) -> u32 {
+        let offset = strtab.len() as u32;
+        strtab.extend_from_slice(text.as_bytes());
+        strtab.push(0);
+        offset
+    }
+
+    /// A minimal PIE with one load segment, a dynamic section naming its
+    /// soname, dependencies and exported symbols, and a one-bucket SysV hash
+    /// table covering the null symbol plus `symbols`.
+    fn object(soname: &str, deps: &[&str], symbols: &[(&str, u64)]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let soname_offset = intern(&mut strtab, soname);
+        let dep_offsets: Vec<u32> = deps.iter().map(|dep| intern(&mut strtab, dep)).collect();
+        let symbol_offsets: Vec<u32> = symbols
+            .iter()
+            .map(|(name, _)| intern(&mut strtab, name))
+            .collect();
+
+        let mut symtab = vec![0u8; SYM_SIZE];
+        for ((_, value), name_offset) in symbols.iter().zip(symbol_offsets.iter()) {
+            let symbol = Sym64::<E> {
+                st_name: U32::new(E, *name_offset),
+                st_info: (elf::STB_GLOBAL << 4) | elf::STT_FUNC,
+                st_other: 0,
+                st_shndx: U16::new(E, 1),
+                st_value: U64::new(E, *value),
+                st_size: U64::new(E, 8),
+            };
+            symtab.extend_from_slice(bytes_of(&symbol));
+        }
+
+        let symbol_count = symbols.len() + 1;
+        let mut hash = Vec::new();
+        let hash_header = HashHeader::<E> {
+            bucket_count: U32::new(E, 1),
+            chain_count: U32::new(E, symbol_count as u32),
+        };
+        hash.extend_from_slice(bytes_of(&hash_header));
+        hash.extend_from_slice(bytes_of(&U32::new(
+            E,
+            if symbols.is_empty() { 0 } else { 1 },
+        )));
+        for index in 0..symbol_count {
+            let next = if index == 0 || index + 1 == symbol_count {
+                0
+            } else {
+                (index + 1) as u32
+            };
+            hash.extend_from_slice(bytes_of(&U32::new(E, next)));
+        }
+
+        let dynamic_count = 7 + deps.len();
+        let mut cursor = (HEADER_SIZE + 2 * PHDR_SIZE).next_multiple_of(8);
+        let dynamic_offset = cursor;
+        cursor += dynamic_count * DYN_SIZE;
+        cursor = cursor.next_multiple_of(4);
+        let hash_offset = cursor;
+        cursor += hash.len();
+        let strtab_offset = cursor;
+        cursor += strtab.len();
+        cursor = cursor.next_multiple_of(8);
+        let symtab_offset = cursor;
+        cursor += symtab.len();
+        let total = cursor;
+
+        let mut bytes = vec![0u8; total];
+        put(&mut bytes, 0, bytes_of(&header(2)));
+        put(
+            &mut bytes,
+            HEADER_SIZE,
+            bytes_of(&phdr(
+                elf::PT_LOAD,
+                0,
+                0,
+                total as u64,
+                total as u64,
+                PAGE as u64,
+            )),
+        );
+        put(
+            &mut bytes,
+            HEADER_SIZE + PHDR_SIZE,
+            bytes_of(&phdr(
+                elf::PT_DYNAMIC,
+                dynamic_offset as u64,
+                dynamic_offset as u64,
+                (dynamic_count * DYN_SIZE) as u64,
+                (dynamic_count * DYN_SIZE) as u64,
+                8,
+            )),
+        );
+        put(&mut bytes, hash_offset, &hash);
+        put(&mut bytes, strtab_offset, &strtab);
+        put(&mut bytes, symtab_offset, &symtab);
+
+        let mut entries = Vec::with_capacity(dynamic_count);
+        entries.push((elf::DT_HASH, hash_offset as u64));
+        entries.push((elf::DT_STRTAB, strtab_offset as u64));
+        entries.push((elf::DT_STRSZ, strtab.len() as u64));
+        entries.push((elf::DT_SYMTAB, symtab_offset as u64));
+        entries.push((elf::DT_SYMENT, SYM_SIZE as u64));
+        entries.push((elf::DT_SONAME, u64::from(soname_offset)));
+        for offset in dep_offsets {
+            entries.push((elf::DT_NEEDED, u64::from(offset)));
+        }
+        entries.push((elf::DT_NULL, 0));
+        assert_eq!(entries.len(), dynamic_count);
+        for (index, &(tag, value)) in entries.iter().enumerate() {
+            let entry = Dyn64::<E> {
+                d_tag: U64::new(E, u64::from(tag)),
+                d_val: U64::new(E, value),
+            };
+            put(
+                &mut bytes,
+                dynamic_offset + index * DYN_SIZE,
+                bytes_of(&entry),
+            );
+        }
+        bytes
+    }
+
+    #[test]
+    fn final_dlclose_announces_rt_delete_and_consistent() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libhelper.so",
+            object("libhelper.so", &[], &[("helper_only", 0x40)]),
+        )]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        assert!(unsafe { dlsym(RTLD_DEFAULT, c"helper_only".as_ptr()) }.is_null());
+
+        let handle = open_library(c"libhelper.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null(), "loading libhelper.so failed");
+        assert!(unsafe { dlsym(RTLD_DEFAULT, c"helper_only".as_ptr()) }.is_null());
+        assert!(!unsafe { dlsym(handle, c"helper_only".as_ptr()) }.is_null());
+        clear_debug_events();
+
+        assert_eq!(unsafe { dlclose(handle) }, 0);
+        assert_eq!(
+            debug_events(),
+            vec![
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtConsistent, true)
+            ],
+            "final dlclose must notify RtDelete then RtConsistent around removal"
+        );
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        assert!(unsafe { dlsym(RTLD_DEFAULT, c"helper_only".as_ptr()) }.is_null());
+    }
+
+    #[test]
+    fn failed_global_load_keeps_local_dependencies_out_of_rtld_default() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "libglobal.so",
+                object("libglobal.so", &[], &[("global_only", 0x50)]),
+            ),
+            (
+                "libhelper.so",
+                object("libhelper.so", &[], &[("helper_only", 0x40)]),
+            ),
+            (
+                "libplugin.so",
+                object(
+                    "libplugin.so",
+                    &["libhelper.so", "libmissing.so"],
+                    &[("plugin_only", 0x60)],
+                ),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let global = open_library(c"libglobal.so", RTLD_NOW | RTLD_GLOBAL);
+        let helper = open_library(c"libhelper.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!global.is_null());
+        assert!(!helper.is_null());
+        assert!(!unsafe { dlsym(RTLD_DEFAULT, c"global_only".as_ptr()) }.is_null());
+        assert!(unsafe { dlsym(RTLD_DEFAULT, c"helper_only".as_ptr()) }.is_null());
+        assert!(!unsafe { dlsym(helper, c"helper_only".as_ptr()) }.is_null());
+
+        clear_debug_events();
+        let plugin = open_library(c"libplugin.so", RTLD_NOW | RTLD_GLOBAL);
+        assert!(
+            plugin.is_null(),
+            "the plugin's missing dependency must fail the load"
+        );
+        assert_eq!(
+            debug_events(),
+            vec![(RTLDState::RtAdd, false), (RTLDState::RtConsistent, false)],
+            "failed-load cleanup must preserve the enclosing RtAdd transaction"
+        );
+        assert!(
+            !unsafe { dlsym(RTLD_DEFAULT, c"global_only".as_ptr()) }.is_null(),
+            "a dependency that was already global must stay visible"
+        );
+        assert!(
+            unsafe { dlsym(RTLD_DEFAULT, c"helper_only".as_ptr()) }.is_null(),
+            "a failed global load must not leave a local dependency visible through RTLD_DEFAULT"
+        );
+        assert!(unsafe { dlsym(RTLD_DEFAULT, c"plugin_only".as_ptr()) }.is_null());
+        assert!(
+            !unsafe { dlsym(helper, c"helper_only".as_ptr()) }.is_null(),
+            "the still-open local handle must keep resolving its symbols"
+        );
+        assert!(!_r_debug.lock().is_empty());
+        assert!(!global_scope_empty());
+
+        assert_eq!(unsafe { dlclose(helper) }, 0);
+        assert_eq!(unsafe { dlclose(global) }, 0);
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+    }
+
+    #[test]
+    fn deferred_dlclose_still_announces_rt_delete_and_consistent() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libhelper.so",
+            object("libhelper.so", &[], &[("helper_only", 0x40)]),
+        )]);
+        let _recorder = DebugRecorder::install();
+        let handle = open_library(c"libhelper.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null());
+        clear_debug_events();
+
+        let snapshot = _loader.linker.lock().begin_phdr_iter();
+        assert_eq!(unsafe { dlclose(handle) }, 0);
+        assert_eq!(
+            debug_events(),
+            Vec::new(),
+            "deferred unload announced early"
+        );
+        drop(snapshot);
+        let to_drop = _loader.linker.lock().end_phdr_iter();
+        assert!(!to_drop.is_empty());
+        drop(to_drop);
+        assert_eq!(
+            debug_events(),
+            vec![
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtConsistent, true)
+            ]
+        );
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        let remaining = _loader.linker.lock().finish_drop_and_drain();
+        assert!(remaining.is_empty());
     }
 }

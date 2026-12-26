@@ -1,14 +1,17 @@
 //! Debugger link map exported through `_r_debug`.
 //!
 //! Each loaded object is described by a `LinkMap` node. Registration returns a
-//! [`LinkMapHandle`] that unlinks and frees the entry when dropped, so a failed
-//! load or `dlclose` cannot leave a stale entry pointing at an unmapped object.
+//! [`LinkMapHandle`] that unlinks and frees the entry when dropped, announcing
+//! an `RtDelete`/`RtConsistent` rendezvous around a committed unload so a
+//! debugger never keeps a stale entry for an unmapped object. Failed-load
+//! cleanup happens inside the enclosing `RtAdd` transaction and only unlinks.
 
 use crate::{c_str::CString, platform::types::c_char};
 use alloc::boxed::Box;
 use core::ptr;
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RTLDState {
     /// Mapping change is complete.
     RtConsistent,
@@ -118,16 +121,47 @@ impl RTLDDebug {
 
 /// Registration of an object in [`_r_debug`]'s link map.
 ///
-/// Dropping the handle removes the entry. Keep it alive for as long as the
-/// object's mapping is valid so a debugger never sees a stale `LinkMap`.
+/// Dropping the handle removes the entry and, unless a load's `RtAdd`
+/// transaction is in progress, announces `RtDelete` and `RtConsistent` through
+/// the debugger hook. Keep it alive for as long as the object's mapping is
+/// valid so a debugger never sees a stale `LinkMap`.
 pub struct LinkMapHandle {
     l_addr: usize,
 }
 
 impl Drop for LinkMapHandle {
     fn drop(&mut self) {
-        _r_debug.lock().remove(self.l_addr);
+        // Failed-load cleanup removes partially built entries while the
+        // enclosing `DebugStateGuard` owns the `RtAdd` transaction; keep that
+        // state and leave the final `RtConsistent` notification to the guard.
+        {
+            let mut debug = _r_debug.lock();
+            if matches!(debug.state, RTLDState::RtAdd) {
+                debug.remove(self.l_addr);
+                return;
+            }
+            debug.state = RTLDState::RtDelete;
+        }
+        notify_debugger();
+
+        {
+            let mut debug = _r_debug.lock();
+            let removed = debug.remove(self.l_addr);
+            debug_assert!(removed, "link-map entry was already removed");
+            debug.state = RTLDState::RtConsistent;
+        }
+        notify_debugger();
     }
+}
+
+/// Invokes the debugger rendezvous hook stored in [`_r_debug`] without holding
+/// the debug-map lock, so the hook can inspect `_r_debug`.
+///
+/// `r_brk` points at [`_dl_debug_state`] in normal operation; host tests replace
+/// it to observe the state transitions.
+pub(super) fn notify_debugger() {
+    let hook = _r_debug.lock().r_brk;
+    hook();
 }
 
 /// SAFETY: safe as long as caller wraps the instance in a mutex,

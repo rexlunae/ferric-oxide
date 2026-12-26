@@ -36,7 +36,7 @@ use crate::{ld_so::dso::resolve_sym, platform::types::c_uint};
 use super::dso::Rela;
 use super::{
     access::accessible,
-    debug::{_dl_debug_state, _r_debug, RTLDState},
+    debug::{_r_debug, RTLDState, notify_debugger},
     dso::{DSO, ProgramHeader},
     image,
     tcb::{Master, Tcb},
@@ -309,7 +309,7 @@ struct DebugStateGuard;
 impl DebugStateGuard {
     fn new() -> Self {
         _r_debug.lock().state = RTLDState::RtAdd;
-        _dl_debug_state();
+        notify_debugger();
         Self
     }
 }
@@ -317,7 +317,7 @@ impl DebugStateGuard {
 impl Drop for DebugStateGuard {
     fn drop(&mut self) {
         _r_debug.lock().state = RTLDState::RtConsistent;
-        _dl_debug_state();
+        notify_debugger();
     }
 }
 
@@ -639,6 +639,10 @@ impl Linker {
         let saved_next_object_id = self.next_object_id;
         let saved_next_tls_module_id = self.next_tls_module_id;
         let saved_tls_size = self.tls_size;
+        let saved_global_scope_len = match *GLOBAL_SCOPE.read() {
+            Scope::Global { ref objs } => objs.len(),
+            _ => unreachable!(),
+        };
 
         let result = self.load_object_inner(path, runpath, base_addr, dlopened, resolve, scope);
         if result.is_err() {
@@ -646,6 +650,7 @@ impl Linker {
                 saved_next_object_id,
                 saved_next_tls_module_id,
                 saved_tls_size,
+                saved_global_scope_len,
             );
         }
         result
@@ -804,17 +809,23 @@ impl Linker {
         Ok(loaded_dso)
     }
 
-    /// Restores loader counters and removes weak references left dead by a failed load.
+    /// Restores loader counters and rolls back global-scope additions made by a
+    /// failed load.
     fn restore_load_state(
         &mut self,
         next_object_id: usize,
         next_tls_module_id: usize,
         tls_size: usize,
+        global_scope_len: usize,
     ) {
         self.next_object_id = next_object_id;
         self.next_tls_module_id = next_tls_module_id;
         self.tls_size = tls_size;
         if let Scope::Global { objs } = &mut *GLOBAL_SCOPE.write() {
+            // A load only appends to the global scope. Truncating removes new
+            // entries and dependencies promoted by the failed load, while
+            // keeping entries that were already global.
+            objs.truncate(global_scope_len);
             objs.retain(|obj| obj.strong_count() > 0);
         }
     }
