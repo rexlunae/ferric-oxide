@@ -14,7 +14,7 @@ use crate::{
         ArcContextLockWriteGuard, Context, ContextLock, ContextQueueKey, ContextQueueValue,
         RunContextData, WeakContextRef,
     },
-    cpu_set::{LogicalCpuId, LogicalCpuSet},
+    cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
     cpu_stats::{self, CpuState},
     percpu::{get_percpu_block, PercpuBlock},
     sync::{ArcRwLockWriteGuard, CleanLockToken, Mutex, L4},
@@ -32,7 +32,7 @@ use core::{
     time::Duration,
 };
 pub use ferric_sched_core::ScheduleReason;
-use ferric_sched_core::{CpuActivity, VirtualTime};
+use ferric_sched_core::{CpuActivity, VirtualTime, wakeup};
 use smallvec::SmallVec;
 use spin::mutex::SpinMutex;
 use syscall::PtraceFlags;
@@ -46,6 +46,7 @@ enum UpdateResult {
 // The legacy interrupt cadence is retained independently of real slice units.
 const TICK_INTERVAL: usize = 3;
 pub const MAX_STEAL: usize = 2;
+const WAKEUP_FORWARD_TARGET_WORDS: usize = (MAX_CPU_COUNT as usize).div_ceil(64);
 
 /// Determines if a given context is eligible to be scheduled on a given CPU (in
 /// principle, the current CPU).
@@ -164,7 +165,7 @@ pub fn drain_ipi_context_wakeups(token: &mut CleanLockToken) {
     }
 
     let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
-    local_wake.extend(cross_cpu_wake.drain(..));
+    wakeup::drain_remote(cross_cpu_wake.drain(..), &mut *local_wake);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -575,22 +576,26 @@ fn forward_contexts(
     forward: &mut SmallVec<[(LogicalCpuId, WeakContextRef); 4]>,
     token: &mut CleanLockToken,
 ) {
-    let targets = LogicalCpuSet::empty();
-    for (target, context_ref) in forward.drain(..) {
-        if let Some(percpu) = get_percpu_block(target) {
-            percpu
-                .switch_internals
-                .ipi_context_wakeup_list
-                .lock(token.token())
-                .push(context_ref);
-            targets.atomic_set(target);
-        }
-    }
-    for target in targets.iter() {
-        if let Some(percpu) = get_percpu_block(target) {
-            crate::ipi::ipi_single(crate::ipi::IpiKind::Wakeup, percpu);
-        }
-    }
+    wakeup::forward_wakeups::<_, _, WAKEUP_FORWARD_TARGET_WORDS>(
+        forward.drain(..),
+        |target, context_ref| {
+            if let Some(percpu) = get_percpu_block(target) {
+                percpu
+                    .switch_internals
+                    .ipi_context_wakeup_list
+                    .lock(token.token())
+                    .push(context_ref);
+                true
+            } else {
+                false
+            }
+        },
+        |target| {
+            if let Some(percpu) = get_percpu_block(target) {
+                crate::ipi::ipi_single(crate::ipi::IpiKind::Wakeup, percpu);
+            }
+        },
+    );
 }
 
 fn select_next_context(

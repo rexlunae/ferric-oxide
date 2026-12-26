@@ -1242,10 +1242,18 @@ fractional progress, CPU-clock population changes, wide virtual time and
 signed-lag migration. An irregular-event model checks weighted competing tasks.
 Timestamped-population regressions cover a remote steal midway through an owner's
 interval, a local observation sampled before that steal, both migration clocks,
-idle/zero-weight intervals and full-width timestamps. They exercise the production
-`FairClock` used by the kernel; the competing-task model still selects independently
-of the kernel's run queue, direct handoffs and migration. Native fairness and
-coordinated live priority reweighting remain
+idle/zero-weight intervals and full-width timestamps. A fake-CPU wake-up model
+checks targeted routing to only the target CPU, one IPI per distinct online
+forwarding target after all contexts are enqueued, local fallback for
+missing/current/offline targets, and the schedule drain fallback for a wake-up
+whose IPI was suppressed while the target CPU is idle or blocked. These tests
+exercise the production `wakeup` routing, forwarding and drain decisions used by
+`context::wakeup_context`, `drain_ipi_context_wakeups` and `forward_contexts`,
+but do not execute the kernel's wake-up locks, IPI handlers, run queues or timer
+path. They also exercise the production `FairClock` used by the kernel; the
+competing-task model still selects independently of the kernel's run queue,
+direct handoffs and migration. Native fairness and coordinated live priority
+reweighting remain
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
 `cargo miri test --locked -p ferric-sched-core` runs the same host logic. Host CI
 includes strict Clippy/Rustdoc. For arithmetic cost against the preceding
@@ -1254,10 +1262,11 @@ accounting_bench`; it is a host microbenchmark, not a kernel speed/latency claim
 
 Native validation must still build and boot periodic scheduling on one and
 multiple CPUs, with one-shot hardware both enabled and disabled, preserving time,
-futex, affinity, signals, rings and direct scheme calls. Model fairness does not
-prove native fairness, IRQ safety or the Phase S adoption criteria. The scheduler
-still has allocating queue paths, a separate context-timer tree and periodic
-interrupt delivery; none is made tickless by the accounting extraction.
+futex, affinity, signals, rings and direct scheme calls. Model fairness and the
+fake-CPU wake-up tests do not prove native fairness, IPI delivery, IRQ safety or
+the Phase S adoption criteria. The scheduler still has allocating queue paths, a
+separate context-timer tree and periodic interrupt delivery; none is made
+tickless by the accounting extraction.
 
 ### Shared timeout queue
 

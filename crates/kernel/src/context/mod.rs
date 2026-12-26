@@ -7,7 +7,10 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref, time::Duration};
-use ferric_sched_core::{FairClock, VirtualTime};
+use ferric_sched_core::{
+    FairClock, VirtualTime,
+    wakeup::{WakeupRoute, wakeup_route},
+};
 
 use crate::{
     context::memory::AddrSpaceWrapper,
@@ -199,9 +202,12 @@ pub fn wakeup_context(
     let curr_cpu = crate::cpu_id();
 
     let target_cpu = cpu_id.unwrap_or(curr_cpu);
+    let route = wakeup_route(curr_cpu, Some(target_cpu), |cpu| {
+        get_percpu_block(cpu).is_some()
+    });
 
-    if target_cpu != curr_cpu
-        && let Some(percpu) = get_percpu_block(target_cpu)
+    if let WakeupRoute::Remote { cpu } = route
+        && let Some(percpu) = get_percpu_block(cpu)
     {
         // non-local wakeup
         percpu
