@@ -78,16 +78,34 @@ pub trait Arch: Clone + Copy {
     const ENTRY_ADDRESS_MASK: usize = Self::ENTRY_ADDRESS_SIZE - 1; // Mask of physical address, starting at 0th bit
     const ENTRY_FLAGS_MASK: usize = !(Self::ENTRY_ADDRESS_MASK << Self::ENTRY_ADDRESS_SHIFT);
 
+    /// Reads a `T` from `address`.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be valid, mapped, readable and aligned for `T`, and no concurrent mutation
+    /// of it may race this read.
     #[inline(always)]
     unsafe fn read<T>(address: VirtualAddress) -> T {
         unsafe { ptr::read(address.data() as *const T) }
     }
 
+    /// Writes `value` to `address`.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be valid, mapped writable and aligned for `T`, and no concurrent access to
+    /// it may race this write.
     #[inline(always)]
     unsafe fn write<T>(address: VirtualAddress, value: T) {
         unsafe { ptr::write(address.data() as *mut T, value) }
     }
 
+    /// Writes `count` copies of `value` starting at `address`.
+    ///
+    /// # Safety
+    ///
+    /// `address..address + count` must be valid and mapped writable, and no concurrent access to
+    /// it may race this write.
     #[inline(always)]
     unsafe fn write_bytes(address: VirtualAddress, value: u8, count: usize) {
         unsafe { ptr::write_bytes(address.data() as *mut u8, value, count) }

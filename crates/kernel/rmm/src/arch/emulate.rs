@@ -11,6 +11,12 @@ use crate::{
 pub struct EmulateArch;
 
 impl EmulateArch {
+    /// Initializes the global emulated machine and returns its memory areas.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may be using the emulated machine; a concurrent call or mapper created
+    /// from an earlier call would race with resetting it.
     pub unsafe fn init() -> &'static [MemoryArea] {
         unsafe {
             // Create machine with PAGE_ENTRIES pages offset mapped (2 MiB on x86_64)

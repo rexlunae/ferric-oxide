@@ -28,7 +28,8 @@ use crate::{
     context::file::LockedFileDescription,
     cpu_set::LogicalCpuSet,
     memory::{
-        deallocate_contiguous, deallocate_frame, get_page_info, init_frame, the_zeroed_frame,
+        deallocate_contiguous, deallocate_frame, free_table_frame, get_page_info, init_frame,
+        the_zeroed_frame,
         tlb::{TlbAcks, TlbInvalidation},
         AddRefError, Enomem, Frame, Page, PageFlags, PageInfo, PageMapper, RaiiFrame, RefCount,
         RefKind, RmmA, TableKind, TheFrameAllocator, VirtualAddress, PAGE_SIZE,
@@ -4301,14 +4302,6 @@ impl GenericFlusher for NopFlusher {
             handle_free_action(frame, phys_contiguous_count);
         }
     }
-}
-/// Returns a page-table frame that [`rmm::PageMapper::unmap_phys_deferring_tables`] unlinked to
-/// the frame allocator. Callers must only do so once no CPU can still walk through it.
-fn free_table_frame(frame: Frame) {
-    // SAFETY: the frame came from `TheFrameAllocator` as a page table and holds no `PageInfo`
-    // reference; the unmap unlinked it, and the callers free it only after the shootdown that
-    // drops every cached walk through it (or when no CPU has the address space loaded).
-    unsafe { deallocate_frame(frame) };
 }
 fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>) {
     if let Some(count) = phys_contiguous_count {

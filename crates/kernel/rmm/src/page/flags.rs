@@ -32,6 +32,12 @@ impl<A: Arch> PageFlags<A> {
         }
     }
 
+    /// Wraps a raw architecture page-entry flag word.
+    ///
+    /// # Safety
+    ///
+    /// `data` must be a valid flags value for an entry of this architecture; arbitrary bits can
+    /// produce illegal mappings or invalidate the layout of a whole table.
     #[inline(always)]
     pub unsafe fn from_data(data: usize) -> Self {
         Self {

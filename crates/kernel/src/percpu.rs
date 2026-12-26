@@ -167,8 +167,14 @@ pub fn get_all_stats() -> Vec<(LogicalCpuId, CpuStatsData)> {
 /// has (issue #281). Meant for kernel mappings, which may be global; while it waits, this CPU
 /// keeps answering shootdowns, so two CPUs broadcasting at once do not wait on each other.
 #[cfg_attr(
-    not(all(target_arch = "x86_64", shstk_compiled)),
-    expect(dead_code, reason = "only shadow-stack teardown broadcasts")
+    not(any(
+        all(feature = "acpi", any(target_arch = "x86", target_arch = "x86_64")),
+        all(target_arch = "x86_64", shstk_compiled)
+    )),
+    expect(
+        dead_code,
+        reason = "broadcast used only by AP-trampoline and shadow-stack teardown"
+    )
 )]
 pub fn shootdown_tlb_all() {
     if cfg!(not(feature = "multi_core")) {

@@ -8,6 +8,11 @@ pub(crate) const _PAT_UC: usize = (0b0 << 7) + (0b11 << 3); // UC
 pub(crate) const PAT_WC: usize = (0b1 << 7) + (0b00 << 3);
 
 /// Setup page attribute table
+///
+/// # Safety
+///
+/// Must run once on a ring-0 x86 CPU that supports the IA32_PAT MSR, before mappings that rely
+/// on the selected memory types are used.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline(always)]
 pub unsafe fn init_pat() {

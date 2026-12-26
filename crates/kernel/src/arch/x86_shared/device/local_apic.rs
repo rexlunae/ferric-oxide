@@ -90,6 +90,10 @@ impl LocalApic {
 
             if !self.x2 {
                 crate::debug!("Detected xAPIC at {:#x}", physaddr.data());
+                // Audit (#336): this runs on the boot processor during early device init, before
+                // the MADT starts any AP. On x86/x86_64 the local APIC address is also in the
+                // upper half with `KERNEL_SEPARATE_TABLE` false, so `unmap_phys` frees no parent
+                // tables and no other CPU can cache a walk through them.
                 if let Some((_entry, lvl, _, flush)) = mapper.unmap_phys(virtaddr) {
                     assert_eq!(lvl, 0, "huge page overlapping with lAPIC mapping");
 

@@ -296,12 +296,14 @@ mod stacks {
     };
 
     use super::{private_frames, FrameError};
+    use arrayvec::ArrayVec;
     use rmm::Arch;
 
     use crate::{
         arch::consts::{shadow_stack_window_offset, SHADOW_STACK_WINDOW_SIZE},
         memory::{
-            Enomem, KernelMapper, PageFlags, PhysicalAddress, RmmA, VirtualAddress, PAGE_SIZE,
+            free_table_frame, Enomem, Frame, KernelMapper, PageFlags, PhysicalAddress, RmmA,
+            VirtualAddress, PAGE_SIZE,
         },
     };
 
@@ -551,17 +553,32 @@ mod stacks {
 
         /// Unmaps the pages `map` mapped and flushes them from every CPU's TLB.
         fn unmap(&self) {
-            let mut mapper = KernelMapper::lock_rw();
-            for virt in self.pages() {
-                // SAFETY: the slot is this stack's alone, so any page mapped there is ours, and
-                // nothing uses this stack any more.
-                if let Some((_, _, _, flush)) = unsafe { mapper.unmap_phys(virt) } {
-                    flush.flush();
+            let mut tables = ArrayVec::<PhysicalAddress, 8>::new();
+            {
+                let mut mapper = KernelMapper::lock_rw();
+                for virt in self.pages() {
+                    // SAFETY: the slot is this stack's alone, so any page mapped there is ours,
+                    // and nothing uses this stack any more. Emptied tables are deferred until
+                    // after the broadcast shootdown below (issue #336).
+                    if let Some((_, _, _, flush)) = unsafe {
+                        mapper.unmap_phys_deferring_tables(virt, &mut |table| {
+                            tables
+                                .try_push(table)
+                                .expect("at most one emptied table per level per page");
+                        })
+                    } {
+                        flush.flush();
+                    }
                 }
             }
-            drop(mapper);
-            // Waits for every CPU: `drop` frees the frame only once no TLB can hold it.
+            // Waits for every CPU and drops paging-structure-cache entries for the pages and any
+            // emptied tables; the frames are freed only after it completes.
             crate::percpu::shootdown_tlb_all();
+            for table in tables {
+                // The unmap unlinked the table, and the shootdown above waited for every CPU
+                // before the frame is reused.
+                free_table_frame(Frame::containing(table));
+            }
         }
     }
 

@@ -122,6 +122,12 @@ impl<A: Arch, F> PageMapper<A, F> {
         this
     }
 
+    /// Creates a mapper for the page table of `table_kind` currently installed on this CPU.
+    ///
+    /// # Safety
+    ///
+    /// The installed table must be a valid top-level table of `table_kind` that stays allocated
+    /// while the mapper is used; the caller must not race other unsynchronized changes to it.
     pub unsafe fn current(table_kind: TableKind, allocator: F) -> Self {
         unsafe {
             let table_addr = A::table(table_kind);
@@ -133,6 +139,12 @@ impl<A: Arch, F> PageMapper<A, F> {
         self.table().phys() == A::table(self.table_kind)
     }
 
+    /// Installs this mapper's table for the running CPU.
+    ///
+    /// # Safety
+    ///
+    /// `table_addr` must remain a valid top-level table of this mapper's kind that maps the code
+    /// and stack in use, and the caller must run with the privilege the architecture requires.
     pub unsafe fn make_current(&self) {
         unsafe {
             A::set_table(self.table_kind, self.table_addr);
@@ -187,6 +199,13 @@ impl<A: Arch, F> PageMapper<A, F> {
         Some((entry.address().ok()?, entry.flags()))
     }
 
+    /// Remaps the mapping at `virt` using `f` to pick the new frame and flags.
+    ///
+    /// # Safety
+    ///
+    /// The usual requirements for changing this page table apply: `virt` must be a currently
+    /// mapped, aligned leaf, the returned frame and flags must be valid for that entry's level,
+    /// and no other unsynchronized change may race this update.
     pub unsafe fn remap_with_full(
         &mut self,
         virt: VirtualAddress,
@@ -208,6 +227,12 @@ impl<A: Arch, F> PageMapper<A, F> {
         }
     }
 
+    /// Changes the flags of the mapping at `virt` with `map_flags`, keeping its frame.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::remap_with_full`]; `map_flags` must return flags valid for the entry's
+    /// level.
     pub unsafe fn remap_with(
         &mut self,
         virt: VirtualAddress,
@@ -220,6 +245,11 @@ impl<A: Arch, F> PageMapper<A, F> {
         }
     }
 
+    /// Replaces the flags of the mapping at `virt`, keeping its frame.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::remap_with_full`]; `flags` must be valid for the entry's level.
     pub unsafe fn remap(
         &mut self,
         virt: VirtualAddress,
@@ -230,6 +260,12 @@ impl<A: Arch, F> PageMapper<A, F> {
 }
 
 impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
+    /// Allocates and initializes a new top-level page table of `table_kind`.
+    ///
+    /// # Safety
+    ///
+    /// The frames `allocator` returns must be valid, zeroed page-table frames owned by this
+    /// mapper, and the caller must synchronize any sharing of the new table with other CPUs.
     pub unsafe fn create(table_kind: TableKind, mut allocator: F) -> Option<Self> {
         unsafe {
             let table_addr = allocator.allocate_one()?;
@@ -269,6 +305,13 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
         }
     }
 
+    /// Maps `phys` at `virt` with `flags` at `requested_level`.
+    ///
+    /// # Safety
+    ///
+    /// The usual requirements for changing this page table apply: `virt` and `phys` must be
+    /// aligned for `requested_level`, `flags` must be valid for that level, `phys` must name the
+    /// intended frame, and no other unsynchronized change may race this update.
     pub unsafe fn map_phys(
         &mut self,
         virt: VirtualAddress,
@@ -339,6 +382,11 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
         }
     }
 
+    /// Maps `phys` at its linear physical-map address.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::map_phys`]; `A::phys_to_virt(phys)` must be the address that should map it.
     pub unsafe fn map_linearly(
         &mut self,
         phys: PhysicalAddress,
@@ -357,8 +405,38 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
     ///
     /// For user addresses (and every address where [`Arch::KERNEL_SEPARATE_TABLE`] is true), the
     /// page-table pages that the unmap leaves empty are unlinked and returned to the allocator
-    /// immediately. Use [`Self::unmap_phys_deferring_tables`] when another CPU might still be
-    /// using this table.
+    /// immediately. Use [`Self::unmap_phys_deferring_tables`] when another CPU might still walk
+    /// through them.
+    ///
+    /// # Reclamation contract and caller audit
+    ///
+    /// A CPU can keep a paging-structure-cache (page-walk cache) entry pointing at a page-table
+    /// page after its parent entry is cleared, so that page must not be reused until a TLB
+    /// shootdown covering every CPU that could hold such an entry has completed. A caller that
+    /// cannot guarantee this must use [`Self::unmap_phys_deferring_tables`] and free the handed-over
+    /// tables only after its shootdown. Future callers must follow the same rule: use `unmap_phys`
+    /// only when no other CPU can still walk a table this call may free.
+    ///
+    /// Every caller in this tree was audited for issue #336:
+    ///
+    /// - `crates/kernel/src/context/memory.rs` (user-memory paths): already use
+    ///   `unmap_phys_deferring_tables` or `unmap_span_deferring_tables` and queue each emptied table
+    ///   as `FREE_TABLE` on the address space's flusher, which frees it after the shootdown.
+    /// - `crates/kernel/src/acpi/madt/arch/x86.rs` (AP trampoline): the mapping is in the lower
+    ///   half, so this call can free parent tables that the just-started APs cached while executing
+    ///   the trampoline. It now uses `unmap_phys_deferring_tables`, flushes locally, broadcasts a
+    ///   shootdown with `shootdown_tlb_all()`, and frees the tables only after every AP
+    ///   acknowledges.
+    /// - `crates/kernel/src/arch/x86_64/shstk.rs` (shadow-stack teardown): uses
+    ///   `unmap_phys_deferring_tables` and frees any emptied tables only after its
+    ///   `shootdown_tlb_all()` (on x86_64 the window is in the upper half, so none are freed
+    ///   today).
+    /// - `crates/kernel/src/arch/x86_shared/device/local_apic.rs`: runs on the boot processor
+    ///   during early device initialization, before the MADT starts any AP, and on x86/x86_64 its
+    ///   address is in the upper half with `KERNEL_SEPARATE_TABLE` false, so no parent table is
+    ///   freed and no other CPU exists.
+    /// - `crates/kernel/rmm/src/main.rs`: host test harness; its emulated machine is single-threaded
+    ///   with no second CPU.
     ///
     /// # Safety
     ///
@@ -1442,6 +1520,49 @@ mod tests {
             table_accesses < EmulateArch::PAGE_ENTRIES + 64,
             "one-page unmap took {table_accesses} table accesses; the parent table was scanned \
              instead of stopping at the surviving sibling table"
+        );
+    }
+
+    /// A kernel-half unmap on an architecture that shares the kernel table must not unlink or
+    /// free its parent tables, since other address spaces map into those shared tables. The
+    /// early local-APIC call relies on this, and the shadow-stack teardown has the same upper-half
+    /// placement.
+    #[test]
+    fn upper_half_unmap_phys_keeps_shared_parent_tables() {
+        let _machine = fresh_machine();
+        let mut allocator = RecordingAllocator::new(crate::MEGABYTE, 64);
+        // SAFETY: `init` loaded a valid table.
+        let mut mapper = unsafe { PageMapper::current(TableKind::User, &mut allocator) };
+
+        // PML4 index 257 is in the upper half on 4-level x86_64, past the emulator's
+        // physical-map entry at index 256. The emulator does not enforce canonical addresses.
+        let a = VirtualAddress::new(257 * 0x80_0000_0000);
+        let b = page_at(a, 1);
+        map_frame(&mut mapper, a, frame(0));
+        map_frame(&mut mapper, b, frame(1));
+        let allocated = mapper.allocator().next;
+
+        // SAFETY: the mappings were created above and nothing uses them.
+        let (_, _, _, flush) = unsafe { mapper.unmap_phys(a) }.expect("a was mapped");
+        // SAFETY: nothing reads through the mapping.
+        unsafe { flush.ignore() };
+        // SAFETY: as above, and no other CPU exists.
+        let (_, _, _, flush) = unsafe { mapper.unmap_phys(b) }.expect("b was mapped");
+        // SAFETY: nothing reads through the mapping.
+        unsafe { flush.ignore() };
+
+        assert!(mapper.translate(a).is_none());
+        assert!(mapper.translate(b).is_none());
+        assert!(
+            mapper.allocator().freed.is_empty(),
+            "unmap_phys freed shared kernel tables"
+        );
+        // The emptied tables stayed linked, so mapping again needs no new frame.
+        map_frame(&mut mapper, a, frame(0));
+        assert_eq!(
+            mapper.allocator().next,
+            allocated,
+            "the emptied parent tables were not unlinked"
         );
     }
 }
