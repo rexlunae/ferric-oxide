@@ -22,6 +22,10 @@ use crate::{
     header::{
         dl_tls::{__tls_get_addr, dl_tls_index},
         fcntl,
+        pthread::{
+            __relibc_internal_pthread_cleanup_pop, __relibc_internal_pthread_cleanup_push,
+            CleanupLinkedListEntry,
+        },
         unistd::F_OK,
     },
     ld_so::dso::{Dyn, SymbolBinding},
@@ -385,6 +389,14 @@ impl Linker {
     pub fn finish_drop_and_drain(&mut self) -> Vec<Arc<DSO>> {
         self.pending_drop_depth = self.pending_drop_depth.saturating_sub(1);
         self.drain_deferred_unloads()
+    }
+
+    /// Number of detached batches awaiting [`Self::finish_drop_and_drain`],
+    /// for host tests that check a thread exit inside a batch finalizer
+    /// restores the bookkeeping.
+    #[cfg(test)]
+    pub fn pending_drop_depth(&self) -> usize {
+        self.pending_drop_depth
     }
 
     /// Drains any pending deferred unloads whose reference count has reached 1
@@ -1107,6 +1119,58 @@ impl Linker {
     }
 }
 
+/// Owns a detached unload batch while [`complete_unload_batch`] runs its
+/// finalizers, so a `pthread_exit` from inside a destructor still releases the
+/// batch instead of abandoning it on the exiting thread's stack.
+struct UnloadBatchState {
+    linker: *const Mutex<Linker>,
+    batch: Vec<Arc<DSO>>,
+    /// Number of objects whose finalizer has been started. `run_fini_once`
+    /// marks an object before calling user code, so objects below this index
+    /// must never run a destructor again and objects at or above it never
+    /// started one.
+    started: usize,
+    /// Prevents the thread-exit handler from releasing the batch twice if the
+    /// exiting thread's destructor stack walks it more than once.
+    released: bool,
+}
+
+/// Releases a detached batch when the thread exits from inside one of its
+/// finalizers (`pthread_exit`).
+///
+/// The exiting thread cannot safely run more user destructors, so unstarted
+/// objects are marked handled and everything in the batch is detached from
+/// `_r_debug` and unmapped under a single loader-lock acquisition, without
+/// rerunning a destructor. The pending-drop bookkeeping is balanced for this
+/// batch and for any dependencies drained when it drops.
+extern "C" fn thread_exit_unload_cleanup(arg: *mut c_void) {
+    let state = unsafe { &mut *arg.cast::<UnloadBatchState>() };
+    if state.released {
+        return;
+    }
+    state.released = true;
+    for obj in state.batch.get(state.started..).unwrap_or_default() {
+        obj.skip_fini();
+    }
+    let mut batch = core::mem::take(&mut state.batch);
+    let linker = unsafe { &*state.linker };
+    let mut linker = linker.lock();
+    loop {
+        for obj in &batch {
+            obj.detach_debug();
+        }
+        drop(batch);
+        batch = linker.finish_drop_and_drain();
+        if batch.is_empty() {
+            break;
+        }
+        // Drained dependencies never had a finalizer started either.
+        for obj in &batch {
+            obj.skip_fini();
+        }
+    }
+}
+
 /// Finishes a detached unload batch returned by [`Linker::unload`],
 /// [`Linker::end_phdr_iter`], or [`Linker::finish_drop_and_drain`].
 ///
@@ -1114,21 +1178,55 @@ impl Linker {
 /// loader lock, while each object is still mapped and its `_r_debug` link-map
 /// entry is still registered and the debugger state is consistent. A debugger
 /// therefore keeps the object's symbols and breakpoints available until its
-/// destructors have actually run. The function then acquires the loader lock
-/// once for the whole batch to announce `RtDelete`/`RtConsistent`, remove the
-/// link-map entries, and unmap the objects, and returns the next detached batch
-/// (dependencies released when this batch dropped) for the caller to repeat.
+/// destructors have actually run. The batch is owned by a thread-exit cleanup
+/// handler for the duration of the finalizers, so a destructor that calls
+/// `pthread_exit` still detaches and unmaps the already-finalized objects and
+/// restores the pending-drop bookkeeping. On normal return the function
+/// acquires the loader lock once for the whole batch to announce
+/// `RtDelete`/`RtConsistent`, remove the link-map entries, and unmap the
+/// objects, and returns the next detached batch (dependencies released when
+/// this batch dropped) for the caller to repeat.
 pub fn complete_unload_batch(linker: &Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Vec<Arc<DSO>> {
     if batch.is_empty() {
         return Vec::new();
     }
-    for obj in &batch {
-        // SAFETY: every object in the batch is still mapped until `batch` is
-        // dropped below, after its finalizers have run.
+    let mut state = UnloadBatchState {
+        linker: core::ptr::from_ref(linker),
+        batch,
+        started: 0,
+        released: false,
+    };
+    let state_ptr: *mut UnloadBatchState = &raw mut state;
+    let mut cleanup_entry =
+        CleanupLinkedListEntry::new(thread_exit_unload_cleanup, state_ptr.cast::<c_void>());
+    // SAFETY: `cleanup_entry` and `state` live on this frame until the handler
+    // is popped below, and the handler asserts ownership of the batch before
+    // any finalizer can run.
+    unsafe {
+        __relibc_internal_pthread_cleanup_push((&raw mut cleanup_entry).cast::<c_void>());
+    }
+
+    let count = unsafe { (*state_ptr).batch.len() };
+    for index in 0..count {
+        // SAFETY: every object in the batch is still mapped unless the
+        // cleanup handler releases the batch after this thread exits, and the
+        // raw pointer access avoids holding a borrow across user code.
         unsafe {
-            obj.run_fini_once();
+            (*state_ptr).started = index + 1;
+            let batch = &(*state_ptr).batch;
+            let obj = Arc::as_ptr(&batch[index]);
+            (*obj).run_fini_once();
         }
     }
+
+    // Finalizers returned normally: remove the thread-exit handler without
+    // running it, then detach and release the batch under one loader-lock
+    // acquisition.
+    unsafe {
+        __relibc_internal_pthread_cleanup_pop(0);
+    }
+    state.released = true;
+    let batch = core::mem::take(unsafe { &mut (*state_ptr).batch });
     let mut linker = linker.lock();
     for obj in &batch {
         obj.detach_debug();

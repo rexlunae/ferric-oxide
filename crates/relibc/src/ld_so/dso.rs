@@ -582,6 +582,16 @@ impl DSO {
         }
     }
 
+    /// Marks this object's finalizer as handled without running it.
+    ///
+    /// A thread that exits inside a batch finalizer releases the batch while
+    /// the loader lock is held; [`Drop`] must not invoke the destructors that
+    /// never started there. Objects whose finalizer already started have
+    /// `fini_ran` set and are unaffected.
+    pub(super) fn skip_fini(&self) {
+        self.fini_ran.store(true, Ordering::SeqCst);
+    }
+
     /// Performs the unload rendezvous for this object's link-map entry and
     /// removes it. The caller must already hold the loader lock and must have
     /// run the object's finalizers first, so destructors still observe the

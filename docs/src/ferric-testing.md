@@ -831,7 +831,11 @@ destructors while the link-map entry is still present and the debugger state is
 link-map entry before the mapping is unmapped, takes the loader lock only once
 for a batch release and never between its destructors, holds the loader lock
 during the unload rendezvous, and never reports `RtConsistent` over a
-concurrently started `RtAdd` transaction. It also checks that failed-load
+concurrently started `RtAdd` transaction. A destructor that exits a worker
+thread mid-batch through `pthread_exit` still releases the detached batch
+through its thread-exit cleanup handler, leaving the finalized objects detached
+from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. It also
+checks that failed-load
 cleanup preserves the enclosing `RtAdd` transaction, and that a failed
 `RTLD_GLOBAL` load rolls back dependencies it promoted so
 `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while

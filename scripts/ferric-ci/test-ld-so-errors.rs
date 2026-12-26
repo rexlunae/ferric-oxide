@@ -166,6 +166,66 @@ mod header {
     pub mod unistd {
         pub const F_OK: i32 = 0;
     }
+    pub mod pthread {
+        use core::cell::Cell;
+        use core::ffi::c_void;
+
+        /// Mirrors relibc's `CleanupLinkedListEntry` from `pthread_cleanup_push`.
+        #[repr(C)]
+        pub(crate) struct CleanupLinkedListEntry {
+            routine: extern "C" fn(*mut c_void),
+            arg: *mut c_void,
+            prev: *const c_void,
+        }
+
+        impl CleanupLinkedListEntry {
+            pub(crate) const fn new(routine: extern "C" fn(*mut c_void), arg: *mut c_void) -> Self {
+                Self {
+                    routine,
+                    arg,
+                    prev: core::ptr::null(),
+                }
+            }
+        }
+
+        std::thread_local! {
+            static CLEANUP_LL_HEAD: Cell<*const CleanupLinkedListEntry> =
+                const { Cell::new(core::ptr::null()) };
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_push(new_entry: *mut c_void) {
+            let new_entry = unsafe { &mut *new_entry.cast::<CleanupLinkedListEntry>() };
+            CLEANUP_LL_HEAD.with(|head| {
+                new_entry.prev = head.get().cast();
+                head.set(new_entry);
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_pop(execute: i32) {
+            let prev_head = CLEANUP_LL_HEAD.with(|head| {
+                let entry = unsafe { head.get().read() };
+                head.set(entry.prev.cast());
+                entry
+            });
+            if execute != 0 {
+                (prev_head.routine)(prev_head.arg);
+            }
+        }
+
+        /// Mirrors relibc's `run_destructor_stack` from `exit_current_thread`:
+        /// invokes every registered cleanup handler from the head down. As in
+        /// relibc, entries stay linked.
+        pub(crate) unsafe fn run_destructor_stack() {
+            let mut ptr = CLEANUP_LL_HEAD.with(|head| head.get());
+            while !ptr.is_null() {
+                let entry = unsafe { ptr.read() };
+                ptr = entry.prev.cast();
+                (entry.routine)(entry.arg);
+            }
+        }
+    }
 }
 mod c_str {
     pub use alloc::ffi::CString;
@@ -678,6 +738,7 @@ mod mapping_tests {
     }
     #[test]
     fn failed_operations_keep_errno_and_close_only_owned_descriptors() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         for (fail, operation, calls) in [
             ("open", ObjectIoOperation::Open, vec!["open"]),
             (
@@ -707,6 +768,7 @@ mod mapping_tests {
     }
     #[test]
     fn invalid_file_size_is_typed_and_closes_the_descriptor() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         reset(None, -1);
         let error = MmapFile::open(CStr("/lib/test.so"), 0, whole)
             .err()
@@ -717,6 +779,7 @@ mod mapping_tests {
     }
     #[test]
     fn successful_mapping_keeps_descriptor_until_after_unmap() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 16);
         let map = MmapFile::open(CStr("/lib/test.so"), 0, whole).unwrap();
         assert_eq!(map.data(), [7; 16]);
@@ -733,6 +796,7 @@ mod mapping_tests {
     /// file's first `PROBE_LEN` bytes, so a large tail (debug info) is never mapped.
     #[test]
     fn only_the_needed_start_of_the_file_is_mapped() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 1 << 30);
         let map = MmapFile::open(CStr("/lib/test.so"), 0, |probe, size| {
             assert_eq!(probe, [5; PROBE_LEN]);
@@ -748,6 +812,7 @@ mod mapping_tests {
     /// full, so neither makes a library fail to load.
     #[test]
     fn interrupted_and_short_reads_still_fill_the_probe() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 1 << 20);
         STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -771,6 +836,7 @@ mod mapping_tests {
     /// the file's length maps the whole file rather than past its end.
     #[test]
     fn short_files_are_probed_and_mapped_to_their_end() {
+        let _lock = crate::LOADER_TEST_LOCK.lock().unwrap();
         reset(None, 16);
         let map = MmapFile::open(CStr("/lib/test.so"), 0, |probe, _| {
             assert_eq!(probe.len(), 16);
@@ -1039,18 +1105,14 @@ mod linker_tests {
         linker::{Config, GLOBAL_SCOPE, Linker, Me, Scope, complete_unload_batch},
         tcb::Tcb,
     };
-    use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-    use core::{
-        cell::{Cell, RefCell},
-        ffi::c_void,
-        mem::size_of,
-        ptr,
-    };
+    use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
+    use core::{ffi::c_void, mem::size_of, ptr, sync::atomic::Ordering};
     use object::{
         NativeEndian as E, U16, U32, U64,
         elf::{self, Dyn64, FileHeader64, HashHeader, Ident, ProgramHeader64, Sym64},
         pod::bytes_of,
     };
+    use std::sync::{Mutex as StdMutex, MutexGuard};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum UnloadEvent {
@@ -1072,12 +1134,20 @@ mod linker_tests {
         },
     }
 
-    std::thread_local! {
-        static FS: RefCell<Option<HostFs>> = const { RefCell::new(None) };
-        static DEBUG_EVENTS: RefCell<Vec<(RTLDState, bool)>> = const { RefCell::new(Vec::new()) };
-        static INJECT_LOAD_ON_RT_DELETE: Cell<bool> = const { Cell::new(false) };
-        static FINI_BASES: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
-        static UNLOAD_TIMELINE: RefCell<Vec<UnloadEvent>> = const { RefCell::new(Vec::new()) };
+    /// Records and filesystem queries are process-global so a test can observe
+    /// worker threads that exit via `pthread_exit`. `LOADER_TEST_LOCK`
+    /// serializes every test that touches them.
+    static FS: StdMutex<Option<HostFs>> = StdMutex::new(None);
+    static DEBUG_EVENTS: StdMutex<Vec<(RTLDState, bool)>> = StdMutex::new(Vec::new());
+    static INJECT_LOAD_ON_RT_DELETE: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    static FINI_BASES: StdMutex<Vec<(&'static str, usize)>> = StdMutex::new(Vec::new());
+    static UNLOAD_TIMELINE: StdMutex<Vec<UnloadEvent>> = StdMutex::new(Vec::new());
+
+    fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Host filesystem and mapping table used by the real loader during these
@@ -1177,10 +1247,8 @@ mod linker_tests {
             match position {
                 Some(index) => {
                     self.mappings.remove(index);
-                    UNLOAD_TIMELINE.with(|timeline| {
-                        timeline.borrow_mut().push(UnloadEvent::Unmap {
-                            addr: addr as usize,
-                        });
+                    lock(&UNLOAD_TIMELINE).push(UnloadEvent::Unmap {
+                        addr: addr as usize,
                     });
                     Ok(())
                 }
@@ -1190,7 +1258,7 @@ mod linker_tests {
     }
 
     pub(crate) fn with_fs<R>(f: impl FnOnce(&mut HostFs) -> R) -> Option<R> {
-        FS.with(|state| state.borrow_mut().as_mut().map(f))
+        lock(&FS).as_mut().map(f)
     }
 
     pub(crate) fn accessible(path: &str) -> Result<(), Errno> {
@@ -1202,15 +1270,11 @@ mod linker_tests {
             let debug = _r_debug.lock();
             (debug.state, debug.is_empty())
         };
-        DEBUG_EVENTS.with(|events| events.borrow_mut().push((state, empty)));
-        UNLOAD_TIMELINE.with(|timeline| {
-            timeline
-                .borrow_mut()
-                .push(UnloadEvent::Debug { state, empty });
-        });
+        lock(&DEBUG_EVENTS).push((state, empty));
+        lock(&UNLOAD_TIMELINE).push(UnloadEvent::Debug { state, empty });
         if state == RTLDState::RtDelete {
             assert_loader_lock_held();
-            if INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.get()) {
+            if INJECT_LOAD_ON_RT_DELETE.load(Ordering::SeqCst) {
                 // An unload rendezvous must hold the loader lock, so a real
                 // load cannot start here. Prove that, then simulate one
                 // starting anyway to check the state check that backs up the
@@ -1218,9 +1282,7 @@ mod linker_tests {
                 let mut debug = _r_debug.lock();
                 debug.state = RTLDState::RtAdd;
                 let empty = debug.is_empty();
-                DEBUG_EVENTS.with(|events| {
-                    events.borrow_mut().push((RTLDState::RtAdd, empty));
-                });
+                lock(&DEBUG_EVENTS).push((RTLDState::RtAdd, empty));
             }
         }
     }
@@ -1240,58 +1302,53 @@ mod linker_tests {
 
     impl DebugRecorder {
         fn install() -> Self {
-            DEBUG_EVENTS.with(|events| events.borrow_mut().clear());
+            lock(&DEBUG_EVENTS).clear();
             _r_debug.lock().r_brk = record_debug_event;
             Self
         }
 
         fn install_interleaving() -> Self {
             let recorder = Self::install();
-            INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.set(true));
+            INJECT_LOAD_ON_RT_DELETE.store(true, Ordering::SeqCst);
             recorder
         }
     }
 
     impl Drop for DebugRecorder {
         fn drop(&mut self) {
-            INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.set(false));
+            INJECT_LOAD_ON_RT_DELETE.store(false, Ordering::SeqCst);
             _r_debug.lock().r_brk = _dl_debug_state;
         }
     }
 
     fn clear_debug_events() {
-        DEBUG_EVENTS.with(|events| events.borrow_mut().clear());
+        lock(&DEBUG_EVENTS).clear();
     }
 
     fn debug_events() -> Vec<(RTLDState, bool)> {
-        DEBUG_EVENTS.with(|events| events.borrow().clone())
+        lock(&DEBUG_EVENTS).clone()
     }
 
     fn clear_unload_timeline() {
-        UNLOAD_TIMELINE.with(|timeline| timeline.borrow_mut().clear());
+        lock(&UNLOAD_TIMELINE).clear();
     }
 
     fn unload_timeline() -> Vec<UnloadEvent> {
-        UNLOAD_TIMELINE.with(|timeline| timeline.borrow().clone())
+        lock(&UNLOAD_TIMELINE).clone()
     }
 
     fn set_fini_base(tag: &'static str, base: usize) {
-        FINI_BASES.with(|bases| {
-            let mut bases = bases.borrow_mut();
-            bases.retain(|(name, _)| *name != tag);
-            bases.push((tag, base));
-        });
+        let mut bases = lock(&FINI_BASES);
+        bases.retain(|(name, _)| *name != tag);
+        bases.push((tag, base));
     }
 
     fn observe_fini(tag: &'static str) {
-        let base = FINI_BASES.with(|bases| {
-            bases
-                .borrow()
-                .iter()
-                .find(|(name, _)| *name == tag)
-                .map(|(_, base)| *base)
-                .expect("finalizer test registered the DSO base")
-        });
+        let base = lock(&FINI_BASES)
+            .iter()
+            .find(|(name, _)| *name == tag)
+            .map(|(_, base)| *base)
+            .expect("finalizer test registered the DSO base");
         let (link_map_present, state) = {
             let debug = _r_debug.lock();
             (debug.contains(base), debug.state)
@@ -1299,17 +1356,42 @@ mod linker_tests {
         let mapped = with_fs(|fs| fs.is_mapped(base)).unwrap_or(false);
         let loader_lock_held = super::sync::is_locked();
         let lock_acquisitions = super::sync::lock_acquisitions();
-        UNLOAD_TIMELINE.with(|timeline| {
-            timeline.borrow_mut().push(UnloadEvent::Fini {
-                tag,
-                base,
-                link_map_present,
-                state,
-                mapped,
-                loader_lock_held,
-                lock_acquisitions,
-            });
+        lock(&UNLOAD_TIMELINE).push(UnloadEvent::Fini {
+            tag,
+            base,
+            link_map_present,
+            state,
+            mapped,
+            loader_lock_held,
+            lock_acquisitions,
         });
+    }
+
+    unsafe extern "C" {
+        fn pthread_create(
+            thread: *mut usize,
+            attr: *const c_void,
+            start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> core::ffi::c_int;
+        fn pthread_join(thread: usize, retval: *mut *mut c_void) -> core::ffi::c_int;
+        fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_EXIT: core::ffi::c_long = 60;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_EXIT: core::ffi::c_long = 93;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    compile_error!("define SYS_EXIT for this host architecture");
+
+    /// Emulates relibc's `pthread_exit` on a worker thread: run registered
+    /// relibc cleanup handlers, then terminate the OS thread with the `exit`
+    /// syscall without unwinding Rust frames or dropping stack locals.
+    unsafe fn exit_thread_without_unwinding() -> ! {
+        unsafe { super::header::pthread::run_destructor_stack() };
+        unsafe { syscall(SYS_EXIT, 0) };
+        unreachable!("SYS_exit does not return")
     }
 
     unsafe extern "C" fn fini_single() {
@@ -1322,6 +1404,12 @@ mod linker_tests {
 
     unsafe extern "C" fn fini_b() {
         observe_fini("libb.so");
+    }
+
+    /// A later destructor in a batch that exits the worker thread mid-unload.
+    unsafe extern "C" fn fini_b_exit() {
+        observe_fini("libb.so");
+        unsafe { exit_thread_without_unwinding() }
     }
 
     fn global_scope_empty() -> bool {
@@ -1338,12 +1426,12 @@ mod linker_tests {
     impl Drop for LoaderFixture {
         fn drop(&mut self) {
             Tcb::clear_current();
-            FS.with(|state| *state.borrow_mut() = None);
+            *lock(&FS) = None;
         }
     }
 
     fn setup_loader(files: &[(&'static str, Vec<u8>)]) -> LoaderFixture {
-        FS.with(|state| *state.borrow_mut() = Some(HostFs::new(files)));
+        *lock(&FS) = Some(HostFs::new(files));
         let linker = Linker::new(
             Me {
                 base: ptr::null(),
@@ -2010,5 +2098,169 @@ mod linker_tests {
         );
         assert!(_r_debug.lock().is_empty());
         assert!(global_scope_empty());
+    }
+
+    struct ThreadExitContext {
+        linker: &'static super::sync::Mutex<Linker>,
+        base_a: core::sync::atomic::AtomicUsize,
+        base_b: core::sync::atomic::AtomicUsize,
+    }
+
+    /// Two deferred closes from one program-header iteration whose batch
+    /// `libb.so` destructor exits the worker thread mid-batch.
+    unsafe extern "C" fn thread_exit_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<ThreadExitContext>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let a = open_library(c"liba.so", RTLD_NOW | RTLD_LOCAL);
+        let b = open_library(c"libb.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(
+            !a.is_null() && !b.is_null(),
+            "worker must load both libraries"
+        );
+        let base_a = unsafe { (*a.cast::<DSO>()).base as usize };
+        let base_b = unsafe { (*b.cast::<DSO>()).base as usize };
+        ctx.base_a.store(base_a, Ordering::SeqCst);
+        ctx.base_b.store(base_b, Ordering::SeqCst);
+        set_fini_base("liba.so", base_a);
+        set_fini_base("libb.so", base_b);
+        clear_debug_events();
+        clear_unload_timeline();
+
+        let snapshot = ctx.linker.lock().begin_phdr_iter();
+        assert_eq!(unsafe { dlclose(a) }, 0);
+        assert_eq!(unsafe { dlclose(b) }, 0);
+        drop(snapshot);
+        let to_drop = ctx.linker.lock().end_phdr_iter();
+        assert_eq!(to_drop.len(), 2, "both deferred closes share the batch");
+        let _remaining = complete_unload_batch(ctx.linker, to_drop);
+        ptr::null_mut()
+    }
+
+    /// A destructor that calls `pthread_exit` must not strand the detached
+    /// batch: the finalized objects are detached from `_r_debug`, unmapped,
+    /// and the pending-drop bookkeeping is balanced when the thread exits.
+    #[test]
+    fn thread_exit_in_batch_destructor_releases_finalized_libraries() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "liba.so",
+                object_with_fini("liba.so", &[], &[("a_only", 0x40)], &[fini_a]),
+            ),
+            (
+                "libb.so",
+                object_with_fini("libb.so", &[], &[("b_only", 0x50)], &[fini_b_exit]),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let ctx = Arc::new(ThreadExitContext {
+            linker: _loader.linker,
+            base_a: core::sync::atomic::AtomicUsize::new(0),
+            base_b: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created = unsafe { pthread_create(&mut thread, ptr::null(), thread_exit_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        let base_a = ctx.base_a.load(Ordering::SeqCst);
+        let base_b = ctx.base_b.load(Ordering::SeqCst);
+        assert_ne!(base_a, 0, "worker loaded liba.so");
+        assert_ne!(base_b, 0, "worker loaded libb.so");
+        assert!(
+            !_r_debug.lock().contains(base_a),
+            "finalized liba.so is still listed with the debugger after thread exit"
+        );
+        assert!(
+            !_r_debug.lock().contains(base_b),
+            "libb.so is still listed with the debugger after thread exit"
+        );
+        assert!(
+            _r_debug.lock().is_empty(),
+            "thread exit left debugger entries"
+        );
+        assert!(
+            with_fs(|fs| !fs.is_mapped(base_a)).unwrap_or(false),
+            "finalized liba.so is still mapped after thread exit"
+        );
+        assert!(
+            with_fs(|fs| !fs.is_mapped(base_b)).unwrap_or(false),
+            "libb.so is still mapped after thread exit"
+        );
+        assert!(global_scope_empty());
+        assert_eq!(
+            _loader.linker.lock().pending_drop_depth(),
+            0,
+            "thread exit did not balance the pending-drop bookkeeping"
+        );
+
+        let timeline = unload_timeline();
+        let fini: Vec<_> = timeline
+            .iter()
+            .filter(|event| matches!(event, UnloadEvent::Fini { .. }))
+            .collect();
+        assert_eq!(fini.len(), 2, "both finalizers must run: {timeline:?}");
+        for event in &fini {
+            let UnloadEvent::Fini {
+                link_map_present,
+                state,
+                mapped,
+                loader_lock_held,
+                ..
+            } = event
+            else {
+                unreachable!();
+            };
+            assert!(
+                *link_map_present,
+                "a finalizer must observe its link-map entry still present"
+            );
+            assert_eq!(*state, RTLDState::RtConsistent);
+            assert!(*mapped, "a finalizer must run before unmap");
+            assert!(
+                !*loader_lock_held,
+                "finalizers must run outside the loader lock"
+            );
+        }
+        let last_fini = timeline
+            .iter()
+            .rposition(|event| matches!(event, UnloadEvent::Fini { .. }))
+            .unwrap();
+        let first_rendezvous = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::Debug { .. }))
+            .expect("unload must announce RtDelete");
+        assert!(
+            last_fini < first_rendezvous,
+            "finalizers must finish before detach announces unload: {timeline:?}"
+        );
+        let last_rendezvous = timeline
+            .iter()
+            .rposition(|event| matches!(event, UnloadEvent::Debug { .. }))
+            .unwrap();
+        let first_unmap = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::Unmap { .. }))
+            .expect("batch unload must unmap the objects");
+        assert!(
+            last_rendezvous < first_unmap,
+            "detach/announce must finish before unmapping: {timeline:?}"
+        );
+        assert_eq!(
+            debug_events(),
+            vec![
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtConsistent, false),
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtConsistent, true),
+            ],
+            "thread exit must announce RtDelete/RtConsistent while detaching"
+        );
     }
 }
