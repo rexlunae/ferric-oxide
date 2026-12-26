@@ -1,10 +1,9 @@
 //! Deterministic accounting and competing-task models; no timing assumptions.
 
 use super::*;
-use crate::{
-    runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError},
-    wakeup::{CpuId, WakeupRoute, drain_remote, forward_wakeups, wakeup_route},
-};
+#[cfg(feature = "alloc")]
+use crate::runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
+use crate::wakeup::{CpuId, WakeupRoute, drain_remote, forward_wakeups, wakeup_route};
 use std::{cell::RefCell, vec, vec::Vec};
 
 extern crate std;
@@ -26,6 +25,7 @@ fn active(weight: Weight) -> FairState {
     task
 }
 
+#[cfg(feature = "alloc")]
 fn deadline_for(runtime: VirtualTime, remaining: Duration, weight: Weight) -> VirtualTime {
     let virtual_slice = remaining.as_nanos() * NORMAL_WEIGHT / u128::from(weight.get());
     VirtualTime::new(runtime.get().saturating_add(virtual_slice))
@@ -573,6 +573,7 @@ fn forwarded_contexts_enqueue_all_then_send_one_ipi_per_target() {
     );
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_changes_queued_entity_in_both_directions() {
     let normal = normal();
@@ -617,6 +618,7 @@ fn live_reweight_changes_queued_entity_in_both_directions() {
     assert_eq!(queue.clock().total_weight(), low.get());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_preserves_numeric_virtual_lag() {
     let normal = normal();
@@ -650,6 +652,7 @@ fn live_reweight_preserves_numeric_virtual_lag() {
     assert_eq!(queue.clock().time(), VirtualTime::new(12_000_000));
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_recomputes_deadline_and_restores_queue_order() {
     let mid = normal();
@@ -707,6 +710,7 @@ fn live_reweight_recomputes_deadline_and_restores_queue_order() {
     );
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_updates_running_entity_without_reordering_queue() {
     let normal = normal();
@@ -750,6 +754,7 @@ fn live_reweight_updates_running_entity_without_reordering_queue() {
     assert_eq!(queue.clock().total_weight(), high.get() + normal.get());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_to_same_weight_is_a_no_op() {
     let normal = normal();
@@ -780,6 +785,7 @@ fn live_reweight_to_same_weight_is_a_no_op() {
     assert_eq!(queue.clock().total_weight(), normal.get());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_of_unknown_or_removed_entity_returns_typed_error() {
     let normal = normal();
@@ -806,6 +812,7 @@ fn live_reweight_of_unknown_or_removed_entity_returns_typed_error() {
     assert!(queue.remove(id, 0).is_none());
 }
 
+#[cfg(feature = "alloc")]
 #[test]
 fn live_reweight_settles_the_preceding_interval_at_the_old_weight() {
     let normal = normal();

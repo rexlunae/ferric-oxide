@@ -14,8 +14,9 @@ saturate rather than wrap.
 
 The host-testable `runqueue` module adds `FairEntity` (accounting plus its
 current weight) and `FairRunQueue` (EEVDF ordering over a shared `FairClock`).
-The run-queue model uses `alloc` for its ordered maps, matching the kernel's
-existing run queue; the accounting primitives themselves remain allocation-free.
+It sits behind the crate's optional `alloc` feature (off by default) and uses
+`alloc` for its ordered maps, matching the kernel's existing run queue; the
+accounting primitives themselves remain allocation-free.
 
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.
@@ -49,9 +50,10 @@ reservations. Those remain Phase S work.
 
 ```sh
 cargo test --locked -p ferric-sched-core
-cargo miri test --locked -p ferric-sched-core
-cargo clippy --locked --all-targets -p ferric-sched-core -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-sched-core
+cargo test --locked -p ferric-sched-core --features alloc
+cargo miri test --locked -p ferric-sched-core --features alloc
+cargo clippy --locked --all-targets -p ferric-sched-core --features alloc -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-sched-core --features alloc
 cargo run --locked --release -p ferric-sched-core --example accounting_bench
 ```
 

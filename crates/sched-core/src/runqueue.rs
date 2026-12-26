@@ -67,6 +67,7 @@ impl EntityId {
 
 /// Outcome of a live reweight request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReweightOutcome {
     /// The weight changed; the deadline, queue order and aggregate weight were updated.
     Changed,

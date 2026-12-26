@@ -2,8 +2,9 @@
 
 The kernel uses measured-time accounting from the host-tested `crates/sched-core`
 crate: its accounting primitives are allocation-free, while the host-testable
-run-queue model uses `alloc` for ordered maps. Runnable selection and architecture
-switching remain in `crates/kernel/src/context/switch.rs`.
+run-queue model behind the crate's optional `alloc` feature uses `alloc` for
+ordered maps. Runnable selection and architecture switching remain in
+`crates/kernel/src/context/switch.rs`.
 
 ## The current scheduler: EEVDF
 

@@ -9,9 +9,10 @@
 //! it is not an implementation of Fuchsia's scheduling policy.
 //!
 //! The accounting primitives ([`FairState`] and [`FairClock`]) are
-//! allocation-free. The [`runqueue`] module adds a host-testable EEVDF entity
-//! and ordered run-queue model for live weight changes; it uses `alloc` only for
-//! its ordered maps, matching the kernel's existing run queue.
+//! allocation-free. With the `alloc` feature, the `runqueue` module adds a
+//! host-testable EEVDF entity and ordered run-queue model for live weight
+//! changes; it uses `alloc` only for its ordered maps, matching the kernel's
+//! existing run queue.
 //!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
@@ -37,11 +38,14 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
 pub mod runqueue;
 pub mod wakeup;
 
+#[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
 
 use core::{num::NonZeroU64, time::Duration};
