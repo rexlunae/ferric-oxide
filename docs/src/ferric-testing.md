@@ -838,7 +838,12 @@ releases it after the last key destructor pass, leaving the finalized objects
 detached from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. A
 pthread key destructor implemented in a `dlclose`d library therefore observes
 its library still mapped and registered while it runs, and the library is
-unmapped only after the destructor returns. It also
+unmapped only after the destructor returns. When a key destructor closes a
+normally finalized library whose local scope kept a dependency alive, that
+newly unreferenced dependency also runs its finalizer outside the loader lock
+before its link-map entry is removed and its mapping is unmapped; only a batch
+whose finalizers were interrupted by thread exit skips finalizers for both its
+unstarted objects and dependencies drained from it. It also
 checks that failed-load
 cleanup preserves the enclosing `RtAdd` transaction, and that a failed
 `RTLD_GLOBAL` load rolls back dependencies it promoted so
