@@ -21,6 +21,49 @@ pub enum Unmapped {
     Table(PhysicalAddress),
 }
 
+/// A page or page-table page removed by [`PageMapper::unmap_span_deferring_tables_with`].
+///
+/// As with [`Unmapped`], the mapper only unlinks what it reports; nothing is freed or
+/// invalidated until the caller's TLB shootdown covering every CPU that may use the table has
+/// completed.
+pub enum UnmappedSpan<A> {
+    /// A mapping removed from the span.
+    Page {
+        /// The virtual address of the page that was unmapped. For a huge mapping this is the
+        /// first page of the span inside it.
+        virt: VirtualAddress,
+        /// The frame the leaf entry mapped.
+        phys: PhysicalAddress,
+        /// The page-table level of the leaf entry; zero for a 4 KiB page.
+        level: u8,
+        /// The flags of the leaf entry that was cleared.
+        flags: PageFlags<A>,
+    },
+    /// A page-table page left empty and unlinked from its parent. It came from the mapper's
+    /// frame allocator, and the caller now owns it.
+    Table(PhysicalAddress),
+}
+
+impl<A: Arch> core::fmt::Debug for UnmappedSpan<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Page {
+                virt,
+                phys,
+                level,
+                flags,
+            } => f
+                .debug_struct("Page")
+                .field("virt", virt)
+                .field("phys", phys)
+                .field("level", level)
+                .field("flags", flags)
+                .finish(),
+            Self::Table(table) => f.debug_tuple("Table").field(table).finish(),
+        }
+    }
+}
+
 /// Why [`PageMapper::map_span_or_none`] mapped nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MapSpanError {
@@ -457,19 +500,233 @@ impl<A: Arch, F> PageMapper<A, F> {
         page_count: usize,
         unmapped: &mut impl FnMut(Unmapped),
     ) {
+        // SAFETY: forwarded from the caller; the tables and pages are only handed over.
+        unsafe {
+            self.unmap_span_deferring_tables_with(base, page_count, &mut |item| match item {
+                UnmappedSpan::Page { phys, .. } => unmapped(Unmapped::Page(phys)),
+                UnmappedSpan::Table(table) => unmapped(Unmapped::Table(table)),
+            });
+        }
+    }
+
+    /// Unmaps the 4 KiB pages `base + i * PAGE_SIZE` for `i` in `0..page_count` that are mapped,
+    /// reporting each removed mapping and each page-table page left empty to `unmapped`, in the
+    /// same order as [`Self::unmap_span_deferring_tables`]: a page's emptied page tables come
+    /// before the page.
+    ///
+    /// The mapper counts the present entries of each page table it visits once for the span and
+    /// decrements them as it clears the leaf entries, so emptying a table costs no rescan of its
+    /// entries after every page.
+    ///
+    /// # Safety
+    ///
+    /// The usual requirements for changing the page table apply. `unmapped` must not access this
+    /// mapper's page table, and the caller must not reuse what it reports before the shootdown
+    /// [`Unmapped`] describes.
+    pub unsafe fn unmap_span_deferring_tables_with(
+        &mut self,
+        base: VirtualAddress,
+        page_count: usize,
+        unmapped: &mut impl FnMut(UnmappedSpan<A>),
+    ) {
+        if page_count == 0 {
+            return;
+        }
+        let top_level = A::PAGE_LEVELS - 1;
+        debug_assert!(
+            A::PAGE_LEVELS <= PATH_LEVELS,
+            "page-table depth exceeds the span unmap path cache"
+        );
+        let mut path: [Option<PathNode<A>>; PATH_LEVELS] = core::array::from_fn(|_| None);
+        path[top_level] = Some(PathNode {
+            table: self.table(),
+            slot: 0,
+            present: 0,
+        });
+        let mut unmapper = SpanUnmapper {
+            path,
+            top_level,
+            unmapped,
+        };
         for page in 0..page_count {
             let virt = base.add(page * A::PAGE_SIZE);
-            // SAFETY: forwarded from the caller; the tables are only handed over.
-            let Some((phys, _, _, flush)) = (unsafe {
-                self.unmap_phys_deferring_tables(virt, &mut |table| {
-                    unmapped(Unmapped::Table(table))
-                })
-            }) else {
-                continue;
+            // SAFETY: forwarded from the caller.
+            unsafe { unmapper.unmap_page(virt) };
+        }
+    }
+}
+/// Maximum page-table depth cached by [`SpanUnmapper`], deeper than RISC-V Sv57.
+const PATH_LEVELS: usize = 8;
+
+/// One table on the path to the page being unmapped, with its present-entry count.
+struct PathNode<A> {
+    table: PageTable<A>,
+    slot: usize,
+    present: usize,
+}
+
+/// Unmaps a span page by page while reusing the page-table path and present-entry counts, so
+/// emptiness is checked by decrementing a count instead of rescanning each table.
+struct SpanUnmapper<'a, A: Arch, P> {
+    path: [Option<PathNode<A>>; PATH_LEVELS],
+    top_level: usize,
+    unmapped: &'a mut P,
+}
+
+impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
+    fn clear_below(&mut self, level: usize) {
+        for slot in self.path.iter_mut().take(level) {
+            *slot = None;
+        }
+    }
+
+    fn count_present(table: &PageTable<A>) -> usize {
+        (0..A::PAGE_ENTRIES)
+            .filter(|&i| {
+                // SAFETY: `i` is a valid page-table index.
+                unsafe { table.entry(i) }.is_some_and(|entry| entry.present())
+            })
+            .count()
+    }
+
+    unsafe fn unmap_page(&mut self, virt: VirtualAddress) {
+        let mut level = self.top_level;
+        let mut unmap_parents = false;
+        while level > 0 {
+            let (i, entry) = {
+                let Some(node) = self.path[level].as_ref() else {
+                    return;
+                };
+                let Some(i) = node.table.index_of(virt) else {
+                    return;
+                };
+                (i, unsafe { node.table.entry(i) })
             };
-            // SAFETY: the shootdown the caller runs for `Unmapped::Page` covers this CPU too.
-            unsafe { flush.ignore() };
-            unmapped(Unmapped::Page(phys));
+            if level == self.top_level {
+                unmap_parents = A::KERNEL_SEPARATE_TABLE || i < A::PAGE_ENTRIES / 2;
+            }
+            let Some(entry) = entry else {
+                self.clear_below(level);
+                return;
+            };
+            let level_number = u8::try_from(level).expect("page-table level fits in eight bits");
+            if let Some(large_flag) = NonZeroU8::new(level_number).and_then(A::entry_flag_large)
+                && entry.flags().data() & large_flag != 0
+            {
+                if entry.data() != 0
+                    && let Some(node) = self.path[level].as_mut()
+                {
+                    // SAFETY: `i` is a valid page-table index; the caller owns the table.
+                    unsafe { node.table.set_entry(i, PageEntry::new(0, 0)) };
+                }
+                self.clear_below(level);
+                if let Ok(phys) = entry.address() {
+                    if let Some(node) = self.path[level].as_mut() {
+                        node.present = node.present.saturating_sub(1);
+                    }
+                    if unmap_parents {
+                        // SAFETY: `level` is the table whose entry was just cleared.
+                        unsafe { self.unlink_upwards(level) };
+                    }
+                    (self.unmapped)(UnmappedSpan::Page {
+                        virt,
+                        phys,
+                        level: level_number,
+                        flags: entry.flags(),
+                    });
+                }
+                return;
+            }
+            if let Ok(phys) = entry.address() {
+                let child_level = level - 1;
+                let cached = self.path[child_level].as_ref().is_some_and(|node| {
+                    node.slot == i && node.table.phys() == phys && node.table.level() == child_level
+                });
+                if !cached {
+                    self.clear_below(level);
+                    let child_table = self.path[level]
+                        .as_ref()
+                        .and_then(|node| unsafe { node.table.next(i) });
+                    let Some(child_table) = child_table else {
+                        return;
+                    };
+                    let present = if unmap_parents && child_level < self.top_level {
+                        Self::count_present(&child_table)
+                    } else {
+                        0
+                    };
+                    self.path[child_level] = Some(PathNode {
+                        table: child_table,
+                        slot: i,
+                        present,
+                    });
+                }
+                level = child_level;
+                continue;
+            }
+            self.clear_below(level);
+            return;
+        }
+
+        let (i, entry) = {
+            let Some(node) = self.path[0].as_ref() else {
+                return;
+            };
+            let Some(i) = node.table.index_of(virt) else {
+                return;
+            };
+            (i, unsafe { node.table.entry(i) })
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        if entry.data() != 0
+            && let Some(node) = self.path[0].as_mut()
+        {
+            // SAFETY: `i` is a valid page-table index; the caller owns the table.
+            unsafe { node.table.set_entry(i, PageEntry::new(0, 0)) };
+        }
+        let Ok(phys) = entry.address() else {
+            return;
+        };
+        if let Some(node) = self.path[0].as_mut() {
+            node.present = node.present.saturating_sub(1);
+        }
+        if unmap_parents {
+            // SAFETY: level 0's entry was just cleared.
+            unsafe { self.unlink_upwards(0) };
+        }
+        (self.unmapped)(UnmappedSpan::Page {
+            virt,
+            phys,
+            level: 0,
+            flags: entry.flags(),
+        });
+    }
+
+    /// Unlinks the now-empty table `level` and each ancestor that its removal empties, reporting
+    /// every unlinked table before the page that emptied it.
+    unsafe fn unlink_upwards(&mut self, mut level: usize) {
+        while level < self.top_level {
+            if !self.path[level]
+                .as_ref()
+                .is_some_and(|node| node.present == 0)
+            {
+                break;
+            }
+            let Some(node) = self.path[level].take() else {
+                break;
+            };
+            let child_phys = node.table.phys();
+            let slot = node.slot;
+            let Some(parent) = self.path[level + 1].as_mut() else {
+                break;
+            };
+            // SAFETY: the parent holds this child at `slot`; unlink before handing out the frame.
+            unsafe { parent.table.set_entry(slot, PageEntry::new(0, 0)) };
+            parent.present = parent.present.saturating_sub(1);
+            (self.unmapped)(UnmappedSpan::Table(child_phys));
+            level += 1;
         }
     }
 }
@@ -612,9 +869,9 @@ mod tests {
     use std::vec::Vec;
 
     use crate::{
-        emulate::{fresh_machine, EmulateArch},
+        emulate::{accesses, fresh_machine, reset_accesses, EmulateArch},
         Arch, FrameAllocator, FrameCount, FrameUsage, MapSpanError, PageFlags, PageMapper,
-        PhysicalAddress, TableKind, Unmapped, VirtualAddress,
+        PhysicalAddress, TableKind, Unmapped, UnmappedSpan, VirtualAddress,
     };
 
     /// Hands out never-reused frames from `next` up to `end`, inside the emulator's 2 MiB
@@ -962,5 +1219,70 @@ mod tests {
         assert_eq!(unmapped, [Unmapped::Page(frame(0))], "no table emptied");
         assert_eq!(mapper.translate(dst_page).map(|m| m.0), Some(frame(0)));
         assert!(mapper.translate(src_page).is_none());
+    }
+
+    /// Unmapping a large span removes every mapping and leaves no empty table linked, and its
+    /// page-table accesses scale with the page count instead of rescanning each table per page.
+    #[test]
+    fn unmap_span_is_linear_and_removes_every_mapping() {
+        let _machine = fresh_machine();
+        let mut allocator = RecordingAllocator::new(crate::MEGABYTE, 64);
+        // SAFETY: `init` loaded a valid table.
+        let mut mapper = unsafe { PageMapper::current(TableKind::User, &mut allocator) };
+
+        let base = VirtualAddress::new(0x1_0000_0000);
+        let page_count = 2048;
+        for i in 0..page_count {
+            map_frame(&mut mapper, page_at(base, i), frame(i));
+        }
+
+        reset_accesses();
+        let mut pages = Vec::new();
+        let mut tables = Vec::new();
+        // SAFETY: every page was mapped above and nothing else uses the table.
+        unsafe {
+            mapper.unmap_span_deferring_tables_with(base, page_count, &mut |item| match item {
+                UnmappedSpan::Page {
+                    virt, phys, level, ..
+                } => pages.push((virt, phys, level)),
+                UnmappedSpan::Table(table) => tables.push(table),
+            });
+        }
+        let table_accesses = accesses();
+
+        assert_eq!(pages.len(), page_count);
+        for (i, &(virt, phys, level)) in pages.iter().enumerate() {
+            assert_eq!(virt, page_at(base, i));
+            assert_eq!(phys, frame(i));
+            assert_eq!(level, 0);
+        }
+        // The PDPT and PD are unlinked too, along with one PT per 512 pages.
+        assert_eq!(tables.len(), 2 + page_count / EmulateArch::PAGE_ENTRIES);
+        let mut unique_tables = tables.clone();
+        unique_tables.sort();
+        unique_tables.dedup();
+        assert_eq!(
+            unique_tables.len(),
+            tables.len(),
+            "each table reported once"
+        );
+        for i in 0..page_count {
+            assert!(
+                mapper.translate(page_at(base, i)).is_none(),
+                "page {i} is still mapped"
+            );
+        }
+        // SAFETY: entry 0 of the top-level table is within bounds.
+        assert!(unsafe { mapper.table().entry(0) }.is_some_and(|e| !e.present()));
+        assert!(
+            mapper.allocator().freed.is_empty(),
+            "emptied tables are deferred, not freed"
+        );
+        assert!(
+            table_accesses <= page_count * 32,
+            "unmapping {page_count} pages took {table_accesses} table accesses; \
+             rescanning a {}-entry table per page would be quadratic",
+            EmulateArch::PAGE_ENTRIES
+        );
     }
 }
