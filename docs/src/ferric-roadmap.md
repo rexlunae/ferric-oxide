@@ -120,7 +120,11 @@ order below:
 2. Finish S2 clock/event integration and S6's validated topology model, with the
    S4 preemption/IRQ audit. Build S3's shared earliest-deadline service and
    measured-time EEVDF accounting on those interfaces. Validate tickless idle
-   before enabling event-driven busy scheduling and S7 placement.
+   before enabling event-driven busy scheduling and S7 placement. The
+   host-testable S3 core in `crates/sched-core` includes coordinated live reweight
+   semantics (lag-preserving weight changes, deadline recomputation, queue
+   reordering and old-population clock settlement); wiring kernel priority writes
+   to that event remains follow-up work.
 3. Bind S5's bounded async workers, wakeups and timers to that scheduler. Add
    genuinely nonblocking scheme completion and cancellation ownership before
    the optional async ring consumer. Preserve blocking callers and ring ABI

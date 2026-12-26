@@ -1,12 +1,17 @@
 //! Measured-time accounting for Ferric's best-effort EEVDF scheduler.
 //!
 //! The kernel owns runnable-context selection, switching and synchronization.
-//! This crate owns real remaining slices and weighted virtual time, without
-//! hardware ticks, allocation or callbacks. Virtual deadlines express fairness,
-//! never real-time reservations. The separation follows the published
+//! This crate owns real remaining slices and weighted virtual time without
+//! hardware ticks or callbacks. Virtual deadlines express fairness, never
+//! real-time reservations. The separation follows the published
 //! [Fuchsia scheduler design](https://fuchsia.dev/fuchsia-src/concepts/kernel/kernel_scheduling)
 //! and Ferric's [scheduler plan](https://github.com/rexlunae/ferric-oxide/issues/187);
 //! it is not an implementation of Fuchsia's scheduling policy.
+//!
+//! The accounting primitives ([`FairState`] and [`FairClock`]) are
+//! allocation-free. The [`runqueue`] module adds a host-testable EEVDF entity
+//! and ordered run-queue model for live weight changes; it uses `alloc` only for
+//! its ordered maps, matching the kernel's existing run queue.
 //!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
@@ -32,7 +37,12 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+pub mod runqueue;
 pub mod wakeup;
+
+pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
 
 use core::{num::NonZeroU64, time::Duration};
 
@@ -110,6 +120,30 @@ impl VirtualTime {
     /// Returns weighted virtual nanoseconds (not a wall-clock deadline).
     pub const fn get(self) -> u128 {
         self.0
+    }
+}
+
+/// Signed virtual-time lag of an entity relative to a CPU clock.
+///
+/// Positive lag means the entity's weighted runtime is ahead of the clock
+/// (ineligible until the clock catches up); negative lag means it is behind the
+/// clock (eligible). Values saturate at the `i128` bounds when the underlying
+/// `u128` difference is too wide to represent.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct VirtualLag(i128);
+
+impl VirtualLag {
+    /// Returns the signed lag in weighted virtual nanoseconds.
+    pub const fn get(self) -> i128 {
+        self.0
+    }
+
+    fn between(runtime: VirtualTime, clock: VirtualTime) -> Self {
+        if runtime >= clock {
+            Self(i128::try_from(runtime.get() - clock.get()).unwrap_or(i128::MAX))
+        } else {
+            Self(i128::try_from(clock.get() - runtime.get()).map_or(i128::MIN, |lag| -lag))
+        }
     }
 }
 
@@ -315,6 +349,16 @@ impl FairState {
         self.remaining
     }
 
+    /// Returns the signed virtual lag `runtime - clock_time`.
+    ///
+    /// Positive values are ahead of the CPU clock (ineligible until the clock
+    /// catches up); negative values are behind it (eligible). Migration
+    /// preserves this difference across CPU clocks, and [`Self::reweight`]
+    /// preserves it across a weight change.
+    pub fn lag(&self, clock_time: VirtualTime) -> VirtualLag {
+        VirtualLag::between(self.runtime, clock_time)
+    }
+
     /// Starts a full slice, clamping a waking owner's runtime to the CPU clock.
     pub fn activate(&mut self, floor: VirtualTime, weight: Weight) {
         self.runtime = self.runtime.max(floor);
@@ -359,6 +403,21 @@ impl FairState {
         } else {
             destination.0.saturating_sub(source.0 - self.runtime.0)
         });
+        self.set_deadline(weight);
+    }
+
+    /// Recomputes the virtual deadline for `weight`, preserving lag and service.
+    ///
+    /// The exact lag-preservation rule is that weighted [`Self::runtime`] and
+    /// unconsumed [`Self::remaining`] real service are left untouched, so the
+    /// signed virtual lag `runtime - clock.time()` is identical before and after
+    /// the weight change at a fixed clock observation. Past virtual runtime is
+    /// not rescaled retroactively; future accounting advances at the new weight.
+    /// The deadline is recomputed from the new weight and remaining slice as
+    /// `runtime + remaining * NORMAL_WEIGHT / weight`. The next [`Self::account`]
+    /// call uses the new weight and discards only the sub-nanosecond division
+    /// remainder carried from the old weight.
+    pub fn reweight(&mut self, weight: Weight) {
         self.set_deadline(weight);
     }
 

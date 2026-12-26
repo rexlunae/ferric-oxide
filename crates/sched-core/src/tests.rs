@@ -1,7 +1,10 @@
 //! Deterministic accounting and competing-task models; no timing assumptions.
 
 use super::*;
-use crate::wakeup::{CpuId, WakeupRoute, drain_remote, forward_wakeups, wakeup_route};
+use crate::{
+    runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError},
+    wakeup::{CpuId, WakeupRoute, drain_remote, forward_wakeups, wakeup_route},
+};
 use std::{cell::RefCell, vec, vec::Vec};
 
 extern crate std;
@@ -21,6 +24,11 @@ fn active(weight: Weight) -> FairState {
     let mut task = FairState::new();
     task.activate(VirtualTime::ZERO, weight);
     task
+}
+
+fn deadline_for(runtime: VirtualTime, remaining: Duration, weight: Weight) -> VirtualTime {
+    let virtual_slice = remaining.as_nanos() * NORMAL_WEIGHT / u128::from(weight.get());
+    VirtualTime::new(runtime.get().saturating_add(virtual_slice))
 }
 
 #[test]
@@ -563,4 +571,257 @@ fn forwarded_contexts_enqueue_all_then_send_one_ipi_per_target() {
             ForwardEvent::Ipi(Cpu(2)),
         ]
     );
+}
+
+#[test]
+fn live_reweight_changes_queued_entity_in_both_directions() {
+    let normal = normal();
+    let high = Weight::for_priority(10).unwrap();
+    let low = Weight::for_priority(25).unwrap();
+    let id = EntityId::new(1);
+
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+    entity.account(Duration::from_millis(4), ScheduleReason::Preempt);
+    let runtime = entity.runtime();
+    let remaining = entity.remaining();
+    let initial_deadline = entity.deadline();
+    assert_eq!(initial_deadline, deadline_for(runtime, remaining, normal));
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(id, entity, 0).unwrap();
+    assert_eq!(queue.clock().total_weight(), normal.get());
+
+    assert_eq!(
+        queue.reweight(id, high, 0).unwrap(),
+        ReweightOutcome::Changed
+    );
+    let increased = *queue.entity(id).unwrap();
+    assert_eq!(increased.weight(), high);
+    assert_eq!(increased.runtime(), runtime);
+    assert_eq!(increased.remaining(), remaining);
+    assert_eq!(increased.deadline(), deadline_for(runtime, remaining, high));
+    assert!(increased.deadline() < initial_deadline);
+    assert_eq!(queue.clock().total_weight(), high.get());
+
+    assert_eq!(
+        queue.reweight(id, low, 0).unwrap(),
+        ReweightOutcome::Changed
+    );
+    let decreased = queue.entity(id).unwrap();
+    assert_eq!(decreased.weight(), low);
+    assert_eq!(decreased.runtime(), runtime);
+    assert_eq!(decreased.remaining(), remaining);
+    assert_eq!(decreased.deadline(), deadline_for(runtime, remaining, low));
+    assert!(decreased.deadline() > initial_deadline);
+    assert_eq!(queue.clock().total_weight(), low.get());
+}
+
+#[test]
+fn live_reweight_preserves_numeric_virtual_lag() {
+    let normal = normal();
+    let high = Weight::for_priority(5).unwrap();
+    let id = EntityId::new(7);
+
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+    entity.account(Duration::from_millis(5), ScheduleReason::Preempt);
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(id, entity, 0).unwrap();
+    queue.set_activity(0, CpuActivity::Running);
+    queue.settle(12_000_000);
+    assert_eq!(queue.clock().time(), VirtualTime::new(12_000_000));
+
+    let before = queue.entity(id).unwrap().lag(queue.clock().time());
+    assert_eq!(before.get(), -7_000_000);
+    let runtime = queue.entity(id).unwrap().runtime();
+    let remaining = queue.entity(id).unwrap().remaining();
+
+    assert_eq!(
+        queue.reweight(id, high, 12_000_000).unwrap(),
+        ReweightOutcome::Changed
+    );
+    let after = queue.entity(id).unwrap().lag(queue.clock().time());
+    assert_eq!(after, before);
+    assert_eq!(after.get(), -7_000_000);
+    assert_eq!(queue.entity(id).unwrap().runtime(), runtime);
+    assert_eq!(queue.entity(id).unwrap().remaining(), remaining);
+    assert_eq!(queue.clock().time(), VirtualTime::new(12_000_000));
+}
+
+#[test]
+fn live_reweight_recomputes_deadline_and_restores_queue_order() {
+    let mid = normal();
+    let faster = Weight::for_priority(15).unwrap();
+    let low = Weight::for_priority(25).unwrap();
+    let high = Weight::for_priority(5).unwrap();
+    let slower = Weight::for_priority(30).unwrap();
+    let a = EntityId::new(1);
+    let b = EntityId::new(2);
+    let c = EntityId::new(3);
+
+    let entity = |weight| {
+        let mut entity = FairEntity::new(weight);
+        entity.activate(VirtualTime::ZERO);
+        entity
+    };
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(a, entity(mid), 0).unwrap();
+    queue.enqueue(b, entity(faster), 0).unwrap();
+    queue.enqueue(c, entity(low), 0).unwrap();
+    assert_eq!(queue.queued().collect::<Vec<_>>(), vec![b, a, c]);
+    assert_eq!(
+        queue.entity(a).unwrap().deadline(),
+        deadline_for(VirtualTime::ZERO, BASE_SLICE, mid)
+    );
+
+    assert_eq!(
+        queue.reweight(a, high, 0).unwrap(),
+        ReweightOutcome::Changed
+    );
+    assert_eq!(
+        queue.entity(a).unwrap().deadline(),
+        deadline_for(VirtualTime::ZERO, BASE_SLICE, high)
+    );
+    assert!(queue.entity(a).unwrap().deadline() < queue.entity(b).unwrap().deadline());
+    assert_eq!(queue.queued().collect::<Vec<_>>(), vec![a, b, c]);
+    assert_eq!(
+        queue.clock().total_weight(),
+        high.get() + faster.get() + low.get()
+    );
+
+    assert_eq!(
+        queue.reweight(a, slower, 0).unwrap(),
+        ReweightOutcome::Changed
+    );
+    assert_eq!(
+        queue.entity(a).unwrap().deadline(),
+        deadline_for(VirtualTime::ZERO, BASE_SLICE, slower)
+    );
+    assert!(queue.entity(a).unwrap().deadline() > queue.entity(c).unwrap().deadline());
+    assert_eq!(queue.queued().collect::<Vec<_>>(), vec![b, c, a]);
+    assert_eq!(
+        queue.clock().total_weight(),
+        slower.get() + faster.get() + low.get()
+    );
+}
+
+#[test]
+fn live_reweight_updates_running_entity_without_reordering_queue() {
+    let normal = normal();
+    let high = Weight::for_priority(5).unwrap();
+    let running_id = EntityId::new(10);
+    let queued_id = EntityId::new(11);
+
+    let mut running = FairEntity::new(normal);
+    running.activate(VirtualTime::ZERO);
+    running.account(Duration::from_millis(3), ScheduleReason::Preempt);
+    let runtime = running.runtime();
+    let remaining = running.remaining();
+
+    let mut waiting = FairEntity::new(normal);
+    waiting.activate(VirtualTime::ZERO);
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(queued_id, waiting, 0).unwrap();
+    queue.enqueue(running_id, running, 0).unwrap();
+    queue.set_running(running_id).unwrap();
+    assert_eq!(queue.running(), Some(running_id));
+    assert_eq!(queue.queued().collect::<Vec<_>>(), vec![queued_id]);
+
+    queue.set_activity(0, CpuActivity::Running);
+    queue.settle(5_000_000);
+    assert_eq!(queue.clock().time(), VirtualTime::new(2_500_000));
+    let lag_before = queue.entity(running_id).unwrap().lag(queue.clock().time());
+
+    assert_eq!(
+        queue.reweight(running_id, high, 5_000_000).unwrap(),
+        ReweightOutcome::Changed
+    );
+    let entity = queue.entity(running_id).unwrap();
+    assert_eq!(entity.weight(), high);
+    assert_eq!(entity.runtime(), runtime);
+    assert_eq!(entity.remaining(), remaining);
+    assert_eq!(entity.deadline(), deadline_for(runtime, remaining, high));
+    assert_eq!(entity.lag(queue.clock().time()), lag_before);
+    assert_eq!(queue.running(), Some(running_id));
+    assert_eq!(queue.queued().collect::<Vec<_>>(), vec![queued_id]);
+    assert_eq!(queue.clock().total_weight(), high.get() + normal.get());
+}
+
+#[test]
+fn live_reweight_to_same_weight_is_a_no_op() {
+    let normal = normal();
+    let id = EntityId::new(20);
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+    entity.account(Duration::from_millis(2), ScheduleReason::Preempt);
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(id, entity, 0).unwrap();
+    queue.set_activity(0, CpuActivity::Running);
+    queue.settle(5_000_000);
+    let time = queue.clock().time();
+    let deadline = queue.entity(id).unwrap().deadline();
+    let lag = queue.entity(id).unwrap().lag(time);
+    let order = queue.queued().collect::<Vec<_>>();
+
+    // A later timestamp would advance the clock if the reweight were not a no-op.
+    assert_eq!(
+        queue.reweight(id, normal, 50_000_000).unwrap(),
+        ReweightOutcome::Unchanged
+    );
+    assert_eq!(queue.clock().time(), time);
+    assert_eq!(queue.entity(id).unwrap().weight(), normal);
+    assert_eq!(queue.entity(id).unwrap().deadline(), deadline);
+    assert_eq!(queue.entity(id).unwrap().lag(queue.clock().time()), lag);
+    assert_eq!(queue.queued().collect::<Vec<_>>(), order);
+    assert_eq!(queue.clock().total_weight(), normal.get());
+}
+
+#[test]
+fn live_reweight_of_unknown_or_removed_entity_returns_typed_error() {
+    let normal = normal();
+    let high = Weight::for_priority(10).unwrap();
+    let mut queue = FairRunQueue::new();
+
+    let unknown = EntityId::new(99);
+    assert_eq!(
+        queue.reweight(unknown, high, 0),
+        Err(RunQueueError::UnknownEntity(unknown))
+    );
+
+    let id = EntityId::new(42);
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+    queue.enqueue(id, entity, 0).unwrap();
+    assert_eq!(queue.remove(id, 0).unwrap().weight(), normal);
+    assert_eq!(queue.clock().total_weight(), 0);
+    assert!(queue.entity(id).is_none());
+    assert_eq!(
+        queue.reweight(id, high, 0),
+        Err(RunQueueError::UnknownEntity(id))
+    );
+    assert!(queue.remove(id, 0).is_none());
+}
+
+#[test]
+fn live_reweight_settles_the_preceding_interval_at_the_old_weight() {
+    let normal = normal();
+    let high = Weight::for_priority(5).unwrap();
+    let id = EntityId::new(33);
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(id, entity, 0).unwrap();
+    queue.set_activity(0, CpuActivity::Running);
+
+    assert_eq!(
+        queue.reweight(id, high, 10_000_000).unwrap(),
+        ReweightOutcome::Changed
+    );
+    assert_eq!(queue.clock().time(), VirtualTime::new(10_000_000));
+    assert_eq!(queue.clock().total_weight(), high.get());
 }

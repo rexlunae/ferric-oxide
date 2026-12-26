@@ -1,8 +1,9 @@
 # Scheduling
 
-The kernel uses measured-time accounting from the host-tested, allocation-free
-`crates/sched-core` crate. Runnable selection and architecture switching remain
-in `crates/kernel/src/context/switch.rs`.
+The kernel uses measured-time accounting from the host-tested `crates/sched-core`
+crate: its accounting primitives are allocation-free, while the host-testable
+run-queue model uses `alloc` for ordered maps. Runnable selection and architecture
+switching remain in `crates/kernel/src/context/switch.rs`.
 
 ## The current scheduler: EEVDF
 
@@ -46,8 +47,14 @@ migration timestamp before weight moves. This never resets the running owner's
 separate elapsed execution charge. Idle queues do not charge virtual service,
 even if contended work remains queued. A stolen context contributes
 to the destination's active weight even when it is selected immediately, without
-being inserted into that CPU's runnable tree. Live priority changes still use
-legacy queue-weight bookkeeping; coordinated reweight events remain part of
+being inserted into that CPU's runnable tree. The host-testable `runqueue` model
+implements coordinated live reweight events: the clock settles the preceding
+interval at the old aggregate weight, the entity's weighted runtime and remaining
+slice (and so its signed lag `runtime - clock.time()`) are preserved, the virtual
+deadline is recomputed from the new weight, and queued order is restored; a
+running entity stays running, the same weight is a no-op, and an unknown or
+removed entity returns a typed error. Kernel-side live priority writes still use
+legacy queue-weight bookkeeping until they are wired to that event as part of
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187).
 
 ### Run queues and CPUs
