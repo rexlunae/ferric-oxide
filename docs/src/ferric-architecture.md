@@ -328,4 +328,7 @@ that is an `ldr`/`str` with a plain base-register operand, because KVM and
 QEMU's HVF backend can only emulate a trapped access whose exception syndrome is
 valid. `read_volatile` lets the compiler choose writeback, pair or SIMD
 encodings, and HVF aborts the VM on those. Do not access a mapped BAR or ECAM
-window with `read_volatile`/`write_volatile` directly.
+window with `read_volatile`/`write_volatile` directly. Virtio's typed PCI
+transport registers (`virtio_core::utils::MmioCell`) go through `MmioPtr` as
+well; the split-virtqueue rings stay on plain volatile accesses because they sit
+in DMA memory, with acquire and release fences around the ring index updates.

@@ -29,6 +29,11 @@ use static_assertions::const_assert_eq;
 
 use crate::utils::{IncompleteArrayField, VolatileCell};
 
+// The split virtqueue rings live in DMA memory (RAM), not device MMIO, so their
+// `VolatileCell` accesses stay plain `read_volatile`/`write_volatile`. Ordering with the
+// device is provided by the acquire and release fences around the index updates in
+// `crate::transport`.
+
 /// [2.7.5 The Virtqueue Descriptor table](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html#x1-430005)
 #[repr(C, align(16))]
 pub struct Descriptor {
@@ -231,6 +236,12 @@ impl Buffer {
 /// XXX: The [`DescriptorFlags::NEXT`] flag is set automatically.
 pub struct ChainBuilder {
     buffers: Vec<Buffer>,
+}
+
+impl Default for ChainBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ChainBuilder {

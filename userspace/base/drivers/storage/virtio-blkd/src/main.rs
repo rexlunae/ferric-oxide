@@ -8,7 +8,7 @@ use pcid_interface::*;
 use static_assertions::const_assert_eq;
 use virtio_core::spec::*;
 use virtio_core::transport::Transport;
-use virtio_core::utils::VolatileCell;
+use virtio_core::utils::MmioCell;
 
 mod scheme;
 
@@ -30,9 +30,9 @@ pub enum Error {
 
 #[repr(C)]
 pub struct BlockGeometry {
-    pub cylinders: VolatileCell<u16>,
-    pub heads: VolatileCell<u8>,
-    pub sectors: VolatileCell<u8>,
+    pub cylinders: MmioCell<u16>,
+    pub heads: MmioCell<u8>,
+    pub sectors: MmioCell<u8>,
 }
 
 #[repr(u8)]

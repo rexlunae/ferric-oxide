@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{fence, AtomicU16, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Read, Write};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
 
 use common::dma::Dma;
+use common::io::{Io, MmioPtr};
 use event::RawEventQueue;
 use pcid_interface::irq_helpers::InterruptVector;
 
@@ -36,7 +37,6 @@ pub const fn queue_part_sizes(queue_size: usize) -> (usize, usize, usize) {
     const AVAILABLE_ALIGN: usize = 2;
     const USED_ALIGN: usize = 4;
 
-    let queue_size = queue_size as usize;
     let desc = size_of::<Descriptor>() * queue_size;
 
     // `avail_header`: Size of the available ring header and the footer.
@@ -233,7 +233,7 @@ impl Queue {
         self.available.set_head_idx(0);
 
         // Drain all of the available descriptors.
-        while let Some(_) = self.descriptor_stack.pop() {}
+        while self.descriptor_stack.pop().is_some() {}
 
         // Refill the descriptor stack.
         (0..self.descriptor.len() as u16).for_each(|i| self.descriptor_stack.push(i));
@@ -306,7 +306,12 @@ impl Queue {
             self.available
                 .get_element_at(avail_idx as usize)
                 .set_table_index(allocated[0]);
+            // The device must see the new descriptors and the available entry before the
+            // available index that publishes them.
+            fence(Ordering::Release);
             self.available.set_head_idx(avail_idx.wrapping_add(1));
+            // The notification must not reach the device before the available index update.
+            fence(Ordering::SeqCst);
             self.notification_bell.ring(self.queue_index);
             first_descriptor
         };
@@ -346,6 +351,8 @@ impl Queue {
                 break;
             }
 
+            // The device writes the used-ring entries before it publishes the used index.
+            fence(Ordering::Acquire);
             let element = self.used.get_element_at(consumed as usize);
             let table_index = element.table_index.get();
             let written = element.written.get();
@@ -439,7 +446,7 @@ pub struct Available {
     queue_size: usize,
 }
 
-impl<'a> Available {
+impl Available {
     pub fn ring(&self) -> &AvailableRing {
         unsafe { &*self.mem.as_ptr().cast() }
     }
@@ -457,7 +464,12 @@ impl<'a> Available {
         unsafe { Self::from_raw(mem, queue_size) }
     }
 
-    /// `addr` is the physical address of the ring.
+    /// Creates an available ring over `mem`.
+    ///
+    /// # Safety
+    ///
+    /// `mem` must be exclusively owned, large enough for `queue_size` entries, and aligned for
+    /// `AvailableRing`.
     pub unsafe fn from_raw(mem: Dma<[u8]>, queue_size: usize) -> Result<Self, Error> {
         let ring = Self { mem, queue_size };
 
@@ -499,7 +511,7 @@ impl<'a> Available {
     }
 }
 
-impl<'a> Drop for Available {
+impl Drop for Available {
     fn drop(&mut self) {
         log::warn!(
             "virtio-core: dropping 'available' ring at {:#x}",
@@ -532,7 +544,12 @@ impl Used {
         unsafe { Self::from_raw(mem, queue_size) }
     }
 
-    /// `addr` is the physical address of the ring.
+    /// Creates a used ring over `mem`.
+    ///
+    /// # Safety
+    ///
+    /// `mem` must be exclusively owned, large enough for `queue_size` entries, and aligned for
+    /// `UsedRing`.
     pub unsafe fn from_raw(mem: Dma<[u8]>, queue_size: usize) -> Result<Self, Error> {
         let mut ring = Self { mem, queue_size };
 
@@ -648,14 +665,29 @@ pub trait Transport: Sync + Send {
     fn insert_status(&self, status: DeviceStatusFlags);
 }
 
-struct StandardBell<'a>(&'a mut AtomicU16);
+struct StandardBell {
+    register: *mut u16,
+}
 
-impl NotifyBell for StandardBell<'_> {
-    #[inline]
-    fn ring(&self, queue_index: u16) {
-        self.0.store(queue_index, Ordering::SeqCst);
+impl StandardBell {
+    fn new(register: *mut u16) -> Self {
+        Self { register }
     }
 }
+
+impl NotifyBell for StandardBell {
+    #[inline]
+    fn ring(&self, queue_index: u16) {
+        // SAFETY: `register` is the queue's notify register in the mapped device BAR.
+        let mut register = unsafe { MmioPtr::new(self.register) };
+        register.write(queue_index);
+    }
+}
+
+// SAFETY: `register` addresses a device BAR register that stays mapped for the queue's
+// lifetime; `ring` performs one MMIO store.
+unsafe impl Send for StandardBell {}
+unsafe impl Sync for StandardBell {}
 
 pub struct StandardTransport<'a> {
     pub(crate) common: Mutex<&'a mut CommonCfg>,
@@ -738,20 +770,16 @@ impl<'a> StandardTransport<'a> {
 
 impl Transport for StandardTransport<'_> {
     fn load_config(&self, offset: u8, size: u8) -> u64 {
+        let ptr = unsafe { self.device_space.add(offset as usize).cast_mut() };
+        // The device-config capability is mapped uncacheable. `MmioPtr` uses one
+        // syndrome-carrying access of the register's width on aarch64.
         unsafe {
-            let ptr = self.device_space.add(offset as usize);
-            let size = size as usize;
-
-            if size == size_of::<u8>() {
-                ptr.cast::<u8>().read() as u64
-            } else if size == size_of::<u16>() {
-                ptr.cast::<u16>().read() as u64
-            } else if size == size_of::<u32>() {
-                ptr.cast::<u32>().read() as u64
-            } else if size == size_of::<u64>() {
-                ptr.cast::<u64>().read() as u64
-            } else {
-                unreachable!()
+            match size {
+                1 => u64::from(MmioPtr::new(ptr.cast::<u8>()).read()),
+                2 => u64::from(MmioPtr::new(ptr.cast::<u16>()).read()),
+                4 => u64::from(MmioPtr::new(ptr.cast::<u32>()).read()),
+                8 => MmioPtr::new(ptr.cast::<u64>()).read(),
+                _ => unreachable!(),
             }
         }
     }
@@ -842,12 +870,15 @@ impl Transport for StandardTransport<'_> {
         common.queue_msix_vector.set(vector);
         assert!(common.queue_msix_vector.get() == vector);
 
+        // The initialized rings and queue addresses must be visible before the device
+        // starts using the queue.
+        fence(Ordering::Release);
         // Enable the queue.
         common.queue_enable.set(1);
 
         let notification_bell = unsafe {
             let offset = self.notify_mul * queue_notify_idx as u32;
-            &mut *(self.notify.add(offset as usize) as *mut AtomicU16)
+            self.notify.add(offset as usize) as *mut u16
         };
 
         log::debug!(
@@ -858,7 +889,7 @@ impl Transport for StandardTransport<'_> {
             descriptor,
             avail,
             used,
-            StandardBell(notification_bell),
+            StandardBell::new(notification_bell),
             queue_index,
             vector,
         );
@@ -890,6 +921,9 @@ impl Transport for StandardTransport<'_> {
         common.queue_msix_vector.set(queue.vector);
         assert!(common.queue_msix_vector.get() == queue.vector);
 
+        // The reinitialized rings and queue addresses must be visible before the device
+        // starts using the queue again.
+        fence(Ordering::Release);
         // Enable the queue.
         common.queue_enable.set(1);
     }
@@ -897,3 +931,16 @@ impl Transport for StandardTransport<'_> {
 
 unsafe impl Send for StandardTransport<'_> {}
 unsafe impl Sync for StandardTransport<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::{NotifyBell, StandardBell};
+
+    #[test]
+    fn standard_bell_writes_the_notify_register() {
+        let mut register = [0u16; 1];
+        let bell = StandardBell::new(register.as_mut_ptr());
+        bell.ring(42);
+        assert_eq!(register[0], 42);
+    }
+}
