@@ -405,7 +405,8 @@ impl FairRunQueue {
         if let Placement::Queued(key) = slot.placement {
             self.queue.remove(&key);
         }
-        debug_assert!(slot.entity.reweight(new_weight));
+        let changed = slot.entity.reweight(new_weight);
+        debug_assert!(changed);
         slot.placement = match slot.placement {
             Placement::Queued(_) => {
                 let key = QueueKey::new(id, &slot.entity);
