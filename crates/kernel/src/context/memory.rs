@@ -18,7 +18,9 @@ use core::{
     ops::{Bound, Deref},
     sync::atomic::Ordering,
 };
-use rmm::{Arch as _, FrameAllocator, FrameCount, PageFlush, PhysicalAddress, Unmapped};
+use rmm::{
+    Arch as _, FrameAllocator, FrameCount, PageFlush, PhysicalAddress, Unmapped, UnmappedSpan,
+};
 use smallvec::SmallVec;
 use syscall::{error::*, flag::MapFlags, GrantFlags, MunmapFlags, NumaMemoryPolicy};
 
@@ -3182,22 +3184,36 @@ impl Grant {
         if is_phys_contiguous {
             let (phys_base, _) = mapper.translate(self.base.start_address()).unwrap();
             let base_frame = Frame::containing(phys_base);
+            let mut mapped_index = 0usize;
 
-            for i in 0..self.info.page_count {
-                unsafe {
-                    let (phys, lvl, _, flush) = mapper
-                        .unmap_phys_deferring_tables(
-                            self.base.next_by(i).start_address(),
-                            &mut queue_table_free(flusher),
-                        )
-                        .expect("all physborrowed grants must be fully Present in the page tables");
-                    flush.ignore();
-                    // TODO: huge pages
-                    debug_assert_eq!(lvl, 0);
-
-                    assert_eq!(phys, base_frame.next_by(i).base());
-                }
+            // SAFETY: the caller holds this address space's lock and the grant owns the span.
+            unsafe {
+                mapper.unmap_span_deferring_tables_with(
+                    self.base.start_address(),
+                    self.info.page_count,
+                    &mut |item| match item {
+                        UnmappedSpan::Table(table) => flusher.queue(
+                            None,
+                            Frame::containing(table),
+                            None,
+                            TlbShootdownActions::FREE_TABLE,
+                        ),
+                        UnmappedSpan::Page {
+                            virt, phys, level, ..
+                        } => {
+                            // TODO: huge pages
+                            debug_assert_eq!(level, 0);
+                            assert_eq!(virt, self.base.next_by(mapped_index).start_address());
+                            assert_eq!(phys, base_frame.next_by(mapped_index).base());
+                            mapped_index = mapped_index.saturating_add(1);
+                        }
+                    },
+                );
             }
+            assert_eq!(
+                mapped_index, self.info.page_count,
+                "all physborrowed grants must be fully Present in the page tables"
+            );
 
             flusher.queue(
                 Some(self.base),
@@ -3206,29 +3222,31 @@ impl Grant {
                 TlbShootdownActions::FREE,
             );
         } else {
-            for page in self.span().pages() {
-                // Lazy mappings do not need to be unmapped.
-                let Some((phys, lvl, _, flush)) = (unsafe {
-                    mapper.unmap_phys_deferring_tables(
-                        page.start_address(),
-                        &mut queue_table_free(flusher),
-                    )
-                }) else {
-                    continue;
-                };
-
-                // TODO: huge pages
-                debug_assert_eq!(lvl, 0);
-
-                unsafe {
-                    flush.ignore();
-                }
-
-                flusher.queue(
-                    Some(page),
-                    Frame::containing(phys),
-                    None,
-                    TlbShootdownActions::FREE,
+            // SAFETY: the caller holds this address space's lock and the grant owns the span.
+            unsafe {
+                mapper.unmap_span_deferring_tables_with(
+                    self.base.start_address(),
+                    self.info.page_count,
+                    &mut |item| match item {
+                        UnmappedSpan::Table(table) => flusher.queue(
+                            None,
+                            Frame::containing(table),
+                            None,
+                            TlbShootdownActions::FREE_TABLE,
+                        ),
+                        UnmappedSpan::Page {
+                            virt, phys, level, ..
+                        } => {
+                            // TODO: huge pages
+                            debug_assert_eq!(level, 0, "no userspace pages have huge mappings");
+                            flusher.queue(
+                                Some(Page::containing_address(virt)),
+                                Frame::containing(phys),
+                                None,
+                                TlbShootdownActions::FREE,
+                            );
+                        }
+                    },
                 );
             }
         }

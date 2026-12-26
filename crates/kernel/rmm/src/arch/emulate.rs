@@ -82,11 +82,15 @@ impl Arch for EmulateArch {
 
     #[inline(always)]
     unsafe fn read<T>(address: VirtualAddress) -> T {
+        #[cfg(test)]
+        ACCESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         MACHINE.lock().unwrap().as_ref().unwrap().read(address)
     }
 
     #[inline(always)]
     unsafe fn write<T>(address: VirtualAddress, value: T) {
+        #[cfg(test)]
+        ACCESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         MACHINE
             .lock()
             .unwrap()
@@ -149,6 +153,23 @@ static MEMORY_AREAS: [MemoryArea; 2] = [
 ];
 
 static MACHINE: Mutex<Option<Machine<EmulateArch>>> = Mutex::new(None);
+
+/// Counts emulated page-table reads and writes so tests can assert that a span operation visits
+/// each table a bounded number of times.
+#[cfg(test)]
+static ACCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Resets the emulated table access counter.
+#[cfg(test)]
+pub(crate) fn reset_accesses() {
+    ACCESSES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the number of emulated page-table reads and writes since the last reset.
+#[cfg(test)]
+pub(crate) fn accesses() -> usize {
+    ACCESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Resets the global emulated machine and keeps other tests off it while the guard lives.
 #[cfg(test)]
