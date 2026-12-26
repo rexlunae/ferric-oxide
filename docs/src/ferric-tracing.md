@@ -1271,8 +1271,12 @@ ring: `kernel.trace/cpu/<n>` maps it read-only as one borrowed physical grant
 of the reserved pages, at the whole size `HostRingsLine::ring_bytes` gives
 from `kernel.trace/host` (ordinary rings map `CPU_MAP_BYTES`). It has the same
 capability gating and read-only, shared, whole-ring restrictions as any other
-ring mapping, and `commit` works the same way. So `ferric-trace capture
---via map` works on host rings, as do `--via auto` and `--via read`. Guest
+ring mapping, and `commit` works the same way. A host-ring mapping installs
+every page eagerly: if a page table on the run cannot be allocated, it rolls
+back the pages and page tables it linked and fails with `ENOMEM`, so
+`ferric-trace capture --via auto` reads the ring instead of faulting on an
+unmapped page. So `ferric-trace capture --via map` works on host rings, as
+do `--via auto` and `--via read`. Guest
 tests decide from `kernel.trace/host`, not from the boot environment. When
 the file holds a line, `ferric-trace-test` first runs `trace-host-read`, which
 checks that a read of CPU 0's ring returns records and that `commit` is

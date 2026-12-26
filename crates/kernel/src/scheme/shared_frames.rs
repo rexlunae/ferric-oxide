@@ -72,7 +72,7 @@ pub fn map_physical_frames(
         prot | MapFlags::MAP_SHARED,
         token,
         |base, flags, mapper, flusher| {
-            Grant::physmap(
+            Grant::physmap_eager(
                 phys,
                 PageSpan::new(base, count.get()),
                 flags,

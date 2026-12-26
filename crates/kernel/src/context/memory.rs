@@ -29,6 +29,7 @@ use crate::{
     cpu_set::LogicalCpuSet,
     memory::{
         deallocate_contiguous, deallocate_frame, free_table_frame, get_page_info, init_frame,
+        physmap_run::{self, RunFlush},
         the_zeroed_frame,
         tlb::{TlbAcks, TlbInvalidation},
         AddRefError, Enomem, Frame, Page, PageFlags, PageInfo, PageMapper, RaiiFrame, RefCount,
@@ -2189,12 +2190,46 @@ impl Grant {
         Ok(grant)
     }
 
+    /// Maps the physical run `phys` over `span` with `flags`, installing at most
+    /// `MAX_EAGER_PAGES` pages eagerly and leaving the rest for demand faults.
     pub fn physmap(
         phys: Frame,
         span: PageSpan,
         flags: PageFlags<RmmA>,
         mapper: &mut PageMapper,
         flusher: &mut impl GenericFlusher,
+    ) -> Result<Grant> {
+        Self::physmap_with(phys, span, flags, mapper, flusher, false)
+    }
+
+    /// Ferric Oxide: maps the whole physical run `phys` over `span` with `flags`, or nothing
+    /// at all. Unlike [`Self::physmap`], no page is left for a demand fault: if a page table
+    /// on the span cannot be allocated, the pages and newly linked page tables installed so
+    /// far are undone and `ENOMEM` is returned. The host-ring trace mapping uses this so a
+    /// failed mapping reaches its reader's fallback instead of faulting later.
+    ///
+    /// # Errors
+    ///
+    /// `EPERM` when a page in `phys` is an allocator frame, and `ENOMEM` when a page table on
+    /// the span cannot be allocated.
+    #[cfg(feature = "trace_host")]
+    pub(crate) fn physmap_eager(
+        phys: Frame,
+        span: PageSpan,
+        flags: PageFlags<RmmA>,
+        mapper: &mut PageMapper,
+        flusher: &mut impl GenericFlusher,
+    ) -> Result<Grant> {
+        Self::physmap_with(phys, span, flags, mapper, flusher, true)
+    }
+
+    fn physmap_with(
+        phys: Frame,
+        span: PageSpan,
+        flags: PageFlags<RmmA>,
+        mapper: &mut PageMapper,
+        flusher: &mut impl GenericFlusher,
+        all_or_nothing: bool,
     ) -> Result<Grant> {
         const MAX_EAGER_PAGES: usize = 4096;
 
@@ -2207,18 +2242,64 @@ impl Grant {
             }
         }
 
-        for (i, page) in span.pages().enumerate().take(MAX_EAGER_PAGES) {
-            let frame = phys.next_by(i);
-            unsafe {
-                let Some(result) =
-                    mapper.map_phys(page.start_address(), frame.base(), flags.write(false), 0)
-                else {
-                    break;
-                };
-                result.ignore();
-
-                flusher.queue(Some(page), frame, None, TlbShootdownActions::NEW_MAPPING);
+        struct Flush<'a, F: GenericFlusher> {
+            flusher: &'a mut F,
+            base: Page,
+            phys: Frame,
+        }
+        impl<F: GenericFlusher> RunFlush for Flush<'_, F> {
+            fn new_mapping(&mut self, index: usize) {
+                self.flusher.queue(
+                    Some(self.base.next_by(index)),
+                    self.phys.next_by(index),
+                    None,
+                    TlbShootdownActions::NEW_MAPPING,
+                );
             }
+
+            fn unmapped(&mut self, unmapped: Unmapped) {
+                match unmapped {
+                    Unmapped::Page(address) => self.flusher.queue(
+                        None,
+                        Frame::containing(address),
+                        None,
+                        TlbShootdownActions::MOVE,
+                    ),
+                    Unmapped::Table(table) => self.flusher.queue(
+                        None,
+                        Frame::containing(table),
+                        None,
+                        TlbShootdownActions::FREE_TABLE,
+                    ),
+                }
+            }
+        }
+
+        let mut flush = Flush {
+            flusher,
+            base: span.base,
+            phys,
+        };
+        let limit = if all_or_nothing {
+            span.count
+        } else {
+            MAX_EAGER_PAGES
+        };
+        if physmap_run::map_run(
+            mapper,
+            physmap_run::Run {
+                virt: span.base.start_address(),
+                phys: phys.base(),
+                pages: span.count,
+                limit,
+                all_or_nothing,
+            },
+            flags.write(false),
+            &mut flush,
+        )
+        .is_err()
+        {
+            return Err(Error::new(ENOMEM));
         }
 
         Ok(Grant {
@@ -2253,6 +2334,9 @@ impl Grant {
                 .refcount
                 .store(RefCount::One.to_raw(), Ordering::Relaxed);
 
+            // SAFETY: `span` is inside the free range the caller's `AddrSpace::mmap` chose and
+            // none of its pages is mapped yet. The frames were just allocated for this grant,
+            // and `flusher` queues each new mapping for its shootdown.
             unsafe {
                 let result = mapper
                     .map_phys(page.start_address(), frame.base(), flags, 0)
@@ -2293,6 +2377,9 @@ impl Grant {
         for page in span.pages().take(MAX_EAGER_PAGES) {
             // Good thing with lazy page fault handlers, is that if we fail due to ENOMEM here, we
             // can continue and let the process face the OOM killer later.
+            // SAFETY: `span` is inside the free range the caller's `AddrSpace::mmap` chose and
+            // none of its pages is mapped yet. The static zeroed frame stays allocated while
+            // mapped, and `flusher` queues each new mapping for its shootdown.
             unsafe {
                 the_frame_info
                     .add_ref(RefKind::Cow)

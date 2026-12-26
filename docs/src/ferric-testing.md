@@ -198,6 +198,10 @@ It includes the actual `cpu_set`, `sync/records`, TLB shootdown mailbox and
 acknowledgements (`memory/tlb.rs`), broadcast global-flush generation
 (`percpu/global_flush.rs`) and local APIC ID decoding
 (`arch/x86_shared/device/apic_id.rs`) modules, rather than duplicating their implementations.
+`tests/trace_host_map.rs` also includes `memory/physmap_run.rs` with a small
+emulated page-table architecture, checking that the eager physical mapping rolls
+back installed pages and page tables and fails when a page table cannot be
+allocated, while the lazy mapping keeps the pages installed before it.
 `tests/tlb_ack.rs` wires the mailbox and the generation together as `percpu.rs`
 does and races broadcasts against targeted rounds on threads. Run from the root:
 

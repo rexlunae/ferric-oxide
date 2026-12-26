@@ -166,6 +166,7 @@ dependencies = [
  "ferric-irq",
  "ferric-sched-core",
  "redox_syscall",
+ "rmm",
  "spin",
 ]
 
