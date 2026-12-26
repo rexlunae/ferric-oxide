@@ -928,7 +928,11 @@ mod linker_tests {
         tcb::Tcb,
     };
     use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-    use core::{cell::RefCell, ffi::c_void, ptr};
+    use core::{
+        cell::{Cell, RefCell},
+        ffi::c_void,
+        ptr,
+    };
     use object::{
         NativeEndian as E, U16, U32, U64,
         elf::{self, Dyn64, FileHeader64, HashHeader, Ident, ProgramHeader64, Sym64},
@@ -938,6 +942,7 @@ mod linker_tests {
     std::thread_local! {
         static FS: RefCell<Option<HostFs>> = const { RefCell::new(None) };
         static DEBUG_EVENTS: RefCell<Vec<(RTLDState, bool)>> = const { RefCell::new(Vec::new()) };
+        static INJECT_LOAD_ON_RT_DELETE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Host filesystem and mapping table used by the real loader during these
@@ -1052,6 +1057,32 @@ mod linker_tests {
             (debug.state, debug.is_empty())
         };
         DEBUG_EVENTS.with(|events| events.borrow_mut().push((state, empty)));
+        if state == RTLDState::RtDelete
+            && INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.get())
+        {
+            // An unload rendezvous must hold the loader lock, so a real load
+            // cannot start here. Prove that, then simulate one starting anyway
+            // to check the state check that backs up the lock.
+            assert_loader_lock_held();
+            let mut debug = _r_debug.lock();
+            debug.state = RTLDState::RtAdd;
+            let empty = debug.is_empty();
+            DEBUG_EVENTS.with(|events| {
+                events
+                    .borrow_mut()
+                    .push((RTLDState::RtAdd, empty));
+            });
+        }
+    }
+
+    fn assert_loader_lock_held() {
+        let tcb = unsafe { Tcb::current() }.expect("test thread has a Tcb");
+        assert!(!tcb.linker_ptr.is_null(), "test thread has a linker");
+        let linker = unsafe { &*tcb.linker_ptr };
+        assert!(
+            linker.try_lock().is_none(),
+            "unload debugger rendezvous must hold the loader lock"
+        );
     }
 
     /// Installs a recording rendezvous hook and restores `_dl_debug_state` on drop.
@@ -1063,10 +1094,17 @@ mod linker_tests {
             _r_debug.lock().r_brk = record_debug_event;
             Self
         }
+
+        fn install_interleaving() -> Self {
+            let recorder = Self::install();
+            INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.set(true));
+            recorder
+        }
     }
 
     impl Drop for DebugRecorder {
         fn drop(&mut self) {
+            INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.set(false));
             _r_debug.lock().r_brk = _dl_debug_state;
         }
     }
@@ -1403,6 +1441,40 @@ mod linker_tests {
         assert_eq!(unsafe { dlclose(global) }, 0);
         assert!(_r_debug.lock().is_empty());
         assert!(global_scope_empty());
+    }
+
+    #[test]
+    fn concurrent_load_cannot_interleave_between_unload_notifications() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libhelper.so",
+            object("libhelper.so", &[], &[("helper_only", 0x40)]),
+        )]);
+        let handle = open_library(c"libhelper.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null());
+        let _recorder = DebugRecorder::install_interleaving();
+
+        assert_eq!(unsafe { dlclose(handle) }, 0);
+        assert_eq!(
+            debug_events(),
+            vec![
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtAdd, false)
+            ],
+            "the unload must not report RtConsistent over a concurrent load's RtAdd"
+        );
+        assert!(
+            _r_debug.lock().is_empty(),
+            "the unloaded entry must be removed"
+        );
+        assert_eq!(
+            _r_debug.lock().state,
+            RTLDState::RtAdd,
+            "the concurrent load transaction must remain open"
+        );
+
+        // Finish the simulated load: its guard reports the final consistent state.
+        _r_debug.lock().state = RTLDState::RtConsistent;
     }
 
     #[test]

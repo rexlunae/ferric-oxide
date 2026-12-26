@@ -827,10 +827,12 @@ dropped, and caller-mapped `base_addr` memory is never unmapped by the loader.
 With the actual `Linker`, `dlfcn` and a host filesystem of hand-built ELF
 objects, it also checks that a final or deferred `dlclose` announces `RtDelete`
 before removing the link-map entry and `RtConsistent` afterwards through the
-rendezvous hook, that failed-load cleanup preserves the enclosing `RtAdd`
-transaction, and that a failed `RTLD_GLOBAL` load rolls back dependencies it
-promoted so `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols
-while entries that were already global stay visible. Platform I/O, file guards
+rendezvous hook, that the unload rendezvous holds the loader lock and never
+reports `RtConsistent` over a concurrently started `RtAdd` transaction, that
+failed-load cleanup preserves the enclosing `RtAdd` transaction, and that a
+failed `RTLD_GLOBAL` load rolls back dependencies it promoted so
+`dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while
+entries that were already global stay visible. Platform I/O, file guards
 and errno storage use host adapters; this is not an end-to-end dynamic-link
 or guest-boot test.
 

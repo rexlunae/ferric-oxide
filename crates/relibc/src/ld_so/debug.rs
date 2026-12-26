@@ -3,12 +3,16 @@
 //! Each loaded object is described by a `LinkMap` node. Registration returns a
 //! [`LinkMapHandle`] that unlinks and frees the entry when dropped, announcing
 //! an `RtDelete`/`RtConsistent` rendezvous around a committed unload so a
-//! debugger never keeps a stale entry for an unmapped object. Failed-load
-//! cleanup happens inside the enclosing `RtAdd` transaction and only unlinks.
+//! debugger never keeps a stale entry for an unmapped object. The rendezvous
+//! holds the loader lock so it cannot interleave with a load's `RtAdd`
+//! transaction. Failed-load cleanup happens inside that enclosing `RtAdd`
+//! transaction and only unlinks.
 
 use crate::{c_str::CString, platform::types::c_char};
 use alloc::boxed::Box;
 use core::ptr;
+
+use super::linker::with_loader_lock;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,25 +136,46 @@ pub struct LinkMapHandle {
 impl Drop for LinkMapHandle {
     fn drop(&mut self) {
         // Failed-load cleanup removes partially built entries while the
-        // enclosing `DebugStateGuard` owns the `RtAdd` transaction; keep that
-        // state and leave the final `RtConsistent` notification to the guard.
+        // enclosing `DebugStateGuard` owns the `RtAdd` transaction; another
+        // thread's load can also hold that state. Keep the transaction and
+        // leave the final `RtConsistent` notification to the guard.
         {
             let mut debug = _r_debug.lock();
             if matches!(debug.state, RTLDState::RtAdd) {
-                debug.remove(self.l_addr);
+                let removed = debug.remove(self.l_addr);
+                debug_assert!(removed, "link-map entry was already removed");
                 return;
             }
-            debug.state = RTLDState::RtDelete;
         }
-        notify_debugger();
 
-        {
+        // Hold the loader lock across both notifications so a load, which owns
+        // the same lock from `DebugStateGuard::new` until its final
+        // `RtConsistent`, cannot interleave its `RtAdd` transaction between
+        // them. Without a loader lock (early startup, or isolated host tests)
+        // the state checks still leave an active `RtAdd` transaction to its
+        // guard instead of reporting `RtConsistent` over it.
+        with_loader_lock(|| {
+            {
+                let mut debug = _r_debug.lock();
+                if matches!(debug.state, RTLDState::RtAdd) {
+                    let removed = debug.remove(self.l_addr);
+                    debug_assert!(removed, "link-map entry was already removed");
+                    return;
+                }
+                debug.state = RTLDState::RtDelete;
+            }
+            notify_debugger();
+
             let mut debug = _r_debug.lock();
             let removed = debug.remove(self.l_addr);
             debug_assert!(removed, "link-map entry was already removed");
+            if matches!(debug.state, RTLDState::RtAdd) {
+                return;
+            }
             debug.state = RTLDState::RtConsistent;
-        }
-        notify_debugger();
+            drop(debug);
+            notify_debugger();
+        });
     }
 }
 
