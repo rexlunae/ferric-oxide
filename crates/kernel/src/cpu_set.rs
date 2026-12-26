@@ -74,6 +74,16 @@ impl LogicalCpuId {
     }
 }
 
+impl ferric_sched_core::wakeup::CpuId for LogicalCpuId {
+    fn index(self) -> usize {
+        self.get() as usize
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::new(index as u32)
+    }
+}
+
 impl core::fmt::Debug for LogicalCpuId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "[logical cpu #{}]", self.0)

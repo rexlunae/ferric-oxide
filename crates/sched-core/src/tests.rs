@@ -1,6 +1,8 @@
 //! Deterministic accounting and competing-task models; no timing assumptions.
 
 use super::*;
+use crate::wakeup::{CpuId, WakeupRoute, drain_remote, forward_wakeups, wakeup_route};
+use std::{cell::RefCell, vec, vec::Vec};
 
 extern crate std;
 
@@ -326,4 +328,239 @@ fn competing_tasks_receive_weighted_service_with_irregular_events() {
             weights
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cpu(u32);
+
+impl CpuId for Cpu {
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self(index as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CpuMode {
+    Running,
+    Idle,
+    Blocked,
+}
+
+struct FakeCpu {
+    mode: CpuMode,
+    remote: Vec<u32>,
+    local: Vec<u32>,
+    run_queue: Vec<u32>,
+    ipis: usize,
+}
+
+struct FakeScheduler {
+    cpus: Vec<FakeCpu>,
+}
+
+impl FakeScheduler {
+    fn new(count: usize) -> Self {
+        Self {
+            cpus: (0..count)
+                .map(|_| FakeCpu {
+                    mode: CpuMode::Running,
+                    remote: Vec::new(),
+                    local: Vec::new(),
+                    run_queue: Vec::new(),
+                    ipis: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn online(&self, cpu: Cpu) -> bool {
+        (cpu.0 as usize) < self.cpus.len()
+    }
+
+    fn route(&self, current: Cpu, target: Option<Cpu>) -> WakeupRoute<Cpu> {
+        wakeup_route(current, target, |cpu| self.online(cpu))
+    }
+
+    /// `context::wakeup_context`: queue locally, or on the target CPU with one IPI.
+    fn wake(&mut self, current: Cpu, target: Option<Cpu>, context: u32) {
+        match self.route(current, target) {
+            WakeupRoute::Local => self.cpus[current.0 as usize].local.push(context),
+            WakeupRoute::Remote { cpu } => {
+                self.cpus[cpu.0 as usize].remote.push(context);
+                self.send_ipi(cpu);
+            }
+        }
+    }
+
+    fn enqueue_remote_without_ipi(
+        &mut self,
+        current: Cpu,
+        target: Cpu,
+        context: u32,
+    ) -> WakeupRoute<Cpu> {
+        let route = self.route(current, Some(target));
+        if let WakeupRoute::Remote { cpu } = route {
+            self.cpus[cpu.0 as usize].remote.push(context);
+        }
+        route
+    }
+
+    fn send_ipi(&mut self, cpu: Cpu) {
+        self.cpus[cpu.0 as usize].ipis += 1;
+    }
+
+    /// The wake-up part of `schedule`: drain cross-CPU wake-ups, then run the local ones.
+    fn schedule(&mut self, cpu: Cpu) {
+        let state = &mut self.cpus[cpu.0 as usize];
+        let FakeCpu {
+            mode,
+            remote,
+            local,
+            run_queue,
+            ..
+        } = state;
+        drain_remote(remote.drain(..), local);
+        run_queue.append(local);
+        *mode = CpuMode::Running;
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ForwardEvent {
+    Enqueue(Cpu, u32),
+    Ipi(Cpu),
+}
+
+#[test]
+fn a_targeted_wakeup_routes_to_the_target_cpu_not_the_waker() {
+    let mut system = FakeScheduler::new(3);
+    system.cpus[1].mode = CpuMode::Idle;
+
+    system.wake(Cpu(0), Some(Cpu(1)), 42);
+
+    // The waker CPU 0 has nothing queued.
+    assert!(system.cpus[0].local.is_empty());
+    assert!(system.cpus[0].remote.is_empty());
+    assert!(system.cpus[0].run_queue.is_empty());
+    assert_eq!(system.cpus[0].ipis, 0);
+
+    // Target CPU 1 owns the wake-up and gets the only IPI.
+    assert_eq!(system.cpus[1].remote, vec![42]);
+    assert!(system.cpus[1].local.is_empty());
+    assert!(system.cpus[1].run_queue.is_empty());
+    assert_eq!(system.cpus[1].ipis, 1);
+    assert!(system.cpus[2].remote.is_empty());
+    assert!(system.cpus[2].local.is_empty());
+    assert_eq!(system.cpus[2].ipis, 0);
+
+    system.schedule(Cpu(0));
+    assert!(system.cpus[0].run_queue.is_empty());
+    assert_eq!(
+        system.cpus[1].remote,
+        vec![42],
+        "CPU 0 must not drain CPU 1's list"
+    );
+
+    system.schedule(Cpu(1));
+    assert!(system.cpus[1].remote.is_empty());
+    assert!(system.cpus[1].local.is_empty());
+    assert_eq!(system.cpus[1].run_queue, vec![42]);
+}
+
+#[test]
+fn missing_current_and_offline_targets_stay_on_the_waking_cpu() {
+    for target in [None, Some(Cpu(0)), Some(Cpu(3))] {
+        let mut system = FakeScheduler::new(2);
+        assert_eq!(system.route(Cpu(0), target), WakeupRoute::Local);
+
+        system.wake(Cpu(0), target, 7);
+
+        assert_eq!(system.cpus[0].local, vec![7]);
+        assert!(system.cpus[0].remote.is_empty());
+        assert_eq!(system.cpus[0].ipis, 0);
+        assert!(system.cpus[1].local.is_empty());
+        assert!(system.cpus[1].remote.is_empty());
+        assert_eq!(system.cpus[1].ipis, 0);
+    }
+}
+
+#[test]
+fn a_wakeup_with_a_suppressed_ipi_drains_at_the_next_idle_or_blocked_schedule() {
+    for mode in [CpuMode::Idle, CpuMode::Blocked] {
+        let mut system = FakeScheduler::new(2);
+        system.cpus[1].mode = mode;
+        system.cpus[1].local.push(5);
+        let route = system.enqueue_remote_without_ipi(Cpu(0), Cpu(1), 99);
+
+        assert_eq!(route, WakeupRoute::Remote { cpu: Cpu(1) });
+        assert_eq!(system.cpus[1].ipis, 0);
+        assert_eq!(system.cpus[1].remote, vec![99]);
+        assert!(system.cpus[1].run_queue.is_empty());
+        assert!(system.cpus[0].local.is_empty());
+        assert!(system.cpus[0].remote.is_empty());
+
+        system.schedule(Cpu(1));
+
+        assert!(system.cpus[1].remote.is_empty());
+        assert!(system.cpus[1].local.is_empty());
+        assert_eq!(system.cpus[1].run_queue, vec![5, 99]);
+        assert_eq!(system.cpus[1].mode, CpuMode::Running);
+    }
+}
+
+#[test]
+fn drain_moves_remote_wakeups_after_existing_local_ones_and_reports_count() {
+    let mut remote = vec![1, 2, 3];
+    let mut local = vec![9];
+    assert_eq!(drain_remote(remote.drain(..), &mut local), 3);
+    assert!(remote.is_empty());
+    assert_eq!(local, vec![9, 1, 2, 3]);
+    assert_eq!(drain_remote(remote.drain(..), &mut local), 0);
+    assert_eq!(local, vec![9, 1, 2, 3]);
+}
+
+#[test]
+fn forwarded_contexts_enqueue_all_then_send_one_ipi_per_target() {
+    let offline = Cpu(9);
+    let forward = [
+        (Cpu(2), 10_u32),
+        (Cpu(1), 11),
+        (offline, 12),
+        (Cpu(2), 13),
+        (Cpu(1), 14),
+    ];
+    let events = RefCell::new(Vec::new());
+
+    let ipis = forward_wakeups::<_, _, 1>(
+        forward,
+        |target, context| {
+            if target == offline {
+                return false;
+            }
+            events
+                .borrow_mut()
+                .push(ForwardEvent::Enqueue(target, context));
+            true
+        },
+        |target| {
+            events.borrow_mut().push(ForwardEvent::Ipi(target));
+        },
+    );
+
+    assert_eq!(ipis, 2);
+    assert_eq!(
+        events.into_inner(),
+        vec![
+            ForwardEvent::Enqueue(Cpu(2), 10),
+            ForwardEvent::Enqueue(Cpu(1), 11),
+            ForwardEvent::Enqueue(Cpu(2), 13),
+            ForwardEvent::Enqueue(Cpu(1), 14),
+            ForwardEvent::Ipi(Cpu(1)),
+            ForwardEvent::Ipi(Cpu(2)),
+        ]
+    );
 }

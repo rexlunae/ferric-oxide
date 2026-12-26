@@ -8,6 +8,10 @@
 //! and Ferric's [scheduler plan](https://github.com/rexlunae/ferric-oxide/issues/187);
 //! it is not an implementation of Fuchsia's scheduling policy.
 //!
+//! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
+//! and schedule drain decisions, so host tests cover them with fake CPUs while
+//! the kernel keeps the locks, IPIs and run queues.
+//!
 //! # Examples
 //!
 //! ```
@@ -27,6 +31,8 @@
 #![no_std]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+
+pub mod wakeup;
 
 use core::{num::NonZeroU64, time::Duration};
 
