@@ -543,8 +543,17 @@ fn schedule(
         prev_context_guard.sched_cpu_time +=
             schedule_time.saturating_sub(prev_context_guard.schedule_time);
     }
+    // The fair-accounting boundary follows the timestamp actually charged for
+    // the outgoing owner and never moves backward: if a live reweight charged
+    // through a later timestamp after this pass sampled `schedule_time`, the
+    // incoming owner starts at that later boundary rather than being charged
+    // for an interval already settled at the old weight. Periodic scheduling
+    // and CPU statistics keep the original `schedule_time`.
+    let fair_boundary = schedule_time
+        .max(prev_context_guard.fair_accounted_at)
+        .max(next_sched_context.fair_accounted_at);
     next_sched_context.schedule_time = schedule_time;
-    next_sched_context.fair_accounted_at = schedule_time;
+    next_sched_context.fair_accounted_at = fair_boundary;
 
     ScheduleResult::Replaced {
         previous: prev_context_guard,
@@ -607,8 +616,10 @@ pub(crate) fn apply_priority(
 
 /// Updates an active (running, unqueued) context's fair state and its owning
 /// run-queue clock. Elapsed owner execution is charged at the old weight before
-/// the deadline is recomputed, and the timestamp is sampled under the run-queue
-/// lock so an intervening observation cannot backdate the change.
+/// the deadline is recomputed, and the monotonic timestamp is sampled under the
+/// run-queue lock so an intervening observation cannot backdate the change.
+/// The accounting timestamp never moves backward, and the clock is settled at
+/// the boundary that was actually charged.
 fn reweight_running(
     context: &mut Context,
     old_priority: usize,
@@ -628,21 +639,22 @@ fn reweight_running(
     };
     let mut run_queue = percpu.switch_internals.run_queue.lock();
     let now = crate::time::monotonic(token);
-    let elapsed = Duration::from_nanos(
-        u64::try_from(now.saturating_sub(context.fair_accounted_at)).unwrap_or(u64::MAX),
-    );
-    let change = reweight::reweight_fair(
-        &mut context.fair,
-        Placement::Running,
+    let Context {
+        fair,
+        fair_accounted_at,
+        ..
+    } = context;
+    let (change, charged_at) = reweight::reweight_owner(
+        fair,
+        fair_accounted_at,
+        now,
         old_priority,
         requested_priority,
-        elapsed,
     );
     if !change.adjusts_clock() {
         return change.outcome;
     }
-    context.fair_accounted_at = now;
-    let total_weight = reweight::settle_clock(&mut run_queue.clock, &change, now);
+    let total_weight = reweight::settle_clock(&mut run_queue.clock, &change, charged_at);
     percpu
         .switch_internals
         .total_weight
@@ -784,12 +796,16 @@ fn select_next_context(
 
     if !is_idle {
         let weight = prev_context_guard.scheduling_weight();
-        let elapsed = Duration::from_nanos(
-            u64::try_from(schedule_time.saturating_sub(prev_context_guard.fair_accounted_at))
-                .unwrap_or(u64::MAX),
-        );
-        prev_context_guard.fair.account(elapsed, weight, reason);
-        prev_context_guard.fair_accounted_at = schedule_time;
+        let Context {
+            fair,
+            fair_accounted_at,
+            ..
+        } = &mut **prev_context_guard;
+        // Clamp the older tick sample to the recorded boundary: a remote
+        // reweight may have already charged the owner through a later
+        // timestamp at the old weight, and that interval must not be charged
+        // again at the new weight or the boundary moved backward.
+        reweight::charge_owner(fair, fair_accounted_at, schedule_time, weight, reason);
     }
 
     if !prev_runnable && !is_idle {

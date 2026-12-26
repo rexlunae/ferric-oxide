@@ -70,11 +70,15 @@ weight before installing the new one, preserving virtual lag. The reweight
 timestamp is sampled inside the owning run-queue critical section, after its
 lock is held, so an intervening clock observation cannot backdate the weight
 change; the running owner's accounting timestamp is tracked separately from
-periodic scheduling and CPU statistics. The owning queue is taken one at a
-time—never while another queue is held—and the context's `cpu_id` is tried
-first, with the other CPUs searched for a queue that still holds the context's
-key after work stealing. The pure clamp, placement, queue-key and reweight
-decisions live in `context/reweight.rs` and are covered by the kernel host
+periodic scheduling and CPU statistics. That accounting boundary is monotonic:
+a scheduling pass whose sampled time predates a live reweight's charge charges
+zero additional service and keeps the later boundary, and the incoming owner
+starts its accounting at the boundary actually charged. The owning queue is
+taken one at a time—never while another queue is held—and the context's
+`cpu_id` is tried first, with the other CPUs searched for a queue that still
+holds the context's key after work stealing. The pure clamp, placement,
+queue-key and reweight decisions live in `context/reweight.rs` and are covered
+by the kernel host
 tests; native fairness and SMP timing remain
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
 

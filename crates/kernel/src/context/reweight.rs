@@ -14,7 +14,10 @@
 //! real service stay unchanged, and the virtual
 //! deadline is recomputed from the new weight and remaining slice. A running
 //! owner first charges its unaccounted execution at the old weight, so service
-//! from before the change is never repriced at the new weight.
+//! from before the change is never repriced at the new weight. Its accounting
+//! timestamp is monotonic: a scheduling pass that sampled time before a
+//! concurrent reweight already charged charges nothing and keeps the later
+//! boundary instead of moving it backward.
 
 #![forbid(unsafe_code)]
 
@@ -173,6 +176,67 @@ pub(crate) fn settle_clock(clock: &mut FairClock, change: &PriorityChange, now: 
     let total_weight = change.adjusted_total_weight(clock.total_weight());
     clock.set_weight(now, total_weight);
     total_weight
+}
+
+/// Clamps `sampled_now` to at least `accounted_at` and returns the resulting
+/// boundary with the elapsed service since the recorded timestamp.
+fn boundary_and_elapsed(accounted_at: u128, sampled_now: u128) -> (u128, Duration) {
+    let boundary = accounted_at.max(sampled_now);
+    let elapsed = Duration::from_nanos(
+        u64::try_from(boundary.saturating_sub(accounted_at)).unwrap_or(u64::MAX),
+    );
+    (boundary, elapsed)
+}
+
+/// Charges a timeslice owner's execution through `sampled_now` at `weight`
+/// and advances `accounted_at` monotonically.
+///
+/// The charged boundary is `max(sampled_now, *accounted_at)`: a concurrent
+/// live reweight that already charged through a later timestamp leaves
+/// `sampled_now` behind that boundary, so this pass charges zero additional
+/// service and keeps the accounting timestamp at the later boundary instead of
+/// moving it backward. Returns the boundary that was charged.
+pub(crate) fn charge_owner(
+    fair: &mut FairState,
+    accounted_at: &mut u128,
+    sampled_now: u128,
+    weight: Weight,
+    reason: ScheduleReason,
+) -> u128 {
+    let (boundary, elapsed) = boundary_and_elapsed(*accounted_at, sampled_now);
+    fair.account(elapsed, weight, reason);
+    *accounted_at = boundary;
+    boundary
+}
+
+/// Reweights a running timeslice owner: charges its unaccounted execution
+/// through `sampled_now` at `old_priority`, applies the new weight, and
+/// advances `accounted_at` monotonically.
+///
+/// Returns the change together with the boundary actually charged, which is
+/// `max(sampled_now, *accounted_at)`. Callers settle the owning run-queue clock
+/// at that boundary so the deadline recomputation and aggregate-weight change
+/// use the timestamp that was actually charged. An unchanged weight charges
+/// nothing and leaves `accounted_at` for the next observation.
+pub(crate) fn reweight_owner(
+    fair: &mut FairState,
+    accounted_at: &mut u128,
+    sampled_now: u128,
+    old_priority: usize,
+    requested_priority: usize,
+) -> (PriorityChange, u128) {
+    let (boundary, elapsed) = boundary_and_elapsed(*accounted_at, sampled_now);
+    let change = reweight_fair(
+        fair,
+        Placement::Running,
+        old_priority,
+        requested_priority,
+        elapsed,
+    );
+    if change.adjusts_clock() {
+        *accounted_at = boundary;
+    }
+    (change, boundary)
 }
 
 #[cfg(test)]
@@ -379,6 +443,87 @@ mod tests {
         assert_eq!(
             clock.time(),
             VirtualTime::new(130_000 + 10_000 * NORMAL_WEIGHT / u128::from(high.get()))
+        );
+    }
+
+    #[test]
+    fn scheduling_pass_after_remote_reweight_charges_nothing_and_keeps_boundary() {
+        let normal = weight_for_priority(20);
+        let high = weight_for_priority(10);
+        // A tick samples at 10 ms; a remote priority write then wins the owner
+        // lock and charges through 12 ms at the old weight; the next poll is at
+        // 20 ms.
+        let t0 = 10_000_000u128;
+        let t1 = 12_000_000u128;
+        let t2 = 20_000_000u128;
+
+        let mut fair = activated(20);
+        let mut accounted_at = 0u128;
+        assert_eq!(
+            charge_owner(
+                &mut fair,
+                &mut accounted_at,
+                t0,
+                normal,
+                ScheduleReason::Preempt
+            ),
+            t0
+        );
+        assert_eq!(accounted_at, t0);
+
+        // The remote write charges the already elapsed interval at the old
+        // weight and records the later boundary, as `reweight_running` does.
+        let (change, boundary) = reweight_owner(&mut fair, &mut accounted_at, t1, 20, 10);
+        assert_eq!(change.outcome, ReweightOutcome::Changed);
+        assert_eq!(boundary, t1);
+        assert_eq!(accounted_at, t1);
+        assert_eq!(fair.runtime(), VirtualTime::new(t1));
+        assert_eq!(
+            fair.remaining(),
+            BASE_SLICE - Duration::from_nanos(t1 as u64)
+        );
+
+        // The scheduling pass now runs with the older tick sample. The
+        // interval through t1 was already charged, so it charges zero more and
+        // must not lower the accounting timestamp back to t0.
+        let runtime_after_reweight = fair.runtime();
+        let remaining_after_reweight = fair.remaining();
+        assert_eq!(
+            charge_owner(
+                &mut fair,
+                &mut accounted_at,
+                t0,
+                high,
+                ScheduleReason::Preempt
+            ),
+            t1
+        );
+        assert_eq!(accounted_at, t1);
+        assert_eq!(fair.runtime(), runtime_after_reweight);
+        assert_eq!(fair.remaining(), remaining_after_reweight);
+
+        // The next poll at t2 charges only (t2 - t1) at the new weight. Moving
+        // the boundary back to t0 would instead charge the already-settled
+        // 10..12 ms interval again at the new weight.
+        assert_eq!(
+            charge_owner(
+                &mut fair,
+                &mut accounted_at,
+                t2,
+                high,
+                ScheduleReason::Preempt
+            ),
+            t2
+        );
+        assert_eq!(accounted_at, t2);
+        let new_weight_runtime = (t2 - t1) * NORMAL_WEIGHT / u128::from(high.get());
+        assert_eq!(
+            fair.runtime(),
+            VirtualTime::new(runtime_after_reweight.get() + new_weight_runtime)
+        );
+        assert_eq!(
+            fair.remaining(),
+            remaining_after_reweight - Duration::from_nanos((t2 - t1) as u64)
         );
     }
 
