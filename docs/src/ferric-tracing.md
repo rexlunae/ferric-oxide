@@ -895,13 +895,14 @@ rather than leaving the filter out.
 A reader can map a CPU's ring instead of reading it, and read records in place
 without a system call per batch:
 
-- `mmap` of a `cpu/<n>` descriptor must ask for `abi::CPU_MAP_BYTES` from
-  offset 0 with `PROT_READ` and `MAP_SHARED`. The kernel refuses `PROT_WRITE`
-  (`EACCES`), a mapping without `PROT_READ`, a partial or a private mapping
-  (`EINVAL`) and a fixed address (`EOPNOTSUPP`). `mprotect` cannot make the
-  mapping writable later. A [host-visible ring](#host-visible-rings) cannot be
-  mapped (`EINVAL`), because its pages are not frames a mapping can hold; it is
-  read instead (`ferric-trace capture --via auto` does that by itself).
+- `mmap` of a `cpu/<n>` descriptor asks for the whole ring from offset 0 with
+  `PROT_READ` and `MAP_SHARED`: `abi::CPU_MAP_BYTES` for an ordinary ring, or
+  the host ring's size (`HostRingsLine::ring_bytes`) for a
+  [host-visible ring](#host-visible-rings). The kernel refuses
+  `PROT_WRITE` (`EACCES`), a mapping without `PROT_READ`, a partial or a
+  private mapping (`EINVAL`) and a fixed address (`EOPNOTSUPP`). `mprotect`
+  cannot make the mapping writable later. A host ring is mapped as one
+  borrowed physical grant of its pages in the reserved host-ring region.
 - `ferric_trace::ring::View` checks the header and copies whole records from
   the mapping. Each copy reports its end position.
 - Writing `commit <end>` to the descriptor lets the kernel reuse the words up
@@ -1265,17 +1266,24 @@ still sees everything they consume. A host observer never relies on `tail`.
 When it falls more than a ring behind, it resumes at the ring's `oldest`
 word, which only the kernel moves, so a guest reader's drain cannot hide
 records from it. Each reader therefore gets every record the kernel did not
-overwrite before that reader read it. Mapping host rings fails with `EINVAL`,
-because the region's pages are not frames a mapping can hold
-([#378](https://github.com/rexlunae/ferric-oxide/issues/378)), so
-`ferric-trace capture --via map` does not work on them. `--via auto` and
-`--via read` do. Guest tests decide from `kernel.trace/host`, not from the
-boot environment. When the file holds a line, `ferric-trace-test` first runs
-`trace-host-read`, which checks that a read of CPU 0's ring returns records
-and that `commit` is accepted. It then runs its other steps but skips the
-three that map the rings: `trace-mmap`, `trace-mapping` and `trace-clock`.
-The smoke script skips `trace-capture`, which captures through the mappings,
-when `ferric-trace-test host-rings` exits 0.
+overwrite before that reader read it. In-guest readers can also map a host
+ring: `kernel.trace/cpu/<n>` maps it read-only as one borrowed physical grant
+of the reserved pages, at the whole size `HostRingsLine::ring_bytes` gives
+from `kernel.trace/host` (ordinary rings map `CPU_MAP_BYTES`). It has the same
+capability gating and read-only, shared, whole-ring restrictions as any other
+ring mapping, and `commit` works the same way. A host-ring mapping installs
+every page eagerly: if a page table on the run cannot be allocated, it rolls
+back the pages and page tables it linked and fails with `ENOMEM`, so
+`ferric-trace capture --via auto` reads the ring instead of faulting on an
+unmapped page. So `ferric-trace capture --via map` works on host rings, as
+do `--via auto` and `--via read`. Guest
+tests decide from `kernel.trace/host`, not from the boot environment. When
+the file holds a line, `ferric-trace-test` first runs `trace-host-read`, which
+checks that a read of CPU 0's ring returns records and that `commit` is
+accepted. It then runs its other steps too, including the three that map the
+rings (`trace-mmap`, `trace-mapping` and `trace-clock`), using the host ring
+size. The smoke script's `trace-capture` step maps them through
+`ferric-trace capture --via map`.
 
 ### Following from the host
 
@@ -1826,12 +1834,10 @@ native clock calibration or the Phase S adoption criteria.
   handle, and `e1000d` acknowledges only received packets. It runs before `pcid-spawner` starts
   the next driver, so the rings it drains are not yet anyone else's. The smoke script then runs
   `ferric-trace capture --via map` (through the mapping, which fails if a
-  ring does not map) and `ferric-trace text` on the result, and prints
-  `FERRIC_TEST_PASS trace-capture` if both succeed. With
-  [host-visible rings](#host-visible-rings), which cannot be mapped yet, it
-  prints `FERRIC_TEST_SKIP trace-capture` (it asks
-  `ferric-trace-test host-rings`). When `/scheme` lists no
-  `kernel.trace` it prints `FERRIC_TEST_SKIP trace-capture` instead, as on the
+  ring does not map, host rings included) and `ferric-trace text` on the
+  result, and prints `FERRIC_TEST_PASS trace-capture` if both succeed. When
+  `/scheme` lists no `kernel.trace` it prints
+  `FERRIC_TEST_SKIP trace-capture` instead, as on the
   `trace-overhead` job's baseline image, which requires that skip.
 - **Overhead.** `ferric-trace-bench` and the `trace-overhead` job (see
   [Overhead budget](#overhead-budget)).
@@ -2120,8 +2126,8 @@ is refused the file.
   itself (the timer, IPIs).
 - Live viewing on the target and Perfetto's protobuf format. A host can watch
   a virtual machine live ([Host-visible rings](#host-visible-rings)).
-- In-guest mapping of host-visible rings, and a ring size for the ordinary
-  rings set at boot.
+- A ring size for the ordinary rings set at boot (host-visible rings have
+  their `FERRIC_TRACE_HOST` size).
 - Architectures other than x86_64.
 - A `ferric-trace` option to work through a capability descriptor it was
   given; the tool opens the scheme by path, as root.

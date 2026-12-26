@@ -504,10 +504,10 @@ catalog defaults plus `kernel.trace_mode = true` and
   gives them; trace mode now sets it by default, #389) and
   `--trace-ring-kib 16384`: 74 passed, 34 skipped, 0 failed.
   The guest's own trace tests drained the host rings while `follow` captured
-  them from the host with nothing lost. Only the steps that map the rings in
-  the guest (`trace-mmap`, `trace-mapping`, `trace-clock`, `trace-capture`)
-  skip, because host rings cannot be mapped
-  ([#378](https://github.com/rexlunae/ferric-oxide/issues/378)).
+  them from the host with nothing lost. The steps that map the rings in the
+  guest (`trace-mmap`, `trace-mapping`, `trace-clock`, `trace-capture`) map
+  host rings at the whole ring size from `kernel.trace/host`; they were skipped
+  in that earlier run, before host-ring mapping existed.
 
 These parts have not run against a real guest yet: `--input usb`, the
 `vtd`/`amdvi` IOMMU options, and `report --a/--b` on runs of different images.

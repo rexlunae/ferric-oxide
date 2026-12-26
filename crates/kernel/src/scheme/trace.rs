@@ -18,11 +18,13 @@
 //!   is reading that CPU. Records are consumed only once the copy to the caller succeeded.
 //!   Host-visible rings (`trace_host`) are read and committed here like any other: what a
 //!   reader in the guest consumes stays visible to the host, which follows the producer's
-//!   `oldest` position, not `tail` (`ferric_trace::ring::Observer`). They cannot be mapped
-//!   (`EINVAL`): the region's pages are not frames a grant can hold.
-//!   `mmap` of the descriptor (`PROT_READ`, `MAP_SHARED`, the whole `CPU_MAP_BYTES` from offset
-//!   0) maps the ring itself read-only, header page and data; writing `commit <end>` then
-//!   consumes it up to `end`, under the same one-reader lock as a read.
+//!   `oldest` position, not `tail` (`ferric_trace::ring::Observer`). They can also be mapped
+//!   read-only: the scheme borrows their pages from the reserved host-ring region as a
+//!   physical grant.
+//!   `mmap` of the descriptor (`PROT_READ`, `MAP_SHARED`, the whole ring from offset 0) maps
+//!   the ring itself read-only, header page and data: `CPU_MAP_BYTES` for an ordinary ring,
+//!   or the host ring's size (`HostRingsLine::ring_bytes`) for a host-visible one. Writing
+//!   `commit <end>` then consumes it up to `end`, under the same one-reader lock as a read.
 //!
 //! - `crash` (`kernel.trace_crash`): the crash dump the previous boot's panic left
 //!   (`trace::crash`), read from any offset; it exists only when there is one. With
@@ -81,6 +83,8 @@ use syscall::{
     flag::MapFlags,
 };
 
+#[cfg(feature = "trace_host")]
+use super::shared_frames::map_physical_frames;
 use super::{shared_frames::map_frames, CallerCtx, KernelScheme, OpenResult, StrOrBytes};
 use crate::{
     context::{file::InternalFlags, memory::AddrSpaceWrapper},
@@ -543,22 +547,33 @@ impl KernelScheme for TraceScheme {
         {
             return Err(Error::new(EACCES));
         }
+        let expected_bytes = {
+            #[cfg(feature = "trace_host")]
+            {
+                trace::host::ring(cpu.get() as usize).map_or(CPU_MAP_BYTES, |host| host.bytes())
+            }
+            #[cfg(not(feature = "trace_host"))]
+            {
+                CPU_MAP_BYTES
+            }
+        };
         if !map
             .flags
             .contains(MapFlags::PROT_READ | MapFlags::MAP_SHARED)
             || map.offset != 0
-            || map.size != CPU_MAP_BYTES
+            || map.size != expected_bytes
         {
             return Err(Error::new(EINVAL));
         }
         trace::init_rings();
         let ring = trace::ring(cpu).ok_or(Error::new(EINVAL))?;
-        map_frames(
-            addr_space,
-            ring.words().frames(),
-            MapFlags::PROT_READ,
-            token,
-        )
+        let pages = ring.words();
+        debug_assert_eq!(map.size, pages.map_bytes());
+        #[cfg(feature = "trace_host")]
+        if let Some((phys, count)) = pages.reserved() {
+            return map_physical_frames(addr_space, phys, count, MapFlags::PROT_READ, token);
+        }
+        map_frames(addr_space, pages.frames(), MapFlags::PROT_READ, token)
     }
 
     fn kfpath(&self, id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {

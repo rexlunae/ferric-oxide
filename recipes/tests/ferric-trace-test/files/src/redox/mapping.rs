@@ -68,7 +68,7 @@ pub(super) fn ordered<'a, const N: usize>(
 }
 
 /// Runs the mapping requests and checks their system-call results after cleanup.
-fn operations(addr: usize, ring_addr: usize) -> Result<(), Failure> {
+fn operations(addr: usize, ring_addr: usize, map_bytes: usize) -> Result<(), Failure> {
     let step = "trace-mapping";
     let rw = MapFlags::PROT_READ | MapFlags::PROT_WRITE;
     let fixed = Map {
@@ -91,8 +91,7 @@ fn operations(addr: usize, ring_addr: usize) -> Result<(), Failure> {
     // SAFETY: restores the original permissions on the same private allocation, still unused.
     let restored = unsafe { syscall::mprotect(addr, PAGES * PAGE, rw) };
     // SAFETY: the live ring mapping has no mutable references, and the kernel must refuse widening.
-    let refused_protect =
-        unsafe { syscall::mprotect(ring_addr, ferric_trace::abi::CPU_MAP_BYTES, rw) };
+    let refused_protect = unsafe { syscall::mprotect(ring_addr, map_bytes, rw) };
     let invalid = Map {
         address: addr + 1,
         ..fixed
@@ -121,7 +120,12 @@ fn operations(addr: usize, ring_addr: usize) -> Result<(), Failure> {
 }
 
 /// Verifies exact results, shared space identity, timestamps and early-validation exclusion.
-fn verify(trace: &[Vec<Entry>], addr: usize, ring_addr: usize) -> Result<(), Failure> {
+fn verify(
+    trace: &[Vec<Entry>],
+    addr: usize,
+    ring_addr: usize,
+    map_bytes: usize,
+) -> Result<(), Failure> {
     let step = "trace-mapping";
     let rw = MapFlags::PROT_READ | MapFlags::PROT_WRITE;
     let created = trace
@@ -183,7 +187,7 @@ fn verify(trace: &[Vec<Entry>], addr: usize, ring_addr: usize) -> Result<(), Fai
             [
                 space,
                 ring_addr as u64,
-                (ferric_trace::abi::CPU_MAP_BYTES / PAGE) as u64,
+                (map_bytes / PAGE) as u64,
                 rw.bits() as u64,
                 errno_result(EACCES),
             ],
@@ -228,7 +232,7 @@ fn disabled(cpus: &[u32]) -> Result<(), Failure> {
 ///
 /// # Errors
 /// Returns a failed system call, control operation or record assertion.
-pub(super) fn check_mapping(cpus: &[u32]) -> Result<(), Failure> {
+pub(super) fn check_mapping(cpus: &[u32], map_bytes: usize) -> Result<(), Failure> {
     let step = "trace-mapping";
     for event in [&MM_MAP, &MM_PROTECT, &MM_UNMAP] {
         if !has_event(step, event)? {
@@ -236,7 +240,7 @@ pub(super) fn check_mapping(cpus: &[u32]) -> Result<(), Failure> {
         }
     }
     // Map the read-only rings before enabling the events, so their setup stays outside the capture.
-    let rings = map_cpus(step, cpus)?;
+    let rings = map_cpus(step, cpus, map_bytes)?;
     let ring_addr = rings
         .first()
         .ok_or_else(|| check(step, "no CPU ring"))?
@@ -254,11 +258,11 @@ pub(super) fn check_mapping(cpus: &[u32]) -> Result<(), Failure> {
         .write_all(b"enable mm.map mm.protect mm.unmap")
         .map_err(io_failure(step, &control_path))?;
     let addr = anonymous(step, PAGES)?;
-    operations(addr, ring_addr)?;
+    operations(addr, ring_addr, map_bytes)?;
     control
         .write_all(b"disable mm.map mm.protect mm.unmap")
         .map_err(io_failure(step, &control_path))?;
-    verify(&drain(step, cpus)?, addr, ring_addr)?;
+    verify(&drain(step, cpus)?, addr, ring_addr, map_bytes)?;
     disabled(cpus)?;
     println!(
         "FERRIC_TEST_PASS trace-mapping (space identity across contexts, map/protect/unmap results, refusals, validation and disable)"

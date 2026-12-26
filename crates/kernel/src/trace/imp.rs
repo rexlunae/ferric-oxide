@@ -2,9 +2,10 @@
 //! on and off, the per-CPU rings and writing records.
 //!
 //! Each CPU's ring is in the shared layout of `ferric_trace::ring` (a header page, then the
-//! data pages), in frames the kernel allocates once and keeps, so `kernel.trace` can map them
-//! read-only into a reader, or, with host rings (`kernel.trace_host`, the `host` module), in
-//! the region a host reads. The kernel is the only writer of those words: the ring's size
+//! data pages), in frames the kernel allocates once and keeps, or, with host rings
+//! (`kernel.trace_host`, the `host` module), in the region a host reads. `kernel.trace` maps
+//! either kind read-only into a reader: owned frames as one shared grant, reserved pages as
+//! one borrowed physical grant. The kernel is the only writer of those words: the ring's size
 //! lives in the `Ring` itself, and the counters it reads back from the header are ones it
 //! stored, masked to the data before use. A reader that hands back a position goes through
 //! `Ring::commit_to`, which takes only a record boundary between `tail` and `head`.
@@ -34,6 +35,8 @@ use ferric_trace::{
 use spin::{Mutex, Once};
 
 pub use crate::arch::static_key::{interrupts_enabled, is_on, key as enabled, Mode};
+#[cfg(feature = "trace_host")]
+use crate::memory::Frame;
 use crate::{
     arch::static_key,
     cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
@@ -209,11 +212,14 @@ const RING_PAGES: usize = (SHARED_HEADER_WORDS + CPU_RING_WORDS) / WORDS_PER_PAG
 const _: () = assert!(SHARED_HEADER_WORDS.is_multiple_of(WORDS_PER_PAGE));
 const _: () = assert!(CPU_RING_WORDS.is_multiple_of(WORDS_PER_PAGE));
 
-/// A CPU ring's memory: zeroed frames allocated once and kept for the kernel's life, reached
-/// through the linear map one page at a time.
+/// A CPU ring's memory: zeroed frames allocated once and kept for the kernel's life, or pages
+/// reserved from the host ring region, reached through the linear map one page at a time.
 pub struct FramePages {
-    /// The frames, for mapping into a reader.
+    /// The frames of a ring allocated from the frame allocator, for mapping into a reader.
     frames: &'static [RaiiFrame],
+    /// The physical pages of a host ring, for mapping into a reader as a physical grant.
+    #[cfg(feature = "trace_host")]
+    reserved: Option<(Frame, usize)>,
     /// Each frame's words, looked up once so a push does not redo it.
     pages: Box<[&'static [AtomicU64; WORDS_PER_PAGE]]>,
 }
@@ -245,23 +251,42 @@ impl FramePages {
         // A ring lives as long as the kernel, so its frames are never freed.
         let frames: &'static [RaiiFrame] = Box::leak(frames.into_boxed_slice());
         let pages = frames.iter().map(RaiiFrame::words).collect();
-        Ok(Self { frames, pages })
+        Ok(Self {
+            frames,
+            #[cfg(feature = "trace_host")]
+            reserved: None,
+            pages,
+        })
     }
 
-    /// A ring's pages in the host ring region: `words`, a whole number of pages. They are
-    /// not frames a grant can hold, so it has no frames to map.
+    /// A ring's pages in the host ring region: `words`, a whole number of pages, and the
+    /// physical page run `phys` that holds them. They are not frames a grant can hold, so it
+    /// has no owned frames; the trace scheme maps the physical run as a borrowed grant.
     #[cfg(feature = "trace_host")]
-    fn region(words: &'static [AtomicU64]) -> Self {
+    fn region(words: &'static [AtomicU64], phys: Frame, count: usize) -> Self {
         let (pages, _) = words.as_chunks::<WORDS_PER_PAGE>();
+        debug_assert_eq!(pages.len(), count);
         Self {
             frames: &[],
+            reserved: Some((phys, count)),
             pages: pages.iter().collect(),
         }
     }
 
-    /// The frames, header first; none for a host ring, which cannot be mapped into a reader.
+    /// The frames, header first; none for a host ring, whose pages are mapped from the region.
     pub fn frames(&self) -> &'static [RaiiFrame] {
         self.frames
+    }
+
+    /// The physical page run of a host ring, if this ring is one.
+    #[cfg(feature = "trace_host")]
+    pub fn reserved(&self) -> Option<(Frame, usize)> {
+        self.reserved
+    }
+
+    /// The bytes this ring occupies, page aligned: what a reader maps for it.
+    pub fn map_bytes(&self) -> usize {
+        self.pages.len().saturating_mul(PAGE_SIZE)
     }
 }
 
@@ -319,8 +344,8 @@ fn make_rings(count: usize) {
     for (cpu, ring) in RINGS.iter().enumerate().take(count) {
         let made = ring.try_call_once(|| {
             #[cfg(feature = "trace_host")]
-            if let Some(words) = super::host::ring_words(cpu) {
-                return host_ring(words);
+            if let Some(host) = super::host::ring(cpu) {
+                return host_ring(host);
             }
             frame_ring()
         });
@@ -339,11 +364,11 @@ fn frame_ring() -> Result<CpuRing, RingInitError> {
         .map_err(RingInitError::Layout)
 }
 
-/// A new ring in `words` of the host ring region, which overwrites its oldest records when
+/// A new ring in the pages of the host ring region, which overwrites its oldest records when
 /// full: a host reader never consumes, so the ring must not wait for one.
 #[cfg(feature = "trace_host")]
-fn host_ring(words: &'static [AtomicU64]) -> Result<CpuRing, RingInitError> {
-    Ring::shared(FramePages::region(words))
+fn host_ring(host: super::host::HostRing) -> Result<CpuRing, RingInitError> {
+    Ring::shared(FramePages::region(host.words(), host.phys(), host.pages()))
         .map(|ring| ring.when_full(WhenFull::OverwriteOldest))
         .map_err(RingInitError::Layout)
 }

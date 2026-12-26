@@ -30,6 +30,7 @@ use rmm::{BumpAllocator, FrameAllocator, FrameCount, FrameUsage, MemoryArea};
 mod fault_outcome;
 mod kernel_mapper;
 pub mod page;
+pub(crate) mod physmap_run;
 pub mod tlb;
 pub use page::*;
 

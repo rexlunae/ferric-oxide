@@ -773,6 +773,13 @@ impl HostRingsLine {
         }
     }
 
+    /// The bytes each host ring spans, its header page included, or `None` when `kib` is
+    /// not a ring size the kernel accepts. This is the whole-ring mapping size a reader asks
+    /// for when it maps `kernel.trace/cpu/<n>` on a host-ring boot.
+    pub fn ring_bytes(&self) -> Option<usize> {
+        RingSize::from_kib(self.kib).ok().map(RingSize::ring_bytes)
+    }
+
     /// Parses a line, with or without its `\n`.
     ///
     /// # Errors
@@ -1054,6 +1061,17 @@ mod tests {
         assert_eq!(text, "phys 0x1234000 cpus 3 kib 64\n");
         assert_eq!(HostRingsLine::parse(&text), Ok(line));
         assert_eq!(HostRingsLine::parse(text.trim_end()), Ok(line));
+        assert_eq!(line.ring_bytes(), Some(RING_HEADER_BYTES + 64 * 1024));
+        assert_eq!(
+            HostRingsLine {
+                phys: 0x1000,
+                cpus: 1,
+                kib: 3,
+            }
+            .ring_bytes(),
+            None,
+            "not a power of two KiB"
+        );
         let max = HostRingsLine {
             phys: u64::MAX,
             cpus: u32::MAX,

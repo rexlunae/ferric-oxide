@@ -20,15 +20,16 @@
 //!
 //! # Mapping a CPU's ring
 //!
-//! Instead of reading, a reader can `mmap` a `cpu/<n>` descriptor: [`CPU_MAP_BYTES`] from
-//! offset 0, `PROT_READ` and `MAP_SHARED` only (the kernel refuses `PROT_WRITE`,
-//! `MAP_PRIVATE` and fixed addresses). The mapping is the CPU's ring in the
+//! Instead of reading, a reader can `mmap` a `cpu/<n>` descriptor from offset 0 with
+//! `PROT_READ` and `MAP_SHARED` only (the kernel refuses `PROT_WRITE`, `MAP_PRIVATE` and
+//! fixed addresses). The request must cover the whole ring: [`CPU_MAP_BYTES`] for an ordinary
+//! ring, or the host ring's size ([`HostRingsLine::ring_bytes`](crate::host::HostRingsLine::ring_bytes))
+//! for a ring of a [host-visible region](crate::host). The mapping is the CPU's ring in the
 //! [shared layout](crate::ring#storage), which a [`View`](crate::ring::View) reads in place,
 //! without a system call per batch. To let the kernel reuse what it has read, the reader
 //! writes `commit <end>` to the descriptor, `end` being the [`Peek::end`] of its last copy;
 //! the kernel accepts only the end of a record between its own `tail` and `head`, and returns
-//! `EINVAL` otherwise and `EAGAIN` while another reader of that CPU is reading. A ring in the
-//! host-visible region ([`host`](crate::host)) cannot be mapped (`EINVAL`); read it instead.
+//! `EINVAL` otherwise and `EAGAIN` while another reader of that CPU is reading.
 //!
 //! The kernel stays the only writer of the mapped words, and it never takes a value from them
 //! that it did not store itself: the ring's size and its counters are kept in the kernel, so

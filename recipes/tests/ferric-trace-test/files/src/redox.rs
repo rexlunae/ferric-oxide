@@ -515,19 +515,21 @@ struct CpuMap {
 
 impl CpuMap {
     /// Opens and maps a CPU without repeating the separate mapping-permission probes.
-    fn open(step: &'static str, cpu: u32) -> Result<Self, Failure> {
+    fn open(step: &'static str, cpu: u32, map_bytes: usize) -> Result<Self, Failure> {
         let path = path(&format!("{}/{cpu}", abi::CPU_DIR));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .map_err(io_failure(step, &path))?;
-        let map = Mapping::ring(file.as_raw_fd() as usize).map_err(|source| Failure {
-            step,
-            why: Why::Call {
-                call: "mmap of a ring",
-                result: Err(source),
-            },
+        let map = Mapping::ring_sized(file.as_raw_fd() as usize, map_bytes).map_err(|source| {
+            Failure {
+                step,
+                why: Why::Call {
+                    call: "mmap of a ring",
+                    result: Err(source),
+                },
+            }
         })?;
         Ok(Self { cpu, file, map })
     }
@@ -550,35 +552,35 @@ impl CpuMap {
 
 /// Opens and maps every CPU's ring, checking that only a read-only shared mapping of the
 /// whole ring is allowed and that it cannot be made writable.
-fn map_cpus(step: &'static str, cpus: &[u32]) -> Result<Vec<CpuMap>, Failure> {
+fn map_cpus(step: &'static str, cpus: &[u32], map_bytes: usize) -> Result<Vec<CpuMap>, Failure> {
     let read_shared = MapFlags::PROT_READ | MapFlags::MAP_SHARED;
     cpus.iter()
         .map(|&cpu| {
-            let ring = CpuMap::open(step, cpu)?;
+            let ring = CpuMap::open(step, cpu, map_bytes)?;
             let fd = ring.fd();
             let refused = |flags, size| Mapping::probe(fd, size, flags).map(|()| 0);
             expect_errno(
                 step,
                 "writable mmap of a ring",
-                refused(read_shared | MapFlags::PROT_WRITE, CPU_MAP_BYTES),
+                refused(read_shared | MapFlags::PROT_WRITE, map_bytes),
                 EACCES,
             )?;
             expect_errno(
                 step,
                 "mmap of part of a ring",
-                refused(read_shared, CPU_MAP_BYTES / 2),
+                refused(read_shared, map_bytes / 2),
                 EINVAL,
             )?;
             expect_errno(
                 step,
                 "mmap of a ring without PROT_READ",
-                refused(MapFlags::MAP_SHARED, CPU_MAP_BYTES),
+                refused(MapFlags::MAP_SHARED, map_bytes),
                 EINVAL,
             )?;
             expect_errno(
                 step,
                 "private mmap of a ring",
-                refused(MapFlags::PROT_READ | MapFlags::MAP_PRIVATE, CPU_MAP_BYTES),
+                refused(MapFlags::PROT_READ | MapFlags::MAP_PRIVATE, map_bytes),
                 EINVAL,
             )?;
             // SAFETY: changes only the protection of the mapping made above, which nothing
@@ -586,7 +588,7 @@ fn map_cpus(step: &'static str, cpus: &[u32]) -> Result<Vec<CpuMap>, Failure> {
             let result = unsafe {
                 syscall::mprotect(
                     ring.map.addr(),
-                    CPU_MAP_BYTES,
+                    map_bytes,
                     MapFlags::PROT_READ | MapFlags::PROT_WRITE,
                 )
             };
@@ -629,9 +631,9 @@ fn read_mapped(step: &'static str, ring: &CpuMap) -> Result<(Vec<Entry>, u64, u6
 /// `trace-mmap`: maps every CPU's ring, makes the marker calls again, finds them by reading
 /// the mappings, and consumes what it read with `commit`, which takes only a record boundary
 /// the kernel published.
-fn check_mmap(cpus: &[u32]) -> Result<(), Failure> {
+fn check_mmap(cpus: &[u32], map_bytes: usize) -> Result<(), Failure> {
     let step = "trace-mmap";
-    let rings = map_cpus(step, cpus)?;
+    let rings = map_cpus(step, cpus, map_bytes)?;
     drain(step, cpus)?;
     command(step, "enable syscall")?;
     let marks = mark(step)?;
@@ -823,19 +825,19 @@ fn check_fault(cpus: &[u32]) -> Result<(), Failure> {
 /// Whether the kernel has host-visible rings, from its `host` file: empty without them, else
 /// one [`HostRingsLine`]. The boot environment's `FERRIC_TRACE_HOST` is only a request, which
 /// the kernel can refuse. A kernel without the file (from before it) has none.
-fn host_rings() -> Result<bool, Failure> {
+fn host_rings() -> Result<Option<HostRingsLine>, Failure> {
     const STEP: &str = "trace-host";
     let path = path(abi::HOST_PATH);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(io_failure(STEP, &path)(err)),
     };
     if text.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     HostRingsLine::parse(&text)
-        .map(|_| true)
+        .map(Some)
         .map_err(|source| Failure {
             step: STEP,
             why: Why::Line {
@@ -844,6 +846,16 @@ fn host_rings() -> Result<bool, Failure> {
                 source,
             },
         })
+}
+
+/// The whole-ring mapping size of the host rings `line` describes.
+fn host_ring_map_bytes(line: &HostRingsLine) -> Result<usize, Failure> {
+    line.ring_bytes().ok_or_else(|| {
+        check(
+            "trace-host",
+            format!("host ring size {} KiB is not a valid ring size", line.kib),
+        )
+    })
 }
 
 /// `trace-host-read`: CPU 0's host ring drains in the guest as any ring does: a read
@@ -880,36 +892,9 @@ fn host_rings_read() -> Result<(), Failure> {
     Ok(())
 }
 
-/// The reason the steps that map the rings give for skipping on host-ring boots.
-const HOST_RINGS_UNMAPPABLE: &str = "host-visible rings cannot be mapped (#378)";
-
-/// Runs `check`, a step named `step` that maps the rings, when `rings` can be mapped, and
-/// skips it otherwise.
-fn mapping_step(
-    rings: Rings,
-    step: &str,
-    check: impl FnOnce() -> Result<(), Failure>,
-) -> Result<(), Failure> {
-    match rings {
-        Rings::Mappable => check(),
-        Rings::Host => {
-            println!("FERRIC_TEST_SKIP {step}: {HOST_RINGS_UNMAPPABLE}");
-            Ok(())
-        }
-    }
-}
-
-/// What kind of rings the kernel has, for the steps that map them.
-#[derive(Clone, Copy)]
-enum Rings {
-    /// Rings in frames of their own, which `mmap` of `cpu/<n>` maps.
-    Mappable,
-    /// Host-visible rings (`kernel.trace/host`), which cannot be mapped yet.
-    Host,
-}
-
-/// The steps; returns the first failure.
-fn run(rings: Rings) -> Result<(), Failure> {
+/// The steps; `map_bytes` is the size of a whole ring mapping, [`CPU_MAP_BYTES`] for ordinary
+/// rings and the host rings' size for a host-ring boot. Returns the first failure.
+fn run(map_bytes: usize) -> Result<(), Failure> {
     check_initfs()?;
     let list = listing("trace-boot")?;
     if !is_on("trace-boot", &list, &SCHED_SWITCH)? {
@@ -1030,20 +1015,17 @@ fn run(rings: Rings) -> Result<(), Failure> {
     }
     println!("FERRIC_TEST_PASS trace-disable");
 
-    mapping_step(rings, "trace-mmap", || {
-        check_mmap(&cpus)?;
-        println!("FERRIC_TEST_PASS trace-mmap");
-        Ok(())
-    })?;
+    check_mmap(&cpus, map_bytes)?;
+    println!("FERRIC_TEST_PASS trace-mmap");
 
     check_fault(&cpus)?;
-    mapping_step(rings, "trace-mapping", || mapping::check_mapping(&cpus))?;
+    mapping::check_mapping(&cpus, map_bytes)?;
     journal::check_journal(&cpus)?;
     futex::check_futex(&cpus)?;
     lifecycle::check_lifecycle(&cpus)?;
     proc::check_proc(&cpus)?;
     check_filter(&cpus)?;
-    mapping_step(rings, "trace-clock", || clock::check(&cpus))?;
+    clock::check(&cpus, map_bytes)?;
     cap::check_cap()
 }
 
@@ -1183,20 +1165,24 @@ pub fn main() -> ExitCode {
 }
 
 /// The steps without a mode argument: [`run`], after `trace-host-read` when the kernel has
-/// host-visible rings, which skips the steps that map them.
+/// host-visible rings, whose rings are mapped at the size the `host` file gives.
 fn default_steps() -> Result<(), Failure> {
-    if !host_rings()? {
-        return run(Rings::Mappable);
-    }
-    host_rings_read()?;
-    run(Rings::Host)
+    let map_bytes = match host_rings()? {
+        Some(line) => {
+            host_rings_read()?;
+            host_ring_map_bytes(&line)?
+        }
+        None => CPU_MAP_BYTES,
+    };
+    run(map_bytes)
 }
 
 /// `ferric-trace-test host-rings`: exits 0 when the kernel reports host-visible rings in
 /// `kernel.trace/host`, and 1 otherwise (no `kernel.trace` scheme, an empty file, or one
 /// that cannot be read or parsed), printing nothing, for scripts.
 fn host_rings_status() -> ExitCode {
-    let host = matches!(has_scheme(abi::SCHEME_NAME), Ok(true)) && matches!(host_rings(), Ok(true));
+    let host =
+        matches!(has_scheme(abi::SCHEME_NAME), Ok(true)) && matches!(host_rings(), Ok(Some(_)));
     if host {
         ExitCode::SUCCESS
     } else {

@@ -10,6 +10,7 @@ use syscall::{Error, Map, MapFlags};
 #[derive(Debug)]
 pub struct Mapping {
     addr: usize,
+    bytes: usize,
 }
 
 /// Maps `size` bytes of `fd` from offset 0 with `flags`, at an address the kernel picks.
@@ -33,20 +34,31 @@ fn unmap(addr: usize, size: usize) {
 }
 
 impl Mapping {
-    /// Maps the ring behind `fd`, an open `cpu/<n>` descriptor of the `kernel.trace` scheme:
-    /// [`CPU_MAP_BYTES`] from offset 0, `PROT_READ | MAP_SHARED`.
+    /// Maps an ordinary ring behind `fd`, an open `cpu/<n>` descriptor of the `kernel.trace`
+    /// scheme: [`CPU_MAP_BYTES`] from offset 0, `PROT_READ | MAP_SHARED`.
     ///
     /// # Errors
     ///
     /// The kernel's error: `EOPNOTSUPP` or `ENODEV` from a kernel or file that cannot be
     /// mapped (kernels before T3a), `EBADF` for a bad descriptor.
     pub fn ring(fd: usize) -> Result<Self, Error> {
-        let addr = map(
-            fd,
-            CPU_MAP_BYTES,
-            MapFlags::PROT_READ | MapFlags::MAP_SHARED,
-        )?;
-        Ok(Self { addr })
+        Self::ring_sized(fd, CPU_MAP_BYTES)
+    }
+
+    /// Maps the whole ring behind `fd`, an open `cpu/<n>` descriptor of the `kernel.trace`
+    /// scheme, `bytes` long from offset 0 with `PROT_READ | MAP_SHARED`. An ordinary ring is
+    /// [`CPU_MAP_BYTES`]; a host-visible ring is
+    /// [`HostRingsLine::ring_bytes`](ferric_trace::host::HostRingsLine::ring_bytes), which a
+    /// caller reads from the scheme's `host` file.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's error: `EINVAL` when `bytes` is not the ring's whole size, `EOPNOTSUPP`
+    /// or `ENODEV` from a kernel or file that cannot be mapped (kernels before T3a), `EBADF`
+    /// for a bad descriptor.
+    pub fn ring_sized(fd: usize, bytes: usize) -> Result<Self, Error> {
+        let addr = map(fd, bytes, MapFlags::PROT_READ | MapFlags::MAP_SHARED)?;
+        Ok(Self { addr, bytes })
     }
 
     /// Maps `size` bytes of `fd` with `flags` and unmaps them at once: for tests that the
@@ -69,18 +81,18 @@ impl Mapping {
 
     /// The ring's words, header included, for [`View::new`](ferric_trace::ring::View::new).
     pub fn words(&self) -> &[AtomicU64] {
-        // SAFETY: `ring` mapped CPU_MAP_BYTES of page-aligned shared memory readable by this
+        // SAFETY: `ring_sized` mapped `bytes` of page-aligned shared memory readable by this
         // process, which stays mapped until `drop`; `drop` needs `&mut self`, so the mapping
         // outlives this borrow. `AtomicU64` has the size and alignment of a `u64` and every
         // bit pattern is valid, and the kernel, the only writer, writes the words atomically.
         unsafe {
-            core::slice::from_raw_parts(self.addr as *const AtomicU64, CPU_MAP_BYTES / WORD_BYTES)
+            core::slice::from_raw_parts(self.addr as *const AtomicU64, self.bytes / WORD_BYTES)
         }
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        unmap(self.addr, CPU_MAP_BYTES);
+        unmap(self.addr, self.bytes);
     }
 }
