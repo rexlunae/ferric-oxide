@@ -51,16 +51,7 @@ use crate::abi::{
     RecordError, RecordPages, Request, SCHEME_NAME, decode_taken,
 };
 use crate::pump::{FailFillsError, FailedFill, fail_fills};
-
-/// The first metadata word of a call that forwards queue records to the file system's own
-/// scheme (see [`spawn_pump`]); the payload is the records' bytes. The value spells
-/// `"pcacherc"` so it cannot be mistaken for a small verb of another protocol.
-pub const FORWARDED_RECORDS: u64 = u64::from_be_bytes(*b"pcacherc");
-
-/// The first metadata word of the call [`spawn_flush_timer`]'s thread makes on the file
-/// system's own scheme: write back the objects past the age limit. It has no payload. The
-/// value spells `"pcachewb"`.
-pub const FLUSH_DUE: u64 = u64::from_be_bytes(*b"pcachewb");
+pub use crate::wire::{FLUSH_DUE, FORWARDED_RECORDS};
 
 /// Records the pump reads from the queue at most at once.
 const BATCH: usize = 64;

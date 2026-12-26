@@ -1007,8 +1007,11 @@ hanging.
 The fill queue's fixed 40-byte little-endian records use a native `Endianize`
 layout and its generated `simple_endian` wire type. Serialization and parsing
 use safe slice I/O without allocation or alignment requirements. Literal-byte
-regressions cover fills, releases, accesses and all writeback reasons (dirtied,
-urgent and run), retaining their existing encoding and reserved-field checks.
+regressions cover the record fields, fills, releases, accesses and all writeback
+reasons (dirtied, urgent and run), retaining their existing encoding and
+reserved-field checks. The RedoxFS pump's two scheme call tags (`pcacherc` and
+`pcachewb`) are fixed big-endian `BigEndian<u64>` words; the scheme metadata
+words themselves stay native-endian in the same-machine system-call ABI.
 
 
 With `kernel.page_cache = true` in `ferric.toml` (Kernel menu, off by

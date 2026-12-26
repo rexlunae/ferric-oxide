@@ -90,6 +90,11 @@
 //!
 //! [`Request::encode`] and [`Request::decode`] are the one place the metadata layout is written
 //! down; [`Record::to_bytes`] and [`Record::from_bytes`] the one place the record layout is.
+//!
+//! Byte order: the fill-queue record is fixed little-endian and is defined once in the
+//! crate's `wire` module with `Endianize`. Request, answer and return metadata words are
+//! native-endian `u64` values in the same-machine system-call ABI; their bit positions above
+//! are field packing inside a word, not byte-order conversions.
 
 use core::fmt;
 use core::num::{NonZeroU16, NonZeroU32};
