@@ -1186,61 +1186,67 @@ fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>, interru
 /// drained dependencies as handled without running their finalizers, matching
 /// the objects whose finalizers never started.
 ///
+/// Batches are taken from [`DEFERRED_EXIT_UNLOADS`] one at a time. If a
+/// dependency finalizer calls `pthread_exit`, the cleanup handler requeues only
+/// the active batch and the later queued batches remain in this shared queue
+/// for the release pass that `pthread_exit` runs before exiting, instead of
+/// being stranded on the abandoned stack.
+///
 /// # Safety
 ///
 /// Must only be called by the exiting thread after its last destructor pass, at
 /// a point where it holds no loader lock.
 pub(crate) unsafe fn release_deferred_exit_unloads() {
     loop {
+        // Take only the next batch so later batches stay in the shared queue
+        // while a finalizer below may exit the thread through `pthread_exit`.
         let deferred = {
             let mut queue = DEFERRED_EXIT_UNLOADS.borrow_mut();
-            core::mem::take(&mut *queue)
+            if queue.is_empty() {
+                break;
+            }
+            queue.remove(0)
         };
-        if deferred.is_empty() {
-            break;
-        }
-        for DeferredExitUnload {
+        let DeferredExitUnload {
             linker: linker_ptr,
             mut batch,
             interrupted,
-        } in deferred
-        {
-            // SAFETY: the linker was live when the batch was detached and still
-            // owns this thread's loader for the rest of the exit sequence.
-            let linker = unsafe { &*linker_ptr };
-            let mut pending_finalizers = false;
-            loop {
-                if pending_finalizers && interrupted {
-                    // Objects drained from a batch whose finalizers were
-                    // interrupted by thread exit, like the unstarted objects
-                    // in that batch, must not run finalizers after the
-                    // destructor passes have completed. Mark them handled so
-                    // `Drop` does not run them either.
-                    for obj in &batch {
-                        obj.skip_fini();
-                    }
-                } else if pending_finalizers {
-                    // Dependencies released when a normally finalized batch
-                    // drops still run their finalizers, outside the loader
-                    // lock and while their link-map entries are still
-                    // registered.
-                    batch = run_batch_finalizers(linker_ptr, batch);
-                    if batch.is_empty() {
-                        break;
-                    }
-                }
-                let mut guard = linker.lock();
+        } = deferred;
+        // SAFETY: the linker was live when the batch was detached and still
+        // owns this thread's loader for the rest of the exit sequence.
+        let linker = unsafe { &*linker_ptr };
+        let mut pending_finalizers = false;
+        loop {
+            if pending_finalizers && interrupted {
+                // Objects drained from a batch whose finalizers were
+                // interrupted by thread exit, like the unstarted objects
+                // in that batch, must not run finalizers after the
+                // destructor passes have completed. Mark them handled so
+                // `Drop` does not run them either.
                 for obj in &batch {
-                    obj.detach_debug();
+                    obj.skip_fini();
                 }
-                drop(batch);
-                batch = guard.finish_drop_and_drain();
-                drop(guard);
+            } else if pending_finalizers {
+                // Dependencies released when a normally finalized batch
+                // drops still run their finalizers, outside the loader
+                // lock and while their link-map entries are still
+                // registered.
+                batch = run_batch_finalizers(linker_ptr, batch);
                 if batch.is_empty() {
                     break;
                 }
-                pending_finalizers = true;
             }
+            let mut guard = linker.lock();
+            for obj in &batch {
+                obj.detach_debug();
+            }
+            drop(batch);
+            batch = guard.finish_drop_and_drain();
+            drop(guard);
+            if batch.is_empty() {
+                break;
+            }
+            pending_finalizers = true;
         }
     }
 }

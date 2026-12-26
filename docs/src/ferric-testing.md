@@ -843,9 +843,13 @@ normally finalized library whose local scope kept a dependency alive, that
 newly unreferenced dependency also runs its finalizer outside the loader lock
 before its link-map entry is removed and its mapping is unmapped; only a batch
 whose finalizers were interrupted by thread exit skips finalizers for both its
-unstarted objects and dependencies drained from it. It also
-checks that failed-load
-cleanup preserves the enclosing `RtAdd` transaction, and that a failed
+unstarted objects and dependencies drained from it. Deferred exit batches are
+released one at a time from the shared thread-exit queue: when a dependency
+finalizer exits the thread through `pthread_exit` while multiple batches are
+queued, later batches stay in that queue and the release pass `pthread_exit`
+runs before exiting still detaches and unmaps them instead of stranding them on
+the abandoned stack. It also checks that failed-load cleanup preserves the
+enclosing `RtAdd` transaction, and that a failed
 `RTLD_GLOBAL` load rolls back dependencies it promoted so
 `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while
 entries that were already global stay visible. Platform I/O, file guards

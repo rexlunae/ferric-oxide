@@ -1172,6 +1172,12 @@ mod linker_tests {
         core::sync::atomic::AtomicUsize::new(usize::MAX);
     static KEY_CLOSE_PLUGIN_KEY: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(usize::MAX);
+    static KEY_CLOSE_TWO_KEY: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(usize::MAX);
+    static KEY_CLOSE_TWO_PLUGIN: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static KEY_CLOSE_TWO_SECOND: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
 
     fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
         mutex
@@ -1449,8 +1455,19 @@ mod linker_tests {
         observe_fini("libhelper.so");
     }
 
+    /// A dependency finalizer that exits the worker thread through the
+    /// production `pthread_exit` sequence from inside deferred release.
+    unsafe extern "C" fn fini_helper_exit() {
+        observe_fini("libhelper.so");
+        unsafe { exit_thread_without_unwinding() }
+    }
+
     unsafe extern "C" fn fini_plugin() {
         observe_fini("libplugin.so");
+    }
+
+    unsafe extern "C" fn fini_second() {
+        observe_fini("libsecond.so");
     }
 
     /// A pthread key destructor implemented "in" an unloaded library. Records
@@ -1484,6 +1501,27 @@ mod linker_tests {
             unsafe { dlclose(value) },
             0,
             "closing the plugin handle from the key destructor failed"
+        );
+    }
+
+    /// A pthread key destructor that closes two independent library handles
+    /// while the thread is exiting. Each close defers a separate unload batch;
+    /// the first batch's dependency finalizer exits the thread, and the second
+    /// batch must still be released rather than stranded.
+    extern "C" fn key_destructor_closes_two_plugins(_value: *mut c_void) {
+        let plugin_handle = KEY_CLOSE_TWO_PLUGIN.swap(0, Ordering::SeqCst) as *mut c_void;
+        let second_handle = KEY_CLOSE_TWO_SECOND.swap(0, Ordering::SeqCst) as *mut c_void;
+        assert!(!plugin_handle.is_null(), "the plugin handle was not stored");
+        assert!(!second_handle.is_null(), "the second handle was not stored");
+        assert_eq!(
+            unsafe { dlclose(plugin_handle) },
+            0,
+            "closing the plugin handle from the key destructor failed"
+        );
+        assert_eq!(
+            unsafe { dlclose(second_handle) },
+            0,
+            "closing the second handle from the key destructor failed"
         );
     }
 
@@ -2692,6 +2730,172 @@ mod linker_tests {
         assert!(
             with_fs(|fs| !fs.is_mapped(helper_base)).unwrap_or(false),
             "libhelper.so is still mapped after thread exit"
+        );
+        assert!(global_scope_empty());
+        assert_eq!(
+            _loader.linker.lock().pending_drop_depth(),
+            0,
+            "thread exit did not balance the pending-drop bookkeeping"
+        );
+    }
+
+    struct MultiBatchExitContext {
+        linker: &'static super::sync::Mutex<Linker>,
+        plugin_base: core::sync::atomic::AtomicUsize,
+        helper_base: core::sync::atomic::AtomicUsize,
+        second_base: core::sync::atomic::AtomicUsize,
+    }
+
+    /// Loads a plugin with a dependency and an independent second library, hands
+    /// both handles to a pthread key destructor, and exits the thread. The key
+    /// destructor defers both unload batches; the first batch's dependency
+    /// finalizer then calls `pthread_exit`.
+    unsafe extern "C" fn multi_batch_exit_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<MultiBatchExitContext>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let plugin = open_library(c"libplugin.so", RTLD_NOW | RTLD_LOCAL);
+        let second = open_library(c"libsecond.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(
+            !plugin.is_null() && !second.is_null(),
+            "worker must load both libraries"
+        );
+        let plugin_base = unsafe { (*plugin.cast::<DSO>()).base as usize };
+        let second_base = unsafe { (*second.cast::<DSO>()).base as usize };
+        let helper_symbol = unsafe { dlsym(plugin, c"helper_only".as_ptr()) };
+        assert!(
+            !helper_symbol.is_null(),
+            "plugin scope must resolve the helper's symbol"
+        );
+        let helper_base = helper_symbol as usize - 0x40;
+        ctx.plugin_base.store(plugin_base, Ordering::SeqCst);
+        ctx.helper_base.store(helper_base, Ordering::SeqCst);
+        ctx.second_base.store(second_base, Ordering::SeqCst);
+        set_fini_base("libplugin.so", plugin_base);
+        set_fini_base("libhelper.so", helper_base);
+        set_fini_base("libsecond.so", second_base);
+        KEY_CLOSE_TWO_PLUGIN.store(plugin as usize, Ordering::SeqCst);
+        KEY_CLOSE_TWO_SECOND.store(second as usize, Ordering::SeqCst);
+        let key = KEY_CLOSE_TWO_KEY.load(Ordering::SeqCst);
+        assert_ne!(key, usize::MAX, "the test must create a pthread key");
+        let sentinel = KEY_SENTINEL.load(Ordering::SeqCst) as *const c_void;
+        let result = unsafe { super::header::pthread::tls::pthread_setspecific(key, sentinel) };
+        assert_eq!(result, 0, "pthread_setspecific failed for the key");
+        clear_debug_events();
+        clear_unload_timeline();
+        unsafe { exit_thread_without_unwinding() }
+    }
+
+    /// Two independent unload batches are queued while the worker exits. The
+    /// first batch's dependency finalizer calls `pthread_exit`, so the release
+    /// must still process the second batch instead of stranding it on the
+    /// abandoned release stack.
+    #[test]
+    fn thread_exit_in_deferred_dependency_finalizer_releases_later_batches() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "libhelper.so",
+                object_with_fini(
+                    "libhelper.so",
+                    &[],
+                    &[("helper_only", 0x40)],
+                    &[fini_helper_exit],
+                ),
+            ),
+            (
+                "libplugin.so",
+                object_with_fini(
+                    "libplugin.so",
+                    &["libhelper.so"],
+                    &[("plugin_only", 0x60)],
+                    &[fini_plugin],
+                ),
+            ),
+            (
+                "libsecond.so",
+                object_with_fini(
+                    "libsecond.so",
+                    &[],
+                    &[("second_only", 0x70)],
+                    &[fini_second],
+                ),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let mut key = 0usize;
+        let created = unsafe {
+            super::header::pthread::tls::pthread_key_create(
+                &mut key,
+                Some(key_destructor_closes_two_plugins),
+            )
+        };
+        assert_eq!(created, 0, "pthread_key_create failed");
+        KEY_CLOSE_TWO_KEY.store(key, Ordering::SeqCst);
+        KEY_SENTINEL.store(0x5A5A_5678, Ordering::SeqCst);
+        KEY_CLOSE_TWO_PLUGIN.store(0, Ordering::SeqCst);
+        KEY_CLOSE_TWO_SECOND.store(0, Ordering::SeqCst);
+
+        let ctx = Arc::new(MultiBatchExitContext {
+            linker: _loader.linker,
+            plugin_base: core::sync::atomic::AtomicUsize::new(0),
+            helper_base: core::sync::atomic::AtomicUsize::new(0),
+            second_base: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created =
+            unsafe { pthread_create(&mut thread, ptr::null(), multi_batch_exit_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        assert_eq!(
+            unsafe { super::header::pthread::tls::pthread_key_delete(key) },
+            0,
+            "pthread_key_delete failed"
+        );
+        KEY_CLOSE_TWO_KEY.store(usize::MAX, Ordering::SeqCst);
+
+        let plugin_base = ctx.plugin_base.load(Ordering::SeqCst);
+        let helper_base = ctx.helper_base.load(Ordering::SeqCst);
+        let second_base = ctx.second_base.load(Ordering::SeqCst);
+        assert_ne!(plugin_base, 0, "worker loaded libplugin.so");
+        assert_ne!(helper_base, 0, "worker loaded its helper dependency");
+        assert_ne!(second_base, 0, "worker loaded libsecond.so");
+
+        let timeline = unload_timeline();
+        let helper_fini = timeline.iter().any(|event| {
+            matches!(
+                *event,
+                UnloadEvent::Fini { tag, base, .. }
+                    if tag == "libhelper.so" && base == helper_base
+            )
+        });
+        assert!(
+            helper_fini,
+            "the dependency finalizer must run during deferred release: {timeline:?}"
+        );
+        for (name, base) in [
+            ("libplugin.so", plugin_base),
+            ("libhelper.so", helper_base),
+            ("libsecond.so", second_base),
+        ] {
+            assert!(
+                !_r_debug.lock().contains(base),
+                "{name} is still listed with the debugger after thread exit"
+            );
+            assert!(
+                with_fs(|fs| !fs.is_mapped(base)).unwrap_or(false),
+                "{name} is still mapped after thread exit"
+            );
+        }
+        assert!(
+            _r_debug.lock().is_empty(),
+            "thread exit left debugger entries"
         );
         assert!(global_scope_empty());
         assert_eq!(
