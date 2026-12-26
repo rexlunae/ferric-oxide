@@ -302,6 +302,25 @@ pub struct Linker {
 
 const ROOT_ID: usize = 1;
 
+/// Keeps `_r_debug` in the adding state for the duration of a load and
+/// restores the consistent state on success, error, or unwinding.
+struct DebugStateGuard;
+
+impl DebugStateGuard {
+    fn new() -> Self {
+        _r_debug.lock().state = RTLDState::RtAdd;
+        _dl_debug_state();
+        Self
+    }
+}
+
+impl Drop for DebugStateGuard {
+    fn drop(&mut self) {
+        _r_debug.lock().state = RTLDState::RtConsistent;
+        _dl_debug_state();
+    }
+}
+
 impl Linker {
     pub fn new(me: Me, config: Config) -> Self {
         Self {
@@ -616,9 +635,31 @@ impl Linker {
             Resolve::Now
         };
 
-        _r_debug.lock().state = RTLDState::RtAdd;
-        _dl_debug_state();
+        let _debug_state = DebugStateGuard::new();
+        let saved_next_object_id = self.next_object_id;
+        let saved_next_tls_module_id = self.next_tls_module_id;
+        let saved_tls_size = self.tls_size;
 
+        let result = self.load_object_inner(path, runpath, base_addr, dlopened, resolve, scope);
+        if result.is_err() {
+            self.restore_load_state(
+                saved_next_object_id,
+                saved_next_tls_module_id,
+                saved_tls_size,
+            );
+        }
+        result
+    }
+
+    fn load_object_inner(
+        &mut self,
+        path: &str,
+        runpath: Option<&str>,
+        base_addr: Option<usize>,
+        dlopened: bool,
+        resolve: Resolve,
+        scope: ScopeKind,
+    ) -> Result<Arc<DSO>> {
         let mut new_objects = Vec::new();
         let mut objects_data = Vec::new();
         let mut tcb_masters = Vec::new();
@@ -747,10 +788,11 @@ impl Linker {
         }
 
         for (i, obj) in new_objects.iter().enumerate() {
-            obj.relocate(objects_data[i].as_deref(), resolve).unwrap();
+            obj.relocate(objects_data[i].as_deref(), resolve)
+                .map_err(DlError::Relocate)?;
         }
 
-        for obj in new_objects.into_iter() {
+        for obj in new_objects {
             // SAFETY: `obj` and its dependencies have been successfuly loaded.
             unsafe {
                 obj.mark_ready();
@@ -759,10 +801,22 @@ impl Linker {
             self.register_object(obj);
         }
 
-        _r_debug.lock().state = RTLDState::RtConsistent;
-        _dl_debug_state();
-
         Ok(loaded_dso)
+    }
+
+    /// Restores loader counters and removes weak references left dead by a failed load.
+    fn restore_load_state(
+        &mut self,
+        next_object_id: usize,
+        next_tls_module_id: usize,
+        tls_size: usize,
+    ) {
+        self.next_object_id = next_object_id;
+        self.next_tls_module_id = next_tls_module_id;
+        self.tls_size = tls_size;
+        if let Scope::Global { objs } = &mut *GLOBAL_SCOPE.write() {
+            objs.retain(|obj| obj.strong_count() > 0);
+        }
     }
 
     fn register_object(&mut self, obj: Arc<DSO>) {

@@ -789,8 +789,9 @@ mapping length), the search paths
 a library is in none of, or why an opened object could not be loaded (invalid
 ELF headers, a missing `PT_LOAD` or `PT_DYNAMIC` segment, an invalid dynamic
 segment or section with the `object` crate's error, a segment outside the file
-or the mapping, or the `mmap` of its segments with the requested length and
-errno). `dlerror` returns a distinct message for each of these load failures
+or the mapping, a relocation failure with the `object` crate's error, or the
+`mmap` of its segments with the requested length and errno). `dlerror` returns
+a distinct message for each of these load failures
 instead of one generic "malformed" message. Thus an `ENOMEM` while loading a library does not by
 itself establish physical memory exhaustion or even that `open` failed. The next
 occurrence names the file and error without `LD_DEBUG`. Context is carried
@@ -819,7 +820,11 @@ needs (`image::loaded_len`): on hand-built objects (segment contents, a note aft
 the last load segment, a program header table that ends last, a segment past the
 end of the file, and headers the probe cannot parse, including `PN_XNUM`), and on
 the test binary itself, whose mapping must cover every segment and stop before
-its section headers. Platform I/O, file guards, errno storage
+its section headers. It also runs the actual `DSO::new` path against hand-built
+objects: a load that fails after mapping unmaps its segment mapping and leaves no
+`_r_debug` link-map entry, a successful load registers an entry until the DSO is
+dropped, and caller-mapped `base_addr` memory is never unmapped by the loader.
+Platform I/O, file guards, errno storage
 and its message table use host adapters; this is not an end-to-end dynamic-link
 or guest-boot test.
 

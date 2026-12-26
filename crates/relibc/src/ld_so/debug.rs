@@ -1,3 +1,9 @@
+//! Debugger link map exported through `_r_debug`.
+//!
+//! Each loaded object is described by a `LinkMap` node. Registration returns a
+//! [`LinkMapHandle`] that unlinks and frees the entry when dropped, so a failed
+//! load or `dlclose` cannot leave a stale entry pointing at an unmapped object.
+
 use crate::{c_str::CString, platform::types::c_char};
 use alloc::boxed::Box;
 use core::ptr;
@@ -45,14 +51,22 @@ impl RTLDDebug {
         r_ldbase: 0,
     };
 
-    pub fn insert(&mut self, l_addr: usize, name: &str, l_ld: usize) {
+    /// Appends an object to the link map and returns a handle that removes the
+    /// entry when dropped.
+    #[must_use = "the entry is removed when the returned handle is dropped"]
+    pub fn insert(&mut self, l_addr: usize, name: &str, l_ld: usize) -> LinkMapHandle {
         if self.r_map.is_null() {
             self.r_map = LinkMap::new_with_args(l_addr, name, l_ld);
         } else {
             unsafe { (*self.r_map).add_object(l_addr, name, l_ld) };
         }
+        LinkMapHandle { l_addr }
     }
-    pub fn insert_first(&mut self, l_addr: usize, name: &str, l_ld: usize) {
+
+    /// Inserts an object at the head of the link map and returns a handle that
+    /// removes the entry when dropped.
+    #[must_use = "the entry is removed when the returned handle is dropped"]
+    pub fn insert_first(&mut self, l_addr: usize, name: &str, l_ld: usize) -> LinkMapHandle {
         if self.r_map.is_null() {
             self.r_map = LinkMap::new_with_args(l_addr, name, l_ld);
         } else {
@@ -60,6 +74,59 @@ impl RTLDDebug {
             self.r_map = LinkMap::new_with_args(l_addr, name, l_ld);
             unsafe { (*self.r_map).link(&mut *tmp) };
         }
+        LinkMapHandle { l_addr }
+    }
+
+    /// Removes the first link-map entry whose load address is `l_addr`.
+    ///
+    /// Returns `true` if an entry was removed.
+    pub fn remove(&mut self, l_addr: usize) -> bool {
+        let mut prev = ptr::null_mut::<LinkMap>();
+        let mut node = self.r_map;
+        while !node.is_null() {
+            // SAFETY: `node` is a live node owned by this link map.
+            let next = unsafe { (*node).l_next };
+            let node_addr = unsafe { (*node).l_addr };
+            if node_addr == l_addr {
+                if prev.is_null() {
+                    self.r_map = next;
+                } else {
+                    // SAFETY: `prev` is the live predecessor of `node`.
+                    unsafe { (*prev).l_next = next };
+                }
+                if !next.is_null() {
+                    // SAFETY: `next` is the live successor of `node`.
+                    unsafe { (*next).l_prev = prev };
+                }
+                // SAFETY: `node` was allocated with `Box::into_raw` in
+                // `LinkMap::new` and is unlinked above; its `Drop` frees
+                // `l_name` too.
+                unsafe { drop(Box::from_raw(node)) };
+                return true;
+            }
+            prev = node;
+            node = next;
+        }
+        false
+    }
+
+    /// Returns `true` when the link map has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.r_map.is_null()
+    }
+}
+
+/// Registration of an object in [`_r_debug`]'s link map.
+///
+/// Dropping the handle removes the entry. Keep it alive for as long as the
+/// object's mapping is valid so a debugger never sees a stale `LinkMap`.
+pub struct LinkMapHandle {
+    l_addr: usize,
+}
+
+impl Drop for LinkMapHandle {
+    fn drop(&mut self) {
+        _r_debug.lock().remove(self.l_addr);
     }
 }
 
@@ -85,6 +152,16 @@ struct LinkMap {
     l_ld: usize,
     l_next: *mut LinkMap,
     l_prev: *mut LinkMap,
+}
+
+impl Drop for LinkMap {
+    fn drop(&mut self) {
+        if !self.l_name.is_null() {
+            // SAFETY: `new_with_args` stores a pointer from `CString::into_raw`,
+            // and this node owns it until it is dropped.
+            unsafe { drop(CString::from_raw(self.l_name.cast_mut())) };
+        }
+    }
 }
 
 impl LinkMap {

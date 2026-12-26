@@ -2,6 +2,7 @@
 //! Only platform errno storage, its message table and io::Error are host adapters.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
+#![feature(linkage)]
 extern crate alloc;
 mod platform {
     pub mod types {
@@ -9,6 +10,8 @@ mod platform {
         pub type c_int = i32;
         #[allow(non_camel_case_types)]
         pub type off_t = i64;
+        #[allow(non_camel_case_types)]
+        pub type c_char = core::ffi::c_char;
         pub use core::ffi::c_void;
     }
     use crate::{c_str::CStr, error::Errno, header::sys_stat::stat, out::Out};
@@ -17,6 +20,7 @@ mod platform {
         fn open(path: CStr, flags: i32, mode: u32) -> Result<i32, Errno>;
         fn fstat(fd: i32, out: Out<stat>) -> Result<(), Errno>;
         fn pread(fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno>;
+        fn getpagesize() -> usize;
         unsafe fn mmap(
             addr: *mut types::c_void,
             size: usize,
@@ -25,6 +29,7 @@ mod platform {
             fd: i32,
             off: i64,
         ) -> Result<*mut types::c_void, Errno>;
+        unsafe fn mprotect(addr: *mut types::c_void, size: usize, prot: i32) -> Result<(), Errno>;
         unsafe fn munmap(addr: *mut types::c_void, size: usize) -> Result<(), Errno>;
     }
     impl Pal for Sys {
@@ -58,6 +63,9 @@ mod platform {
                 Ok(count)
             })
         }
+        fn getpagesize() -> usize {
+            4096
+        }
         unsafe fn mmap(
             _: *mut types::c_void,
             size: usize,
@@ -72,12 +80,21 @@ mod platform {
                 let mut bytes = vec![7; size].into_boxed_slice();
                 let ptr = bytes.as_mut_ptr().cast();
                 s.mapping = Some(bytes);
+                s.mapped_size = size;
                 Ok(ptr)
             })
         }
-        unsafe fn munmap(_: *mut types::c_void, _: usize) -> Result<(), Errno> {
+        unsafe fn mprotect(_: *mut types::c_void, _: usize, _: i32) -> Result<(), Errno> {
+            crate::mapping_tests::step("mprotect")?;
+            Ok(())
+        }
+        unsafe fn munmap(_: *mut types::c_void, size: usize) -> Result<(), Errno> {
             crate::mapping_tests::step("unmap")?;
-            crate::mapping_tests::STATE.with(|s| s.borrow_mut().mapping = None);
+            crate::mapping_tests::STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.mapping = None;
+                s.unmapped_size = Some(size);
+            });
             Ok(())
         }
     }
@@ -99,11 +116,27 @@ mod header {
     }
     pub mod sys_mman {
         pub const PROT_READ: i32 = 1;
+        pub const PROT_WRITE: i32 = 2;
+        pub const PROT_EXEC: i32 = 4;
         pub const MAP_PRIVATE: i32 = 2;
+        pub const MAP_ANONYMOUS: i32 = 0x20;
+        pub const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+    }
+    pub mod dl_tls {
+        #[allow(non_camel_case_types)]
+        pub struct dl_tls_index {
+            pub ti_module: usize,
+            pub ti_offset: usize,
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __tls_get_addr(_: *mut dl_tls_index) -> *mut core::ffi::c_void {
+            core::ptr::null_mut()
+        }
     }
 }
 mod c_str {
     pub type CStr<'a> = &'a str;
+    pub use alloc::ffi::CString;
 }
 mod out {
     pub struct Out<'a, T>(pub &'a mut T);
@@ -144,6 +177,93 @@ mod mmap_file;
 
 #[path = "../../crates/relibc/src/ld_so/image.rs"]
 mod image;
+
+mod tcb {
+    #[derive(Debug, Clone)]
+    pub struct Master {
+        pub ptr: *const u8,
+        pub image_size: usize,
+        pub segment_size: usize,
+        pub offset: usize,
+    }
+
+    #[repr(C)]
+    pub struct GenericTcb {
+        pub tcb_ptr: *mut u8,
+    }
+
+    #[repr(C)]
+    pub struct Tcb {
+        pub generic: GenericTcb,
+        pub dtv_ptr: *mut *mut u8,
+    }
+}
+
+mod linker {
+    use super::dso::SymbolBinding;
+    use alloc::sync::Arc;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum Resolve {
+        Now,
+        Lazy,
+    }
+
+    pub struct Symbol<'a> {
+        pub name: &'a str,
+        pub value: usize,
+        pub base: usize,
+        pub size: usize,
+        pub sym_type: u8,
+    }
+
+    impl Symbol<'_> {
+        pub fn as_ptr(&self) -> *mut core::ffi::c_void {
+            (self.base + self.value) as *mut core::ffi::c_void
+        }
+    }
+
+    pub struct Scope;
+
+    impl Scope {
+        pub(crate) fn get_sym<'a>(
+            &self,
+            _name: &'a str,
+        ) -> Option<(Symbol<'a>, SymbolBinding, Arc<super::dso::DSO>)> {
+            None
+        }
+
+        pub(crate) fn _get_sym<'a>(
+            &self,
+            _name: &'a str,
+            _skip: usize,
+        ) -> Option<(Symbol<'a>, SymbolBinding, Arc<super::dso::DSO>)> {
+            None
+        }
+    }
+
+    static GLOBAL: Scope = Scope;
+
+    pub struct GlobalScope;
+
+    impl GlobalScope {
+        pub(crate) fn read(&self) -> &'static Scope {
+            &GLOBAL
+        }
+    }
+
+    pub static GLOBAL_SCOPE: GlobalScope = GlobalScope;
+
+    pub(crate) extern "C" fn __plt_resolve_trampoline() -> usize {
+        0
+    }
+}
+
+#[path = "../../crates/relibc/src/ld_so/debug.rs"]
+mod debug;
+
+#[path = "../../crates/relibc/src/ld_so/dso.rs"]
+mod dso;
 
 /// How much of an ELF object the loader maps (`image::loaded_len`), on hand-built objects and
 /// on this test binary, a real ELF file with section headers after its segments.
@@ -307,8 +427,12 @@ mod mapping_tests {
         pub interrupts: usize,
         /// The most one read returns.
         pub chunk: usize,
+        /// Length of the last mapping made by `Sys::mmap`.
+        pub mapped_size: usize,
+        /// Length passed to the last `Sys::munmap`, if any.
+        pub unmapped_size: Option<usize>,
     }
-    std::thread_local! { pub static STATE: RefCell<State> = const { RefCell::new(State { fail: None, size: 16, calls: Vec::new(), mapping: None, probed: None, interrupts: 0, chunk: usize::MAX }) }; }
+    std::thread_local! { pub static STATE: RefCell<State> = const { RefCell::new(State { fail: None, size: 16, calls: Vec::new(), mapping: None, probed: None, interrupts: 0, chunk: usize::MAX, mapped_size: 0, unmapped_size: None }) }; }
     pub fn step(operation: &'static str) -> Result<(), Errno> {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -320,7 +444,7 @@ mod mapping_tests {
             }
         })
     }
-    fn reset(fail: Option<&'static str>, size: i64) {
+    pub(crate) fn reset(fail: Option<&'static str>, size: i64) {
         STATE.with(|s| {
             *s.borrow_mut() = State {
                 fail,
@@ -330,6 +454,8 @@ mod mapping_tests {
                 probed: None,
                 interrupts: 0,
                 chunk: usize::MAX,
+                mapped_size: 0,
+                unmapped_size: None,
             }
         });
     }
@@ -436,5 +562,245 @@ mod mapping_tests {
         .unwrap();
         assert_eq!(map.data().len(), 16);
         STATE.with(|s| assert_eq!(s.borrow().probed, Some(16)));
+    }
+}
+
+/// Loading and ownership checks for the actual `DSO::new` path: failed loads
+/// release the segment mapping and leave no `_r_debug` link-map entry, while a
+/// successful load registers one until the DSO drops.
+mod dso_tests {
+    use super::{
+        debug::_r_debug,
+        dso::DSO,
+        load_error::LoadError,
+        mapping_tests::{STATE, reset},
+    };
+    use object::{
+        NativeEndian as E, U16, U32, U64,
+        elf::{self, Dyn64, FileHeader64, HashHeader, Ident, ProgramHeader64},
+        pod::bytes_of,
+    };
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    const PAGE: usize = 0x1000;
+    const HEADER_SIZE: usize = size_of::<FileHeader64<E>>();
+    const PHDR_SIZE: usize = size_of::<ProgramHeader64<E>>();
+
+    fn header(phnum: u16) -> FileHeader64<E> {
+        FileHeader64::<E> {
+            e_ident: Ident {
+                magic: elf::ELFMAG,
+                class: elf::ELFCLASS64,
+                data: elf::ELFDATA2LSB,
+                version: elf::EV_CURRENT,
+                os_abi: elf::ELFOSABI_SYSV,
+                abi_version: 0,
+                padding: [0; 7],
+            },
+            e_type: U16::new(E, elf::ET_DYN),
+            e_machine: U16::new(E, elf::EM_X86_64),
+            e_version: U32::new(E, elf::EV_CURRENT.into()),
+            e_entry: U64::new(E, 0),
+            e_phoff: U64::new(E, HEADER_SIZE as u64),
+            e_shoff: U64::new(E, 0),
+            e_flags: U32::new(E, 0),
+            e_ehsize: U16::new(E, HEADER_SIZE as u16),
+            e_phentsize: U16::new(E, PHDR_SIZE as u16),
+            e_phnum: U16::new(E, phnum),
+            e_shentsize: U16::new(E, 0),
+            e_shnum: U16::new(E, 0),
+            e_shstrndx: U16::new(E, 0),
+        }
+    }
+
+    fn phdr(
+        kind: u32,
+        offset: u64,
+        vaddr: u64,
+        filesz: u64,
+        memsz: u64,
+        align: u64,
+    ) -> ProgramHeader64<E> {
+        ProgramHeader64::<E> {
+            p_type: U32::new(E, kind),
+            p_flags: U32::new(E, elf::PF_R | elf::PF_W),
+            p_offset: U64::new(E, offset),
+            p_vaddr: U64::new(E, vaddr),
+            p_paddr: U64::new(E, vaddr),
+            p_filesz: U64::new(E, filesz),
+            p_memsz: U64::new(E, memsz),
+            p_align: U64::new(E, align),
+        }
+    }
+
+    fn put(bytes: &mut [u8], offset: usize, data: &[u8]) {
+        bytes[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    /// An object whose only load segment extends past the file, so copying fails
+    /// after the anonymous mapping has been made.
+    fn truncated_object() -> Vec<u8> {
+        let mut bytes = vec![0; 0x400];
+        put(&mut bytes, 0, bytes_of(&header(1)));
+        put(
+            &mut bytes,
+            HEADER_SIZE,
+            bytes_of(&phdr(
+                elf::PT_LOAD,
+                PAGE as u64,
+                0,
+                PAGE as u64 * 2,
+                PAGE as u64 * 2,
+                PAGE as u64,
+            )),
+        );
+        bytes
+    }
+
+    /// A minimal PIE with one load segment and a dynamic section naming a
+    /// one-entry SysV hash table, an empty string table and a null symbol.
+    fn loadable_object() -> Vec<u8> {
+        let mut bytes = vec![0; 0x200];
+        put(&mut bytes, 0, bytes_of(&header(2)));
+        put(
+            &mut bytes,
+            HEADER_SIZE,
+            bytes_of(&phdr(elf::PT_LOAD, 0, 0, 0x200, 0x200, PAGE as u64)),
+        );
+        let dynamic = 0x140;
+        let dyn_size = 6 * size_of::<Dyn64<E>>();
+        put(
+            &mut bytes,
+            HEADER_SIZE + PHDR_SIZE,
+            bytes_of(&phdr(
+                elf::PT_DYNAMIC,
+                dynamic as u64,
+                dynamic as u64,
+                dyn_size as u64,
+                dyn_size as u64,
+                8,
+            )),
+        );
+        let hash = HashHeader::<E> {
+            bucket_count: U32::new(E, 1),
+            chain_count: U32::new(E, 1),
+        };
+        put(&mut bytes, 0x100, bytes_of(&hash));
+        let entries = [
+            (elf::DT_HASH, 0x100u64),
+            (elf::DT_STRTAB, 0x110),
+            (elf::DT_STRSZ, 1),
+            (elf::DT_SYMTAB, 0x120),
+            (elf::DT_SYMENT, size_of::<elf::Sym64<E>>() as u64),
+            (elf::DT_NULL, 0),
+        ];
+        for (i, &(tag, value)) in entries.iter().enumerate() {
+            let entry = Dyn64::<E> {
+                d_tag: U64::new(E, tag.into()),
+                d_val: U64::new(E, value),
+            };
+            put(
+                &mut bytes,
+                dynamic + i * size_of::<Dyn64<E>>(),
+                bytes_of(&entry),
+            );
+        }
+        bytes
+    }
+
+    #[test]
+    fn failed_load_after_mmap_unmaps_segments_and_has_no_debug_entry() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset(None, 0);
+        assert!(_r_debug.lock().is_empty());
+        let error = DSO::new(
+            "/lib/truncated.so",
+            &truncated_object(),
+            None,
+            true,
+            2,
+            1,
+            0,
+        )
+        .err()
+        .expect("a truncated segment must fail the load");
+        assert!(matches!(
+            error,
+            LoadError::SegmentOutsideFile { ref range } if range == &(PAGE..PAGE * 3)
+        ));
+        assert!(
+            _r_debug.lock().is_empty(),
+            "failed load left a link-map entry"
+        );
+        STATE.with(|s| {
+            let s = s.borrow();
+            assert_eq!(s.calls, ["map", "unmap"]);
+            assert_eq!(s.mapped_size, PAGE * 2);
+            assert_eq!(s.unmapped_size, Some(PAGE * 2));
+            assert!(s.mapping.is_none(), "segment mapping was not released");
+        });
+    }
+
+    #[test]
+    fn successful_load_registers_debug_entry_until_drop() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset(None, 0);
+        assert!(_r_debug.lock().is_empty());
+        let (dso, tls, phdrs) =
+            DSO::new("/lib/minimal.so", &loadable_object(), None, true, 2, 1, 0)
+                .expect("the minimal PIE is loadable");
+        assert!(tls.is_none());
+        assert_eq!(phdrs.len(), 2);
+        assert!(
+            !_r_debug.lock().is_empty(),
+            "successful load was not registered"
+        );
+        STATE.with(|s| {
+            let s = s.borrow();
+            assert_eq!(s.calls, ["map"]);
+            assert!(s.mapping.is_some());
+        });
+        drop(dso);
+        assert!(
+            _r_debug.lock().is_empty(),
+            "dropping the DSO left a link-map entry"
+        );
+        STATE.with(|s| {
+            let s = s.borrow();
+            assert_eq!(s.calls, ["map", "unmap"]);
+            assert_eq!(s.unmapped_size, Some(PAGE));
+            assert!(s.mapping.is_none());
+        });
+    }
+
+    #[test]
+    fn failed_load_from_caller_mapped_base_does_not_unmap_it() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset(None, 0);
+        let mut backing = vec![0u8; PAGE * 2];
+        let base = backing.as_mut_ptr() as usize;
+        let error = DSO::new(
+            "/lib/borrowed.so",
+            &truncated_object(),
+            Some(base),
+            true,
+            2,
+            1,
+            0,
+        )
+        .err()
+        .expect("the borrowed image has no dynamic segment");
+        assert!(matches!(error, LoadError::NoDynamicSegment));
+        assert!(_r_debug.lock().is_empty());
+        STATE.with(|s| {
+            let s = s.borrow();
+            assert!(
+                s.calls.is_empty(),
+                "caller-owned base must not be unmapped: {:?}",
+                s.calls
+            );
+            assert!(s.mapping.is_none());
+        });
     }
 }

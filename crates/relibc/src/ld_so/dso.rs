@@ -13,7 +13,7 @@ use object::{
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::tcb::Tcb;
 use super::{
-    debug::{_r_debug, RTLDDebug},
+    debug::{_r_debug, LinkMapHandle, RTLDDebug},
     image::Image,
     linker::{__plt_resolve_trampoline, GLOBAL_SCOPE, Resolve, Scope, Symbol},
     load_error::LoadError,
@@ -336,16 +336,40 @@ impl SymbolBinding {
     }
 }
 
+/// Owns a DSO's segment mapping for as long as the DSO is loaded.
+///
+/// Memory mapped by the loader is unmapped on drop. A caller-supplied
+/// `base_addr` (the kernel-mapped executable) is not owned by the loader, so
+/// its handle records the range without unmapping it.
 pub struct MemoryMapHandle {
     ptr: *const u8,
     size: usize,
+    owned: bool,
 }
 
 impl MemoryMapHandle {
+    fn owned(ptr: *const u8, size: usize) -> Self {
+        Self {
+            ptr,
+            size,
+            owned: true,
+        }
+    }
+
+    fn borrowed(ptr: *const u8, size: usize) -> Self {
+        Self {
+            ptr,
+            size,
+            owned: false,
+        }
+    }
+
+    /// Base pointer of the mapped range.
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr
     }
 
+    /// Length of the mapped range in bytes.
     pub fn size(&self) -> usize {
         self.size
     }
@@ -353,7 +377,13 @@ impl MemoryMapHandle {
 
 impl Drop for MemoryMapHandle {
     fn drop(&mut self) {
-        unsafe { Sys::munmap(self.ptr as *mut c_void, self.size).unwrap() };
+        if self.owned {
+            // SAFETY: this handle owns the whole mapping described by `ptr`/`size`.
+            unsafe {
+                Sys::munmap(self.ptr as *mut c_void, self.size)
+                    .expect("loader-owned DSO mapping remains valid until drop");
+            }
+        }
     }
 }
 
@@ -365,6 +395,8 @@ pub struct DSO {
     pub entry_point: usize,
     pub base: *const u8,
     pub mmap: Option<MemoryMapHandle>,
+    /// Link-map entry registered in `_r_debug`, removed when this DSO drops.
+    r_debug: Option<LinkMapHandle>,
     pub tls_module_id: usize,
     pub tls_offset: usize,
 
@@ -430,6 +462,7 @@ impl DSO {
                 entry_point: 0,
                 base,
                 mmap: None,
+                r_debug: None,
                 dynamic,
                 scope: spin::Once::new(),
                 pie: true,
@@ -453,7 +486,7 @@ impl DSO {
         tls_offset: usize,
     ) -> Result<(DSO, Option<Master>, Vec<ProgramHeader>), LoadError> {
         let elf = Image::parse(data).map_err(LoadError::Parse)?;
-        let (mmap, tcb_master, dynamic) =
+        let (mmap, r_debug, tcb_master, dynamic) =
             DSO::mmap_and_copy(path, &elf, data, base_addr, tls_offset)?;
 
         let name = match dynamic.soname {
@@ -502,6 +535,7 @@ impl DSO {
 
             base: mmap.as_ptr(),
             mmap: Some(mmap),
+            r_debug: Some(r_debug),
 
             tls_module_id: if tcb_master.is_some() {
                 tls_module_id
@@ -597,7 +631,15 @@ impl DSO {
         data: &'a [u8],
         base_addr: Option<usize>,
         tls_offset: usize,
-    ) -> Result<(MemoryMapHandle, Option<Master>, Dynamic<'static>), LoadError> {
+    ) -> Result<
+        (
+            MemoryMapHandle,
+            LinkMapHandle,
+            Option<Master>,
+            Dynamic<'static>,
+        ),
+        LoadError,
+    > {
         let endian = NativeEndian;
         log::trace!("# {}", path);
         // data for struct LinkMap
@@ -638,27 +680,25 @@ impl DSO {
             bounds_opt.ok_or(LoadError::NoLoadSegment)?
         };
         log::trace!("  bounds {:#x}, {:#x}", bounds.0, bounds.1);
-        // Allocate memory
-        let mmap = unsafe {
-            if let Some(addr) = base_addr {
-                let size = if is_pie_enabled(elf) {
-                    bounds.1
-                } else {
-                    bounds.1 - bounds.0
-                };
-                _r_debug
-                    .lock()
-                    .insert_first(addr + bounds.0, path, addr + l_ld as usize);
-                slice::from_raw_parts_mut((addr + bounds.0) as *mut u8, size)
+        // Allocate memory. The guard owns the mapping immediately so every later
+        // error unmaps it; caller-supplied memory is borrowed, not owned.
+        let mmap_guard = if let Some(addr) = base_addr {
+            let size = if is_pie_enabled(elf) {
+                bounds.1
             } else {
-                let (start, end) = bounds;
-                let size = end - start;
-                let mut flags = sys_mman::MAP_ANONYMOUS | sys_mman::MAP_PRIVATE;
-                if start != 0 {
-                    flags |= sys_mman::MAP_FIXED_NOREPLACE;
-                }
-                log::trace!("  mmap({:#x}, {:x}, {:x})", start, size, flags);
-                let ptr = Sys::mmap(
+                bounds.1 - bounds.0
+            };
+            MemoryMapHandle::borrowed((addr + bounds.0) as *const u8, size)
+        } else {
+            let (start, end) = bounds;
+            let size = end - start;
+            let mut flags = sys_mman::MAP_ANONYMOUS | sys_mman::MAP_PRIVATE;
+            if start != 0 {
+                flags |= sys_mman::MAP_FIXED_NOREPLACE;
+            }
+            log::trace!("  mmap({:#x}, {:x}, {:x})", start, size, flags);
+            let ptr = unsafe {
+                Sys::mmap(
                     start as *mut c_void,
                     size,
                     //TODO: Make it possible to not specify PROT_EXEC on Redox
@@ -667,21 +707,21 @@ impl DSO {
                     -1,
                     0,
                 )
-                .map_err(|source| LoadError::Map { size, source })?;
-
-                if !(start as *mut c_void).is_null() {
-                    assert_eq!(
-                        ptr, start as *mut c_void,
-                        "mmap must always map on the destination we requested"
-                    );
-                }
-                log::trace!("    = {:p}", ptr);
-                _r_debug
-                    .lock()
-                    .insert(ptr as usize, path, ptr as usize + l_ld as usize);
-                slice::from_raw_parts_mut(ptr.cast::<u8>(), size)
             }
+            .map_err(|source| LoadError::Map { size, source })?;
+
+            if !(start as *mut c_void).is_null() {
+                assert_eq!(
+                    ptr, start as *mut c_void,
+                    "mmap must always map on the destination we requested"
+                );
+            }
+            log::trace!("    = {:p}", ptr);
+            MemoryMapHandle::owned(ptr.cast::<u8>().cast_const(), size)
         };
+        // SAFETY: the guard keeps this mapping alive until `mmap_and_copy` returns.
+        let mmap =
+            unsafe { slice::from_raw_parts_mut(mmap_guard.as_ptr().cast_mut(), mmap_guard.size()) };
 
         let skip_load_segment_copy = base_addr.is_some();
         let mut tcb_master = None;
@@ -788,14 +828,21 @@ impl DSO {
             }
         }
 
-        Ok((
-            MemoryMapHandle {
-                ptr: mmap.as_ptr(),
-                size: mmap.len(),
-            },
-            tcb_master,
-            parsed_dynamic,
-        ))
+        let l_addr = mmap_guard.as_ptr() as usize;
+        let l_ld = match base_addr {
+            Some(addr) => addr + l_ld as usize,
+            None => l_addr + l_ld as usize,
+        };
+        let r_debug = {
+            let mut debug = _r_debug.lock();
+            if base_addr.is_some() {
+                debug.insert_first(l_addr, path, l_ld)
+            } else {
+                debug.insert(l_addr, path, l_ld)
+            }
+        };
+
+        Ok((mmap_guard, r_debug, tcb_master, parsed_dynamic))
     }
 
     pub fn find_bounds(&self, phdrs: &[ProgramHeader]) -> (usize, usize) {
@@ -1418,6 +1465,9 @@ impl Drop for DSO {
                 self.run_fini();
             }
         }
+        // Remove the debugger-visible entry before `mmap` drops and unmaps the
+        // object, so a failed load or `dlclose` leaves no stale link map.
+        self.r_debug.take();
         // Ferric Oxide: the library's pages go when `mmap` drops, after this body, so its
         // image record goes now, on every path that drops it (a failed load too), or a
         // library later mapped at the same address is profiled under this one's name.

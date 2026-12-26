@@ -161,6 +161,8 @@ pub enum DlError {
     },
     /// The DSO's TLS setup failed.
     Malformed,
+    /// Relocating the DSO failed.
+    Relocate(object::Error),
     /// Invalid DSO handle.
     InvalidHandle,
     /// Out of memory.
@@ -187,6 +189,9 @@ impl DlError {
             }
             Self::Malformed => {
                 c"The DSO is malformed somehow. Set `LD_DEBUG=all` for more information."
+            }
+            Self::Relocate(_) => {
+                c"Failed to relocate the DSO. Set `LD_DEBUG=all` for more information."
             }
             Self::InvalidHandle => c"Invalid DSO handle. Set `LD_DEBUG=all` for more information.",
             Self::Oom => c"Out of memory.",
@@ -231,7 +236,10 @@ impl fmt::Display for FatalDiagnostic<'_> {
         )?;
         if matches!(
             self.error,
-            DlError::Search { .. } | DlError::Open { .. } | DlError::Load { .. }
+            DlError::Search { .. }
+                | DlError::Open { .. }
+                | DlError::Load { .. }
+                | DlError::Relocate(_)
         ) {
             writeln!(f, "[ld.so]: {}", self.error.report())?;
         }
@@ -258,6 +266,7 @@ impl fmt::Display for DlError {
                 }
             },
             Self::Load { path, .. } => write!(f, "loading '{path}' failed"),
+            Self::Relocate(_) => f.write_str("relocating the DSO failed"),
             _ => f.write_str(self.repr().to_str().expect("loader messages are ASCII")),
         }
     }
@@ -272,6 +281,7 @@ impl core::error::Error for DlError {
             }
             | Self::Open { source, .. } => Some(source),
             Self::Load { source, .. } => Some(source),
+            Self::Relocate(source) => Some(source),
             Self::NotFound
             | Self::Search { .. }
             | Self::Malformed
@@ -376,8 +386,7 @@ mod tests {
     fn parse_error() -> object::Error {
         use object::read::elf::FileHeader as _;
         object::elf::FileHeader64::<object::NativeEndian>::parse(&[0u8; 4][..])
-            .err()
-            .expect("four bytes are not an ELF header")
+            .expect_err("four bytes are not an ELF header")
     }
 
     #[test]
@@ -443,6 +452,25 @@ mod tests {
             .and_then(Error::source)
             .expect("an invalid dynamic section keeps the object crate's error");
         assert!(object.downcast_ref::<object::Error>().is_some());
+
+        let relocate = DlError::Relocate(parse_error());
+        let object = relocate
+            .source()
+            .and_then(|error| error.downcast_ref::<object::Error>())
+            .expect("a relocation failure keeps the object crate's error");
+        assert_eq!(format!("{object}"), format!("{}", parse_error()));
+        let fatal = format!("{}", relocate.fatal("/bin/ion"));
+        assert!(
+            fatal.starts_with("[ld.so]: failed to link '/bin/ion': Relocate("),
+            "{fatal}"
+        );
+        assert!(
+            fatal.contains(&format!(
+                "\n[ld.so]: relocating the DSO failed: {}\n",
+                parse_error()
+            )),
+            "{fatal}"
+        );
 
         let opened = DlError::Open {
             path: "/lib/open.so".into(),
