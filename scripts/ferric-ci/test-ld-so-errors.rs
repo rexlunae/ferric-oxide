@@ -1178,6 +1178,8 @@ mod linker_tests {
         core::sync::atomic::AtomicUsize::new(0);
     static KEY_CLOSE_TWO_SECOND: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
+    static DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(usize::MAX);
 
     fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
         mutex
@@ -1429,6 +1431,10 @@ mod linker_tests {
         super::linker::begin_thread_exit();
         unsafe { super::header::pthread::run_destructor_stack() };
         unsafe { super::header::pthread::tls::run_all_destructors() };
+        DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.store(
+            super::linker::deferred_exit_unload_queue_capacity(),
+            Ordering::SeqCst,
+        );
         unsafe { syscall(SYS_EXIT, 0) };
         unreachable!("SYS_exit does not return")
     }
@@ -2608,6 +2614,7 @@ mod linker_tests {
         };
         assert_eq!(created, 0, "pthread_key_create failed");
         KEY_CLOSE_PLUGIN_KEY.store(key, Ordering::SeqCst);
+        DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.store(usize::MAX, Ordering::SeqCst);
 
         let ctx = Arc::new(KeyClosePluginContext {
             linker: _loader.linker,
@@ -2736,6 +2743,11 @@ mod linker_tests {
             _loader.linker.lock().pending_drop_depth(),
             0,
             "thread exit did not balance the pending-drop bookkeeping"
+        );
+        assert_eq!(
+            DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.load(Ordering::SeqCst),
+            0,
+            "the deferred unload queue retained heap capacity after release"
         );
     }
 

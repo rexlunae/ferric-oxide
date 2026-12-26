@@ -1144,6 +1144,13 @@ static THREAD_IS_EXITING: Cell<bool> = Cell::new(false);
 #[thread_local]
 static DEFERRED_EXIT_UNLOADS: RefCell<Vec<DeferredExitUnload>> = RefCell::new(Vec::new());
 
+/// Retained heap capacity of the calling thread's deferred-exit unload queue,
+/// for host tests that check release frees the buffer once the queue drains.
+#[cfg(test)]
+pub(crate) fn deferred_exit_unload_queue_capacity() -> usize {
+    DEFERRED_EXIT_UNLOADS.borrow().capacity()
+}
+
 /// Marks the calling thread as running its exit destructor passes.
 ///
 /// `exit_current_thread` calls this before the pthread cleanup stack runs. Until
@@ -1190,7 +1197,8 @@ fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>, interru
 /// dependency finalizer calls `pthread_exit`, the cleanup handler requeues only
 /// the active batch and the later queued batches remain in this shared queue
 /// for the release pass that `pthread_exit` runs before exiting, instead of
-/// being stranded on the abandoned stack.
+/// being stranded on the abandoned stack. Once the queue is empty, the release
+/// pass drops its heap allocation so an exiting worker retains no queue buffer.
 ///
 /// # Safety
 ///
@@ -1203,6 +1211,10 @@ pub(crate) unsafe fn release_deferred_exit_unloads() {
         let deferred = {
             let mut queue = DEFERRED_EXIT_UNLOADS.borrow_mut();
             if queue.is_empty() {
+                // Thread exit does not drop this thread-local, so an emptied
+                // vector would leak its heap buffer for every worker that
+                // deferred an unload.
+                drop(core::mem::take(&mut *queue));
                 break;
             }
             queue.remove(0)
