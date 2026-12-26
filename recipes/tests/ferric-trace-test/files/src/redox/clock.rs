@@ -8,6 +8,7 @@ use ferric_trace::abi;
 use ferric_trace::clock::ClockLine;
 use ferric_trace::kernel::{SYSCALL_ENTER, SYSCALL_EXIT};
 use ferric_trace::record::{HEADER_WORDS, WORD_BYTES};
+use ferric_trace::ring::SHARED_HEADER_WORDS;
 use syscall::{EBADF, SYS_WRITE};
 
 use super::{
@@ -24,11 +25,27 @@ const INTERVAL: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(1);
 /// Well below ring capacity even with syscall enter/exit and scheduling records.
 const BURST: usize = 64;
-/// Budget per CPU: total controlled traffic exceeds twice the combined ring capacity.
-/// The writing process may migrate; this does not pin or balance production across CPUs.
-const NOISE_PER_CPU: usize = (abi::CPU_RING_WORDS * 2)
-    .div_ceil(HEADER_WORDS * 2 + SYSCALL_ENTER.args().len() + SYSCALL_EXIT.args().len());
 const _: () = assert!(READ_LEN >= abi::CPU_RING_WORDS * WORD_BYTES);
+
+/// The data words in a ring mapped with `map_bytes` bytes, header page excluded.
+fn ring_data_words(map_bytes: usize) -> usize {
+    let header_bytes = SHARED_HEADER_WORDS * WORD_BYTES;
+    map_bytes.saturating_sub(header_bytes) / WORD_BYTES
+}
+
+/// Budget per CPU: total controlled traffic exceeds twice a 64 KiB ring's capacity, or the
+/// mapped ring's capacity when a host ring is smaller. The writing process may migrate; this
+/// does not pin or balance production across CPUs.
+fn noise_per_cpu(map_bytes: usize) -> usize {
+    let words = ring_data_words(map_bytes).min(abi::CPU_RING_WORDS);
+    (words * 2).div_ceil(HEADER_WORDS * 2 + SYSCALL_ENTER.args().len() + SYSCALL_EXIT.args().len())
+}
+
+/// Writes per poll: small enough that one burst cannot overflow a small host ring before the
+/// next poll drains it.
+fn burst_per_poll(map_bytes: usize) -> usize {
+    (ring_data_words(map_bytes) / 128).clamp(1, BURST)
+}
 
 struct Cpu {
     ring: CpuMap,
@@ -42,6 +59,8 @@ struct Capture {
     cpus: Vec<Cpu>,
     buffer: Vec<u8>,
     markers: Markers,
+    noise_per_cpu: usize,
+    burst: usize,
 }
 
 fn markers() -> Markers {
@@ -49,11 +68,11 @@ fn markers() -> Markers {
 }
 
 impl Capture {
-    fn new(cpus: &[u32]) -> Result<Self, Failure> {
+    fn new(cpus: &[u32], map_bytes: usize) -> Result<Self, Failure> {
         let cpus = cpus
             .iter()
             .map(|&cpu| {
-                let ring = CpuMap::open(STEP, cpu)?;
+                let ring = CpuMap::open(STEP, cpu, map_bytes)?;
                 let before = Counters::sample(&ring.view(STEP)?);
                 Ok(Cpu {
                     ring,
@@ -67,6 +86,8 @@ impl Capture {
             cpus,
             buffer: vec![0; READ_LEN],
             markers: markers(),
+            noise_per_cpu: noise_per_cpu(map_bytes),
+            burst: burst_per_poll(map_bytes),
         };
         capture.poll()?;
         capture.markers = markers();
@@ -148,11 +169,11 @@ fn measure(capture: &mut Capture, marker: &[u8]) -> Result<(Duration, usize), Fa
     let expected = capture
         .cpus
         .len()
-        .checked_mul(NOISE_PER_CPU)
+        .checked_mul(capture.noise_per_cpu)
         .ok_or_else(|| failure(STEP, "clock background write count overflows"))?;
     let mut issued = 0;
     while issued < expected || start.elapsed() < INTERVAL {
-        let burst = BURST.min(expected - issued);
+        let burst = capture.burst.min(expected - issued);
         for _ in 0..burst {
             write(marker)?;
         }
@@ -208,7 +229,7 @@ fn detail(line: &ClockLine, before: u64, after: u64, wall: Duration) -> Result<S
 ///
 /// Fails on malformed records, I/O errors, missing/duplicate writes, backward clocks or
 /// a calibrated clock's elapsed-time ratio outside the existing 0.5–2.0 interval.
-pub(super) fn check(cpus: &[u32]) -> Result<(), Failure> {
+pub(super) fn check(cpus: &[u32], map_bytes: usize) -> Result<(), Failure> {
     let text = read_text(STEP, abi::CLOCK_PATH)?;
     let line = ClockLine::parse(&text).map_err(|source| Failure {
         step: STEP,
@@ -218,7 +239,7 @@ pub(super) fn check(cpus: &[u32]) -> Result<(), Failure> {
             source,
         },
     })?;
-    let mut capture = Capture::new(cpus)?;
+    let mut capture = Capture::new(cpus, map_bytes)?;
     let marker = vec![0x5a; MARK_LEN + 2];
     command(STEP, "enable syscall")?;
     let measured = measure(&mut capture, &marker);

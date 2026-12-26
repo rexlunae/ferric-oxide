@@ -32,12 +32,13 @@
 //!   and, with the same scheme id and SQE tag, a `scheme.response` from another process with the
 //!   byte count as its result.
 //! - `trace-disable`: once `disable syscall scheme` returns, the same calls leave no record.
-//! - `trace-mmap`: every CPU's ring maps read-only (`PROT_READ`, `MAP_SHARED`), and the kernel
-//!   refuses a writable, unreadable, partial or private mapping and an `mprotect` to writable. With the
-//!   `syscall` events on again, the marker `write` is found by reading the mappings through a
-//!   `ferric_trace::ring::View`; `commit <end>` past `head` or inside a record is refused
-//!   and leaves `tail` alone, and `commit` of the end read moves `tail` there, after which a
-//!   read of the ring no longer gives the call.
+//! - `trace-mmap`: every CPU's ring maps read-only (`PROT_READ`, `MAP_SHARED`) at its whole size
+//!   (`CPU_MAP_BYTES` for an ordinary ring, the `host` file's ring size for a host ring), and
+//!   the kernel refuses a writable, unreadable, partial or private mapping and an `mprotect` to
+//!   writable. With the `syscall` events on again, the marker `write` is found by reading the
+//!   mappings through a `ferric_trace::ring::View`; `commit <end>` past `head` or inside a
+//!   record is refused and leaves `tail` alone, and `commit` of the end read moves `tail`
+//!   there, after which a read of the ring no longer gives the call.
 //! - `trace-fault`: with the `mm` events on, it writes to each page of a fresh anonymous
 //!   mapping (the kernel maps a page on first touch), unmaps it and `read`s `stats` into it,
 //!   which fails with `EFAULT`. Each page must have an `mm.page_fault` from user mode, a
@@ -79,7 +80,8 @@
 //!   with the wall time between them, within a factor of two, when the clock's tick length is
 //!   known (the KVM clock, the HPET); for the TSC only their order is checked, and the
 //!   frequency they imply is printed. Bounded mapped-ring polling keeps both markers and
-//!   every controlled load write while generating more than twice the combined rings' capacity.
+//!   every controlled load write while generating more than twice the combined capacity of
+//!   ordinary rings (less for a smaller host ring).
 //!   Each pass takes one peek per CPU, retains only matching counts/timestamps, then commits.
 //!   `FERRIC_TRACE_CLOCK` reports per-CPU head/tail/loss deltas and observed peak pending words.
 //! - `trace-cap`: a process that is not root cannot open the scheme by path, but can through
@@ -94,15 +96,14 @@
 //! When the kernel's `host` file reports host-visible rings (`ferric_trace::host`), the run
 //! starts with `trace-host-read`: a read of CPU 0's ring drains whole records, and `commit`
 //! is accepted, as for any ring (what the guest consumes stays visible to the host, which
-//! follows the producer's `oldest`). The steps above then run, except the three that map the
-//! rings, `trace-mmap`, `trace-mapping` and `trace-clock`, which print
-//! `FERRIC_TEST_SKIP <step>: host-visible rings cannot be mapped (#378)`. The file, not the
-//! boot environment's `FERRIC_TRACE_HOST`, decides, since the kernel can refuse that request;
-//! a malformed line fails as `trace-host`.
+//! follows the producer's `oldest`). The steps above then run as well, including the three
+//! that map the rings (`trace-mmap`, `trace-mapping` and `trace-clock`); they map each host
+//! ring at the whole size its `HostRingsLine::ring_bytes` gives. The file, not the boot
+//! environment's `FERRIC_TRACE_HOST`, decides, since the kernel can refuse that request; a
+//! malformed line fails as `trace-host`.
 //!
 //! `ferric-trace-test host-rings` prints nothing and exits 0 when the `host` file reports
-//! host-visible rings, 1 otherwise, for scripts such as the smoke image's `trace-capture`
-//! step, which maps the rings.
+//! host-visible rings, 1 otherwise, for scripts that need to know.
 //!
 //! `ferric-trace-test crash` runs the crash-dump test instead (`kernel.trace_crash`): on a
 //! crash-test kernel's first boot it panics the kernel on purpose (`trace-crash-armed`), and on

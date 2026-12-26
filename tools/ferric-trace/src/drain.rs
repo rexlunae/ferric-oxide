@@ -8,11 +8,12 @@
 //! (kernels before T3d do not).
 //!
 //! Each CPU is read in one of two ways ([`Via`]). Through the mapping (`Via::Map`), the ring
-//! is mapped read-only (`ferric_trace_map::Mapping`, Redox only), records are copied out of
-//! it with [`View`], and each copy is consumed with `commit <end>` only after it was written
-//! to the output, so a capture that dies keeps every record it took from the ring. Without it
-//! (`Via::Read`), `cpu/<n>` is read, which consumes as it copies. `Via::Auto`, the default,
-//! maps where it can and reads otherwise (a kernel before T3a, or a host stand-in).
+//! is mapped read-only (`ferric_trace_map::Mapping`, Redox only), at its whole size
+//! (`CPU_MAP_BYTES`, or the host ring size from the scheme's `host` file), records are copied
+//! out of it with [`View`], and each copy is consumed with `commit <end>` only after it was
+//! written to the output, so a capture that dies keeps every record it took from the ring.
+//! Without it (`Via::Read`), `cpu/<n>` is read, which consumes as it copies. `Via::Auto`, the
+//! default, maps where it can and reads otherwise (a kernel before T3a, or a host stand-in).
 //!
 //! The capture is a snapshot: a CPU is drained until it has given the bytes `stats.start`
 //! listed as pending for it, or until a read returns 0 bytes (the ring is empty), whichever
@@ -41,6 +42,7 @@ use std::thread;
 use std::time::Duration;
 
 use ferric_trace::abi::{self, CpuCommand, LineError, StatsLine};
+use ferric_trace::host::HostRingsLine;
 use ferric_trace::record::WORD_BYTES;
 use ferric_trace::ring::{ReadError, View, ViewError, Words};
 
@@ -268,12 +270,13 @@ fn drain_into(scheme: &Path, dir: &Path, via: Via) -> Result<Vec<CpuDrained>, Dr
     fs::write(&marker, "ferric-trace capture did not finish\n").map_err(io_error(&marker))?;
     copy_clock(scheme, &dir.join(crate::capture::CLOCK))?;
     let start = snapshot(scheme, &dir.join(STATS_START))?;
+    let map_bytes = ring_map_bytes(scheme);
     let mut drained = Vec::with_capacity(start.len());
     for line in &start {
         let from = scheme.join(abi::CPU_DIR).join(line.cpu.to_string());
         let to = dir.join(format!("cpu{}", line.cpu));
         let budget = line.pending.saturating_mul(WORD_BYTES as u64);
-        let (bytes, mapped) = drain_cpu(&from, &to, budget, via)?;
+        let (bytes, mapped) = drain_cpu(&from, &to, budget, via, map_bytes)?;
         drained.push(CpuDrained {
             cpu: line.cpu,
             bytes,
@@ -288,11 +291,28 @@ fn drain_into(scheme: &Path, dir: &Path, via: Via) -> Result<Vec<CpuDrained>, Dr
     Ok(drained)
 }
 
-/// Drains CPU file `from` into a new file `to` until `budget` bytes, through the mapping or
-/// by reading as `via` says, and returns the bytes saved and whether the mapping was used.
-fn drain_cpu(from: &Path, to: &Path, budget: u64, via: Via) -> Result<(u64, bool), DrainError> {
+/// The bytes to map for a CPU ring of the scheme at `scheme`: [`abi::CPU_MAP_BYTES`] for an
+/// ordinary ring, or the host rings' size from the scheme's `host` file when it reports
+/// host-visible rings. A missing or unreadable file means ordinary rings.
+fn ring_map_bytes(scheme: &Path) -> usize {
+    let text = fs::read_to_string(scheme.join(abi::HOST_PATH)).ok();
+    text.and_then(|text| HostRingsLine::parse(&text).ok())
+        .and_then(|line| line.ring_bytes())
+        .unwrap_or(abi::CPU_MAP_BYTES)
+}
+
+/// Drains CPU file `from` into a new file `to` until `budget` bytes, through the mapping of
+/// `map_bytes` or by reading as `via` says, and returns the bytes saved and whether the
+/// mapping was used.
+fn drain_cpu(
+    from: &Path,
+    to: &Path,
+    budget: u64,
+    via: Via,
+    map_bytes: usize,
+) -> Result<(u64, bool), DrainError> {
     if via != Via::Read {
-        match map::open(from) {
+        match map::open(from, map_bytes) {
             Ok(cpu) => return map::drain(&cpu, from, to, budget).map(|bytes| (bytes, true)),
             Err(err) if via == Via::Map => return Err(err),
             // A ring that cannot be mapped is read instead.
@@ -324,8 +344,8 @@ mod map {
         map: Mapping,
     }
 
-    /// Opens CPU file `path` for reading and `commit`, and maps its ring.
-    pub(super) fn open(path: &Path) -> Result<Cpu, DrainError> {
+    /// Opens CPU file `path` for reading and `commit`, and maps its `map_bytes`-long ring.
+    pub(super) fn open(path: &Path, map_bytes: usize) -> Result<Cpu, DrainError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -337,8 +357,8 @@ mod map {
         };
         let fd = usize::try_from(file.as_raw_fd())
             .map_err(|_| map_error(io::Error::from(ErrorKind::InvalidInput)))?;
-        let map =
-            Mapping::ring(fd).map_err(|err| map_error(io::Error::from_raw_os_error(err.errno)))?;
+        let map = Mapping::ring_sized(fd, map_bytes)
+            .map_err(|err| map_error(io::Error::from_raw_os_error(err.errno)))?;
         Ok(Cpu { file, map })
     }
 
@@ -366,7 +386,7 @@ mod map {
     pub(super) enum Cpu {}
 
     /// Fails: nothing maps off Redox.
-    pub(super) fn open(path: &Path) -> Result<Cpu, DrainError> {
+    pub(super) fn open(path: &Path, _map_bytes: usize) -> Result<Cpu, DrainError> {
         Err(DrainError::Map {
             path: path.to_owned(),
             source: io::Error::from(ErrorKind::Unsupported),
@@ -952,6 +972,21 @@ mod tests {
             assert_eq!(via.to_string().parse::<Via>().ok(), Some(via));
         }
         assert!("mmap".parse::<Via>().is_err());
+    }
+
+    #[test]
+    fn host_rings_map_their_whole_size() {
+        let scheme = stand_in_scheme();
+        assert_eq!(ring_map_bytes(scheme.path()), abi::CPU_MAP_BYTES);
+        fs::write(
+            scheme.path().join(abi::HOST_PATH),
+            "phys 0x2000000 cpus 2 kib 4096\n",
+        )
+        .expect("write");
+        assert_eq!(ring_map_bytes(scheme.path()), 4096 + 4096 * 1024);
+        // Without host rings the file is empty, as on an ordinary kernel.
+        fs::write(scheme.path().join(abi::HOST_PATH), "").expect("write");
+        assert_eq!(ring_map_bytes(scheme.path()), abi::CPU_MAP_BYTES);
     }
 
     #[test]

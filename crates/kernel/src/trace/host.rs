@@ -15,8 +15,9 @@
 //! writing guest memory (`ferric-trace follow`). Readers in the guest drain host rings
 //! through `kernel.trace/cpu/<n>` as they drain any other (`scheme::trace`), and what they
 //! consume stays visible to the host: an overtaken host observer resumes at the ring's
-//! `oldest` position, which only the producer moves, not at `tail`. Mapping host rings fails,
-//! because the region's pages are not frames the frame allocator can hand to a grant.
+//! `oldest` position, which only the producer moves, not at `tail`. They can also map a host
+//! ring read-only: the trace scheme borrows its pages from the reserved region as a physical
+//! grant (`scheme::shared_frames::map_physical_frames`).
 //!
 //! Since the kernel can refuse the request, the `kernel.trace/host` file ([`line()`]) is what
 //! says whether there are host rings: tests and scripts in the guest decide from it.
@@ -31,12 +32,47 @@ use ferric_trace::host::{self, HostRingsLine, Published, RegionLayout, RingSize,
 use rmm::BumpAllocator;
 use spin::Once;
 
-use crate::{cpu_set::MAX_CPU_COUNT, memory::RmmA, reserved::Region};
+use crate::{
+    cpu_set::MAX_CPU_COUNT,
+    memory::{Frame, RmmA},
+    reserved::Region,
+};
 
 /// The region [`reserve`] took and its layout.
 struct HostRegion {
     region: Region,
     layout: RegionLayout,
+}
+
+/// One CPU's ring in the host region: its words, header page first, and the physical page
+/// run that holds them.
+#[derive(Clone, Copy)]
+pub struct HostRing {
+    words: &'static [AtomicU64],
+    phys: Frame,
+    pages: usize,
+}
+
+impl HostRing {
+    /// The ring's words, header page first.
+    pub fn words(self) -> &'static [AtomicU64] {
+        self.words
+    }
+
+    /// The physical frame of the ring's first page, its header.
+    pub fn phys(self) -> Frame {
+        self.phys
+    }
+
+    /// The number of pages the ring spans, its header page included.
+    pub fn pages(self) -> usize {
+        self.pages
+    }
+
+    /// The bytes the ring spans, its header page included: what a reader maps for it.
+    pub fn bytes(self) -> usize {
+        self.words.len().saturating_mul(size_of::<AtomicU64>())
+    }
 }
 
 /// The region, once [`reserve`] took it.
@@ -111,9 +147,8 @@ pub fn cpus() -> usize {
     REGION.get().map_or(0, |host| host.layout.cpus())
 }
 
-/// CPU `cpu`'s ring words in the region, header page first, or `None` when the region has no
-/// ring for it.
-pub fn ring_words(cpu: usize) -> Option<&'static [AtomicU64]> {
+/// CPU `cpu`'s ring in the region, or `None` when the region has no ring for it.
+pub fn ring(cpu: usize) -> Option<HostRing> {
     let host = REGION.get()?;
     let entry = host.layout.entry(cpu)?;
     let words = host.region.words();
@@ -123,7 +158,11 @@ pub fn ring_words(cpu: usize) -> Option<&'static [AtomicU64]> {
             .checked_div(size_of::<AtomicU64>())
     };
     let start = in_words(entry.offset)?;
-    words.get(start..start.checked_add(in_words(entry.bytes)?)?)
+    let words = words.get(start..start.checked_add(in_words(entry.bytes)?)?)?;
+    let offset = usize::try_from(entry.offset).ok()?;
+    let bytes = usize::try_from(entry.bytes).ok()?;
+    let (phys, pages) = host.region.frames(offset, bytes)?;
+    Some(HostRing { words, phys, pages })
 }
 
 /// Writes the directory and logs where the region is, once, after every ring in it was made

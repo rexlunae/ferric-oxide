@@ -17,6 +17,9 @@ use core::{fmt, sync::atomic::AtomicU64};
 
 use rmm::{Arch, PhysicalAddress};
 
+#[cfg(feature = "trace_host")]
+mod pages;
+
 use crate::memory::{RmmA, PAGE_SIZE};
 #[cfg(any(feature = "trace_crash", feature = "log_persist"))]
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
@@ -131,9 +134,24 @@ impl Region {
     }
 
     /// The region's size in bytes.
-    #[cfg(any(feature = "trace_crash", feature = "log_persist"))]
+    #[cfg(any(
+        feature = "trace_crash",
+        feature = "log_persist",
+        feature = "trace_host"
+    ))]
     pub fn bytes(&self) -> usize {
-        self.words * size_of::<AtomicU64>()
+        self.words.saturating_mul(size_of::<AtomicU64>())
+    }
+
+    /// The physical frames covering the `bytes` at byte `offset` in the region, as their
+    /// first frame and page count, or `None` when the range is not page aligned or lies
+    /// outside the region. The pages stay reserved for the kernel's life, so a mapping of
+    /// them can borrow them rather than hold frame references.
+    #[cfg(feature = "trace_host")]
+    pub fn frames(&self, offset: usize, bytes: usize) -> Option<(crate::memory::Frame, usize)> {
+        let (phys, pages) = pages::range(self.base, self.bytes(), offset, bytes, PAGE_SIZE)?;
+        let frame = crate::memory::Frame::containing(PhysicalAddress::new(phys));
+        Some((frame, pages))
     }
 
     /// The region's memory, as words. Called once the physical map exists (from `kmain`).

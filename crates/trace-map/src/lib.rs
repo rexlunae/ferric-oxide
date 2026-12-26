@@ -1,10 +1,12 @@
 //! Maps a CPU's kernel trace ring read-only into this process, on Redox.
 //!
 //! The `kernel.trace` scheme lets a reader `mmap` a `cpu/<n>` descriptor instead of reading
-//! it ([`ferric_trace::abi`], "Mapping a ring"): [`CPU_MAP_BYTES`] from offset 0, `PROT_READ`
-//! and `MAP_SHARED` only. `Mapping::ring` makes that mapping and `Mapping::words` hands
-//! out its words, which [`ferric_trace::ring::View`] reads in place. Consuming what was read
-//! is a `commit <end>` written to the same descriptor
+//! it ([`ferric_trace::abi`], "Mapping a ring"): the whole ring from offset 0, `PROT_READ`
+//! and `MAP_SHARED` only. `Mapping::ring` maps an ordinary ring ([`CPU_MAP_BYTES`]) and
+//! `Mapping::ring_sized` maps a host-visible ring of the size its `host` file names
+//! (`ferric_trace::host::HostRingsLine::ring_bytes`); `Mapping::words` hands out the mapped
+//! words, which [`ferric_trace::ring::View`] reads in place. Consuming what was read is a
+//! `commit <end>` written to the same descriptor
 //! ([`CpuCommand::Commit`](ferric_trace::abi::CpuCommand::Commit)), which this crate leaves
 //! to the caller.
 //!

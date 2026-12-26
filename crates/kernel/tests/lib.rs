@@ -59,6 +59,8 @@ mod uart_tx_tests;
 #[cfg(test)]
 mod tlb_ack;
 #[cfg(test)]
+mod trace_host_map;
+#[cfg(test)]
 mod wait_support;
 #[cfg(test)]
 use wait_support::{context, percpu};
