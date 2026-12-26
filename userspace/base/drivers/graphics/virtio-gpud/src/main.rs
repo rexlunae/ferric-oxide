@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use driver_graphics::GraphicsAdapter;
 use event::{user_data, EventQueue};
 use pcid_interface::PciFunctionHandle;
-use virtio_core::utils::VolatileCell;
+use virtio_core::utils::MmioCell;
 
 mod scheme;
 
@@ -42,12 +42,12 @@ const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
 #[repr(C)]
 pub struct GpuConfig {
     /// Signals pending events to the driver.
-    pub events_read: VolatileCell<u32>, // read-only
+    pub events_read: MmioCell<u32>, // read-only
     /// Clears pending events in the device (write-to-clear).
-    pub events_clear: VolatileCell<u32>, // write-only
+    pub events_clear: MmioCell<u32>, // write-only
 
-    pub num_scanouts: VolatileCell<u32>,
-    pub num_capsets: VolatileCell<u32>,
+    pub num_scanouts: MmioCell<u32>,
+    pub num_capsets: MmioCell<u32>,
 }
 
 impl GpuConfig {

@@ -24,7 +24,7 @@
 use static_assertions::const_assert_eq;
 
 use super::DeviceStatusFlags;
-use crate::utils::VolatileCell;
+use crate::utils::MmioCell;
 
 /// [4.1.4 Virtio Structure PCI Capabilities](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html#x1-1240004)
 #[derive(Debug, Copy, Clone)]
@@ -76,67 +76,67 @@ pub struct CommonCfg {
     /// The driver uses this to select which feature bits device_feature shows.
     /// Value 0x0 selects Feature Bits 0 to 31, 0x1 selects Feature Bits 32 to 63, etc.
     /// read-write
-    pub device_feature_select: VolatileCell<u32>,
+    pub device_feature_select: MmioCell<u32>,
     /// The device uses this to report which feature bits it is offering to the driver:
     /// the driver writes to device_feature_select to select which feature bits are presented.
     /// read-only for driver
-    pub device_feature: VolatileCell<u32>,
+    pub device_feature: MmioCell<u32>,
     /// The driver uses this to select which feature bits driver_feature shows.
     /// Value 0x0 selects Feature Bits 0 to 31, 0x1 selects Feature Bits 32 to 63, etc.
     /// read-write
-    pub driver_feature_select: VolatileCell<u32>,
+    pub driver_feature_select: MmioCell<u32>,
     /// The driver writes this to accept feature bits offered by the device.
     /// Driver Feature Bits selected by driver_feature_select.
     /// read-write
-    pub driver_feature: VolatileCell<u32>,
+    pub driver_feature: MmioCell<u32>,
     /// The driver sets the Configuration Vector for MSI-X.
     /// read-write
-    pub config_msix_vector: VolatileCell<u16>,
+    pub config_msix_vector: MmioCell<u16>,
     /// The device specifies the maximum number of virtqueues supported here.
     /// read-only for driver
-    pub num_queues: VolatileCell<u16>,
+    pub num_queues: MmioCell<u16>,
     /// The driver writes the device status here (see 2.1).
     /// Writing 0 into this field resets the device.
     /// read-write
-    pub device_status: VolatileCell<DeviceStatusFlags>,
+    pub device_status: MmioCell<DeviceStatusFlags>,
     /// Configuration atomicity value. The device changes this every time the
     /// configuration noticeably changes.
     /// read-only for driver
-    pub config_generation: VolatileCell<u8>,
+    pub config_generation: MmioCell<u8>,
 
     // About a specific virtqueue.
     /// Queue Select. The driver selects which virtqueue the following fields refer to.
     /// read-write
-    pub queue_select: VolatileCell<u16>,
+    pub queue_select: MmioCell<u16>,
     /// Queue Size. On reset, specifies the maximum queue size supported by the device.
     /// This can be modified by the driver to reduce memory requirements.
     /// A 0 means the queue is unavailable.
     /// read-write
-    pub queue_size: VolatileCell<u16>,
+    pub queue_size: MmioCell<u16>,
     /// The driver uses this to specify the queue vector for MSI-X.
     /// read-write
-    pub queue_msix_vector: VolatileCell<u16>,
+    pub queue_msix_vector: MmioCell<u16>,
     /// The driver uses this to selectively prevent the device from executing
     /// requests from this virtqueue. 1 - enabled; 0 - disabled.
     /// read-write
-    pub queue_enable: VolatileCell<u16>,
+    pub queue_enable: MmioCell<u16>,
     /// The driver reads this to calculate the offset from start of Notification
     /// structure at which this virtqueue is located. Note: this is not an offset
     /// in bytes. See 4.1.4.4 below.
     /// read-only for driver
-    pub queue_notify_off: VolatileCell<u16>,
+    pub queue_notify_off: MmioCell<u16>,
     /// The driver writes the physical address of Descriptor Area here.
     /// See section 2.6.
     /// read-write
-    pub queue_desc: VolatileCell<u64>,
+    pub queue_desc: MmioCell<u64>,
     /// The driver writes the physical address of Driver Area here.
     /// See section 2.6.
     /// read-write
-    pub queue_driver: VolatileCell<u64>,
+    pub queue_driver: MmioCell<u64>,
     /// The driver writes the physical address of Device Area here.
     /// See section 2.6.
     /// read-write
-    pub queue_device: VolatileCell<u64>,
+    pub queue_device: MmioCell<u64>,
     /// This field exists only if VIRTIO_F_NOTIF_CONFIG_DATA has been negotiated.
     /// The driver will use this value to put it in the ’virtqueue number’ field
     /// in the available buffer notification structure. See section 4.1.5.2. Note:
@@ -146,11 +146,11 @@ pub struct CommonCfg {
     /// another value, for example an internal virtqueue identifier, or an internal
     /// offset related to the virtqueue number.
     /// read-only for driver
-    pub queue_notify_data: VolatileCell<u16>,
+    pub queue_notify_data: MmioCell<u16>,
     /// The driver uses this to selectively reset the queue. This field exists
     /// only if VIRTIO_F_RING_RESET has been negotiated. (see 2.6.1).
     /// read-write
-    pub queue_reset: VolatileCell<u16>,
+    pub queue_reset: MmioCell<u16>,
 }
 
 //TODO: why does this fail on x86?
@@ -175,3 +175,37 @@ const_assert_eq!(size_of::<PciCapabilityNotify>(), 17);
 
 /// Vector value used to disable MSI for queue
 pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+
+#[cfg(test)]
+mod tests {
+    use core::mem::MaybeUninit;
+
+    use super::CommonCfg;
+    use crate::spec::DeviceStatusFlags;
+    use crate::utils::MmioCell;
+
+    fn assert_mmio_cell<T>(_: &MmioCell<T>) {}
+
+    #[test]
+    fn common_cfg_registers_use_mmio_cells_and_round_trip() {
+        let mut cfg = MaybeUninit::<CommonCfg>::zeroed();
+        // SAFETY: every field is an unsigned integer or a bitflags wrapper around `u8`, so
+        // the all-zero bit pattern is valid.
+        let cfg = unsafe { &mut *cfg.as_mut_ptr() };
+
+        assert_mmio_cell(&cfg.device_status);
+        assert_mmio_cell(&cfg.queue_desc);
+        assert_mmio_cell(&cfg.config_generation);
+
+        let status = DeviceStatusFlags::ACKNOWLEDGE
+            | DeviceStatusFlags::DRIVER
+            | DeviceStatusFlags::FEATURES_OK;
+        cfg.device_status.set(status);
+        assert_eq!(cfg.device_status.get(), status);
+
+        cfg.queue_desc.set(0x0123_4567_89ab_cdef);
+        assert_eq!(cfg.queue_desc.get(), 0x0123_4567_89ab_cdef);
+
+        assert_eq!(size_of::<CommonCfg>(), 64);
+    }
+}

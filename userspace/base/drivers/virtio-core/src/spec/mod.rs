@@ -1,4 +1,4 @@
-//! https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html
+//! <https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html>
 //!
 //! This file contains comments copied from the VirtIO specification which are
 //! licensed under the following conditions:
@@ -41,6 +41,20 @@ bitflags::bitflags! {
         const DRIVER_OK = 4;
         /// Indicates that the device has experienced an error from which it can’t recover.
         const DEVICE_NEEDS_RESET = 64;
+    }
+}
+
+impl crate::utils::MmioRegister for DeviceStatusFlags {
+    type Repr = u8;
+
+    #[inline]
+    fn into_repr(self) -> Self::Repr {
+        self.bits()
+    }
+
+    #[inline]
+    fn from_repr(repr: Self::Repr) -> Self {
+        Self::from_bits_retain(repr)
     }
 }
 
