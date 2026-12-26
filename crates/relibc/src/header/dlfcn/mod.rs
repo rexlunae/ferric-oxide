@@ -17,7 +17,7 @@ use crate::{
     c_str::CStr,
     ld_so::{
         dso::DSO,
-        linker::{DlError, Resolve, ScopeKind},
+        linker::{DlError, Resolve, ScopeKind, complete_unload_batch},
         tcb::Tcb,
     },
     platform::types::{c_char, c_int, c_void},
@@ -183,8 +183,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
         linker.unload(obj)
     };
     while !to_drop.is_empty() {
-        drop(to_drop);
-        to_drop = unsafe { (*linker_ptr).lock().finish_drop_and_drain() };
+        to_drop = unsafe { complete_unload_batch(&*linker_ptr, to_drop) };
     }
     0
 }

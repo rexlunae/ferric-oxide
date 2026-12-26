@@ -447,6 +447,10 @@ mod sync {
     pub fn lock_acquisitions() -> usize {
         ACQUISITIONS.with(Cell::get)
     }
+
+    pub fn is_locked() -> bool {
+        LOCK_DEPTH.with(|depth| depth.get() != 0)
+    }
 }
 
 mod access {
@@ -1029,15 +1033,17 @@ mod linker_tests {
         LOADER_TEST_LOCK,
         debug::{_dl_debug_state, _r_debug, RTLDState},
         dlfcn::{RTLD_DEFAULT, RTLD_GLOBAL, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym},
+        dso::DSO,
         error::Errno,
         header::errno::ENOENT,
-        linker::{Config, GLOBAL_SCOPE, Linker, Me, Scope},
+        linker::{Config, GLOBAL_SCOPE, Linker, Me, Scope, complete_unload_batch},
         tcb::Tcb,
     };
     use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
     use core::{
         cell::{Cell, RefCell},
         ffi::c_void,
+        mem::size_of,
         ptr,
     };
     use object::{
@@ -1046,10 +1052,32 @@ mod linker_tests {
         pod::bytes_of,
     };
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UnloadEvent {
+        Fini {
+            tag: &'static str,
+            base: usize,
+            link_map_present: bool,
+            state: RTLDState,
+            mapped: bool,
+            loader_lock_held: bool,
+            lock_acquisitions: usize,
+        },
+        Debug {
+            state: RTLDState,
+            empty: bool,
+        },
+        Unmap {
+            addr: usize,
+        },
+    }
+
     std::thread_local! {
         static FS: RefCell<Option<HostFs>> = const { RefCell::new(None) };
         static DEBUG_EVENTS: RefCell<Vec<(RTLDState, bool)>> = const { RefCell::new(Vec::new()) };
         static INJECT_LOAD_ON_RT_DELETE: Cell<bool> = const { Cell::new(false) };
+        static FINI_BASES: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+        static UNLOAD_TIMELINE: RefCell<Vec<UnloadEvent>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Host filesystem and mapping table used by the real loader during these
@@ -1075,6 +1103,12 @@ mod linker_tests {
         fn index(&self, path: &str) -> Option<usize> {
             let name = path.rsplit('/').next().unwrap_or(path);
             self.files.iter().position(|(file, _)| *file == name)
+        }
+
+        pub(crate) fn is_mapped(&self, addr: usize) -> bool {
+            self.mappings
+                .iter()
+                .any(|mapping| mapping.as_ptr() as usize == addr)
         }
 
         pub(crate) fn accessible(&self, path: &str) -> Result<(), Errno> {
@@ -1143,6 +1177,11 @@ mod linker_tests {
             match position {
                 Some(index) => {
                     self.mappings.remove(index);
+                    UNLOAD_TIMELINE.with(|timeline| {
+                        timeline.borrow_mut().push(UnloadEvent::Unmap {
+                            addr: addr as usize,
+                        });
+                    });
                     Ok(())
                 }
                 None => Err(Errno(22)),
@@ -1164,6 +1203,11 @@ mod linker_tests {
             (debug.state, debug.is_empty())
         };
         DEBUG_EVENTS.with(|events| events.borrow_mut().push((state, empty)));
+        UNLOAD_TIMELINE.with(|timeline| {
+            timeline
+                .borrow_mut()
+                .push(UnloadEvent::Debug { state, empty });
+        });
         if state == RTLDState::RtDelete {
             assert_loader_lock_held();
             if INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.get()) {
@@ -1221,6 +1265,63 @@ mod linker_tests {
 
     fn debug_events() -> Vec<(RTLDState, bool)> {
         DEBUG_EVENTS.with(|events| events.borrow().clone())
+    }
+
+    fn clear_unload_timeline() {
+        UNLOAD_TIMELINE.with(|timeline| timeline.borrow_mut().clear());
+    }
+
+    fn unload_timeline() -> Vec<UnloadEvent> {
+        UNLOAD_TIMELINE.with(|timeline| timeline.borrow().clone())
+    }
+
+    fn set_fini_base(tag: &'static str, base: usize) {
+        FINI_BASES.with(|bases| {
+            let mut bases = bases.borrow_mut();
+            bases.retain(|(name, _)| *name != tag);
+            bases.push((tag, base));
+        });
+    }
+
+    fn observe_fini(tag: &'static str) {
+        let base = FINI_BASES.with(|bases| {
+            bases
+                .borrow()
+                .iter()
+                .find(|(name, _)| *name == tag)
+                .map(|(_, base)| *base)
+                .expect("finalizer test registered the DSO base")
+        });
+        let (link_map_present, state) = {
+            let debug = _r_debug.lock();
+            (debug.contains(base), debug.state)
+        };
+        let mapped = with_fs(|fs| fs.is_mapped(base)).unwrap_or(false);
+        let loader_lock_held = super::sync::is_locked();
+        let lock_acquisitions = super::sync::lock_acquisitions();
+        UNLOAD_TIMELINE.with(|timeline| {
+            timeline.borrow_mut().push(UnloadEvent::Fini {
+                tag,
+                base,
+                link_map_present,
+                state,
+                mapped,
+                loader_lock_held,
+                lock_acquisitions,
+            });
+        });
+    }
+
+    unsafe extern "C" fn fini_single() {
+        observe_fini("libfini.so");
+    }
+
+    unsafe extern "C" fn fini_a() {
+        observe_fini("liba.so");
+    }
+
+    unsafe extern "C" fn fini_b() {
+        observe_fini("libb.so");
     }
 
     fn global_scope_empty() -> bool {
@@ -1340,6 +1441,17 @@ mod linker_tests {
     /// soname, dependencies and exported symbols, and a one-bucket SysV hash
     /// table covering the null symbol plus `symbols`.
     fn object(soname: &str, deps: &[&str], symbols: &[(&str, u64)]) -> Vec<u8> {
+        object_with_fini(soname, deps, symbols, &[])
+    }
+
+    /// Like [`object`], with a `DT_FINI_ARRAY` holding `fini` (called in reverse
+    /// order, as the loader does).
+    fn object_with_fini(
+        soname: &str,
+        deps: &[&str],
+        symbols: &[(&str, u64)],
+        fini: &[unsafe extern "C" fn()],
+    ) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let soname_offset = intern(&mut strtab, soname);
         let dep_offsets: Vec<u32> = deps.iter().map(|dep| intern(&mut strtab, dep)).collect();
@@ -1381,7 +1493,8 @@ mod linker_tests {
             hash.extend_from_slice(bytes_of(&U32::new(E, next)));
         }
 
-        let dynamic_count = 7 + deps.len();
+        let fini_bytes = fini.len() * size_of::<usize>();
+        let dynamic_count = 7 + deps.len() + usize::from(!fini.is_empty()) * 2;
         let mut cursor = (HEADER_SIZE + 2 * PHDR_SIZE).next_multiple_of(8);
         let dynamic_offset = cursor;
         cursor += dynamic_count * DYN_SIZE;
@@ -1393,6 +1506,9 @@ mod linker_tests {
         cursor = cursor.next_multiple_of(8);
         let symtab_offset = cursor;
         cursor += symtab.len();
+        cursor = cursor.next_multiple_of(8);
+        let fini_offset = cursor;
+        cursor += fini_bytes;
         let total = cursor;
 
         let mut bytes = vec![0u8; total];
@@ -1424,6 +1540,13 @@ mod linker_tests {
         put(&mut bytes, hash_offset, &hash);
         put(&mut bytes, strtab_offset, &strtab);
         put(&mut bytes, symtab_offset, &symtab);
+        for (index, entry) in fini.iter().enumerate() {
+            put(
+                &mut bytes,
+                fini_offset + index * size_of::<usize>(),
+                &(*entry as usize).to_ne_bytes(),
+            );
+        }
 
         let mut entries = Vec::with_capacity(dynamic_count);
         entries.push((elf::DT_HASH, hash_offset as u64));
@@ -1434,6 +1557,10 @@ mod linker_tests {
         entries.push((elf::DT_SONAME, u64::from(soname_offset)));
         for offset in dep_offsets {
             entries.push((elf::DT_NEEDED, u64::from(offset)));
+        }
+        if !fini.is_empty() {
+            entries.push((elf::DT_FINI_ARRAY, fini_offset as u64));
+            entries.push((elf::DT_FINI_ARRAYSZ, fini_bytes as u64));
         }
         entries.push((elf::DT_NULL, 0));
         assert_eq!(entries.len(), dynamic_count);
@@ -1602,7 +1729,12 @@ mod linker_tests {
         drop(snapshot);
         let to_drop = _loader.linker.lock().end_phdr_iter();
         assert!(!to_drop.is_empty());
-        drop(to_drop);
+        assert!(
+            debug_events().is_empty(),
+            "the rendezvous must wait for the finalizers"
+        );
+        let remaining = complete_unload_batch(_loader.linker, to_drop);
+        assert!(remaining.is_empty());
         assert_eq!(
             debug_events(),
             vec![
@@ -1612,8 +1744,6 @@ mod linker_tests {
         );
         assert!(_r_debug.lock().is_empty());
         assert!(global_scope_empty());
-        let remaining = _loader.linker.lock().finish_drop_and_drain();
-        assert!(remaining.is_empty());
     }
 
     #[test]
@@ -1681,35 +1811,203 @@ mod linker_tests {
         let to_drop = _loader.linker.lock().end_phdr_iter();
         assert_eq!(to_drop.len(), 2, "both deferred DSOs detach together");
         assert_eq!(super::sync::lock_acquisitions(), 1);
+        assert!(
+            debug_events().is_empty(),
+            "the rendezvous must wait for the finalizers"
+        );
         let events = vec![
             (RTLDState::RtDelete, false),
             (RTLDState::RtConsistent, false),
             (RTLDState::RtDelete, false),
             (RTLDState::RtConsistent, true),
         ];
+        let before_complete = super::sync::lock_acquisitions();
+        let remaining = complete_unload_batch(_loader.linker, to_drop);
+        assert!(remaining.is_empty());
+        assert_eq!(
+            super::sync::lock_acquisitions(),
+            before_complete + 1,
+            "one loader lock acquisition must announce and unmap the whole batch"
+        );
         assert_eq!(
             debug_events(),
             events,
             "rendezvous must happen while detaching under the held loader lock"
         );
         assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+    }
+    #[test]
+    fn dt_fini_runs_before_link_map_detach_and_unmap() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libfini.so",
+            object_with_fini("libfini.so", &[], &[("fini_only", 0x40)], &[fini_single]),
+        )]);
+        let _recorder = DebugRecorder::install();
+        let handle = open_library(c"libfini.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null(), "loading libfini.so failed");
+        let base = unsafe { (*handle.cast::<DSO>()).base as usize };
+        set_fini_base("libfini.so", base);
+        clear_debug_events();
+        clear_unload_timeline();
+        assert_eq!(unsafe { dlclose(handle) }, 0);
 
-        // Hold the loader lock while dropping the detached batch: a lock
-        // acquisition in LinkMapHandle::drop would re-enter it and fail.
-        let held = _loader.linker.lock();
-        let acquisitions = super::sync::lock_acquisitions();
-        drop(to_drop);
+        let timeline = unload_timeline();
         assert_eq!(
-            super::sync::lock_acquisitions(),
-            acquisitions,
-            "dropping detached DSOs must not acquire the loader lock"
+            timeline.len(),
+            4,
+            "expected a finalizer, two rendezvous notifications and one unmap: {timeline:?}"
+        );
+        let UnloadEvent::Fini {
+            tag,
+            base: observed_base,
+            link_map_present,
+            state,
+            mapped,
+            loader_lock_held,
+            ..
+        } = timeline[0]
+        else {
+            panic!("first unload event was not the finalizer: {timeline:?}");
+        };
+        assert_eq!(tag, "libfini.so");
+        assert_eq!(observed_base, base);
+        assert!(
+            link_map_present,
+            "DT_FINI must observe its link-map entry still present"
         );
         assert_eq!(
-            debug_events(),
-            events,
-            "dropping detached DSOs must not announce another rendezvous"
+            state,
+            RTLDState::RtConsistent,
+            "DT_FINI must observe RtConsistent"
         );
-        drop(held);
+        assert!(mapped, "DT_FINI must run before the mapping is unmapped");
+        assert!(
+            !loader_lock_held,
+            "DT_FINI must run without the loader lock held"
+        );
+        assert!(
+            matches!(
+                timeline[1],
+                UnloadEvent::Debug {
+                    state: RTLDState::RtDelete,
+                    empty: false
+                }
+            ),
+            "RtDelete must follow the finalizer: {timeline:?}"
+        );
+        assert!(
+            matches!(
+                timeline[2],
+                UnloadEvent::Debug {
+                    state: RTLDState::RtConsistent,
+                    empty: true
+                }
+            ),
+            "RtConsistent must follow RtDelete: {timeline:?}"
+        );
+        assert!(
+            matches!(timeline[3], UnloadEvent::Unmap { addr } if addr == base),
+            "the mapping must be unmapped after the rendezvous: {timeline:?}"
+        );
+    }
+
+    #[test]
+    fn batched_finalizers_run_before_detach_without_between_lock() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "liba.so",
+                object_with_fini("liba.so", &[], &[("a_only", 0x40)], &[fini_a]),
+            ),
+            (
+                "libb.so",
+                object_with_fini("libb.so", &[], &[("b_only", 0x50)], &[fini_b]),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        let a = open_library(c"liba.so", RTLD_NOW | RTLD_LOCAL);
+        let b = open_library(c"libb.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!a.is_null() && !b.is_null());
+        let base_a = unsafe { (*a.cast::<DSO>()).base as usize };
+        let base_b = unsafe { (*b.cast::<DSO>()).base as usize };
+        set_fini_base("liba.so", base_a);
+        set_fini_base("libb.so", base_b);
+        clear_debug_events();
+
+        let snapshot = _loader.linker.lock().begin_phdr_iter();
+        assert_eq!(unsafe { dlclose(a) }, 0);
+        assert_eq!(unsafe { dlclose(b) }, 0);
+        drop(snapshot);
+        clear_unload_timeline();
+        let to_drop = _loader.linker.lock().end_phdr_iter();
+        assert_eq!(to_drop.len(), 2, "both deferred DSOs detach together");
+        let remaining = complete_unload_batch(_loader.linker, to_drop);
+        assert!(remaining.is_empty());
+
+        let timeline = unload_timeline();
+        let fini: Vec<_> = timeline
+            .iter()
+            .filter(|event| matches!(event, UnloadEvent::Fini { .. }))
+            .collect();
+        assert_eq!(fini.len(), 2, "both finalizers must run: {timeline:?}");
+        let mut first_acquisitions = None;
+        for event in fini {
+            let UnloadEvent::Fini {
+                link_map_present,
+                state,
+                mapped,
+                loader_lock_held,
+                lock_acquisitions,
+                ..
+            } = event
+            else {
+                unreachable!();
+            };
+            assert!(
+                *link_map_present,
+                "a finalizer must observe its link-map entry still present"
+            );
+            assert_eq!(*state, RTLDState::RtConsistent);
+            assert!(*mapped, "a finalizer must run before unmap");
+            assert!(
+                !*loader_lock_held,
+                "finalizers must run outside the loader lock"
+            );
+            if let Some(first) = first_acquisitions {
+                assert_eq!(
+                    *lock_acquisitions, first,
+                    "no loader lock may be acquired between destructors of a batch"
+                );
+            } else {
+                first_acquisitions = Some(*lock_acquisitions);
+            }
+        }
+        let last_fini = timeline
+            .iter()
+            .rposition(|event| matches!(event, UnloadEvent::Fini { .. }))
+            .unwrap();
+        let first_rendezvous = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::Debug { .. }))
+            .expect("unload must announce RtDelete");
+        assert!(
+            last_fini < first_rendezvous,
+            "all finalizers must finish before RtDelete: {timeline:?}"
+        );
+        let last_rendezvous = timeline
+            .iter()
+            .rposition(|event| matches!(event, UnloadEvent::Debug { .. }))
+            .unwrap();
+        let first_unmap = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::Unmap { .. }))
+            .expect("batch unload must unmap the objects");
+        assert!(
+            last_rendezvous < first_unmap,
+            "detach/announce must finish before unmapping: {timeline:?}"
+        );
         assert!(_r_debug.lock().is_empty());
         assert!(global_scope_empty());
     }

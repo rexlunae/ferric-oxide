@@ -409,6 +409,9 @@ pub struct DSO {
     /// Whether this DSO *and* its dependencies have been successfully loaded.
     is_ready: AtomicBool,
 
+    /// Whether this DSO's `DT_FINI_ARRAY` finalizers have already run.
+    fini_ran: AtomicBool,
+
     /// Is this DSO for ld.so?
     is_me: bool,
 
@@ -467,6 +470,7 @@ impl DSO {
                 scope: spin::Once::new(),
                 pie: true,
                 is_ready: AtomicBool::new(false),
+                fini_ran: AtomicBool::new(false),
                 is_me: true,
                 recorded_image: None,
                 c_name: b"libc.so.6\0".to_vec(),
@@ -548,6 +552,7 @@ impl DSO {
             dynamic,
             scope: spin::Once::new(),
             is_ready: AtomicBool::new(false),
+            fini_ran: AtomicBool::new(false),
             is_me: false,
             recorded_image,
             c_name,
@@ -562,8 +567,25 @@ impl DSO {
         self.is_ready.store(true, Ordering::SeqCst);
     }
 
+    /// Runs this object's `DT_FINI_ARRAY` finalizers at most once, provided it
+    /// finished loading.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the object's mapping is still valid.
+    pub unsafe fn run_fini_once(&self) {
+        if self.is_ready.load(Ordering::SeqCst) && !self.fini_ran.swap(true, Ordering::SeqCst) {
+            // SAFETY: the caller guarantees the mapping is still mapped.
+            unsafe {
+                self.run_fini();
+            }
+        }
+    }
+
     /// Performs the unload rendezvous for this object's link-map entry and
-    /// removes it. The caller must already hold the loader lock.
+    /// removes it. The caller must already hold the loader lock and must have
+    /// run the object's finalizers first, so destructors still observe the
+    /// entry.
     pub(super) fn detach_debug(&self) {
         if let Some(r_debug) = &self.r_debug {
             r_debug.detach();
@@ -1466,12 +1488,11 @@ impl Drop for DSO {
         if self.is_me {
             return;
         }
-        if self.is_ready.load(Ordering::SeqCst) {
-            // `run_fini` should not be called if we are being prematurely
-            // dropped (e.g. failed to satisfy dependencies).
-            unsafe {
-                self.run_fini();
-            }
+        // `run_fini_once` skips objects dropped prematurely (e.g. satisfying
+        // a failed load) and objects whose unload batch already ran them.
+        // SAFETY: dropping a DSO still owns a valid mapping.
+        unsafe {
+            self.run_fini_once();
         }
         // Remove the debugger-visible entry before `mmap` drops and unmaps the
         // object, so a failed load or `dlclose` leaves no stale link map.

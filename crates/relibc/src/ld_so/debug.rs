@@ -2,11 +2,14 @@
 //!
 //! Each loaded object is described by a `LinkMap` node. Registration returns a
 //! [`LinkMapHandle`] that unlinks and frees the entry when dropped. A committed
-//! unload calls [`LinkMapHandle::detach`] while the loader lock is already
-//! held, announcing an `RtDelete`/`RtConsistent` rendezvous so a debugger never
-//! keeps a stale entry for an unmapped object and a load cannot interleave its
-//! `RtAdd` transaction. Failed-load cleanup happens inside that enclosing
-//! `RtAdd` transaction and only unlinks.
+//! unload runs the object's `DT_FINI` finalizers first, while the entry is still
+//! registered and the debugger state is consistent, then calls
+//! [`LinkMapHandle::detach`] while the loader lock is already held. Detach
+//! announces an `RtDelete`/`RtConsistent` rendezvous and removes the entry
+//! before the mapping is unmapped, so debuggers keep symbols and breakpoints
+//! for destructors that have yet to run and never keep a stale entry for an
+//! unmapped object. Failed-load cleanup happens inside that enclosing `RtAdd`
+//! transaction and only unlinks.
 
 use crate::{c_str::CString, platform::types::c_char};
 use alloc::boxed::Box;
@@ -128,16 +131,32 @@ impl RTLDDebug {
     pub fn is_empty(&self) -> bool {
         self.r_map.is_null()
     }
+
+    /// Returns `true` when the link map has an entry for `l_addr`.
+    pub fn contains(&self, l_addr: usize) -> bool {
+        let mut node = self.r_map;
+        while !node.is_null() {
+            // SAFETY: `node` is a live node owned by this link map.
+            let entry_addr = unsafe { (*node).l_addr };
+            if entry_addr == l_addr {
+                return true;
+            }
+            // SAFETY: `node` is a live node owned by this link map.
+            node = unsafe { (*node).l_next };
+        }
+        false
+    }
 }
 
 /// Registration of an object in [`_r_debug`]'s link map.
 ///
-/// A committed unload calls [`Self::detach`] while the caller already holds the
-/// loader lock; that removes the entry and announces `RtDelete` and
-/// `RtConsistent` through the debugger hook. Dropping a handle that was not
-/// detached (failed-load cleanup, or direct test drops) only unlinks, without
-/// taking the loader lock. Keep it alive for as long as the object's mapping is
-/// valid so a debugger never sees a stale `LinkMap`.
+/// A committed unload calls [`Self::detach`] after the object's finalizers have
+/// run, while the caller already holds the loader lock; that removes the entry
+/// and announces `RtDelete` and `RtConsistent` through the debugger hook before
+/// the mapping is unmapped. Dropping a handle that was not detached
+/// (failed-load cleanup, or direct test drops) only unlinks, without taking the
+/// loader lock. Keep it alive for as long as the object's mapping is valid so a
+/// debugger never sees a stale `LinkMap`.
 pub struct LinkMapHandle {
     l_addr: usize,
     detached: AtomicBool,
@@ -148,8 +167,9 @@ impl LinkMapHandle {
     ///
     /// The caller must already hold the loader lock (or be in an isolated host
     /// path with no loader), so a concurrent load cannot start its `RtAdd`
-    /// transaction between the notifications. Idempotent; dropping the handle
-    /// afterwards does not touch the linker lock.
+    /// transaction between the notifications. The caller must also run the
+    /// object's finalizers first, while the entry is still present. Idempotent;
+    /// dropping the handle afterwards does not touch the linker lock.
     pub(super) fn detach(&self) {
         if self.detached.swap(true, Ordering::AcqRel) {
             return;

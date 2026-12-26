@@ -825,12 +825,15 @@ objects: a load that fails after mapping unmaps its segment mapping and leaves n
 `_r_debug` link-map entry, a successful load registers an entry until the DSO is
 dropped, and caller-mapped `base_addr` memory is never unmapped by the loader.
 With the actual `Linker`, `dlfcn` and a host filesystem of hand-built ELF
-objects, it also checks that a final or deferred `dlclose` announces `RtDelete`
-before removing the link-map entry and `RtConsistent` afterwards through the
-rendezvous hook, that the unload rendezvous holds the loader lock and never
-reports `RtConsistent` over a concurrently started `RtAdd` transaction, that
-failed-load cleanup preserves the enclosing `RtAdd` transaction, and that a
-failed `RTLD_GLOBAL` load rolls back dependencies it promoted so
+objects, it also checks that a final or deferred `dlclose` runs `DT_FINI`
+destructors while the link-map entry is still present and the debugger state is
+`RtConsistent`, announces `RtDelete` and then `RtConsistent` while removing the
+link-map entry before the mapping is unmapped, takes the loader lock only once
+for a batch release and never between its destructors, holds the loader lock
+during the unload rendezvous, and never reports `RtConsistent` over a
+concurrently started `RtAdd` transaction. It also checks that failed-load
+cleanup preserves the enclosing `RtAdd` transaction, and that a failed
+`RTLD_GLOBAL` load rolls back dependencies it promoted so
 `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while
 entries that were already global stay visible. Platform I/O, file guards
 and errno storage use host adapters; this is not an end-to-end dynamic-link

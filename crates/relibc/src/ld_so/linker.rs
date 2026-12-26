@@ -26,7 +26,7 @@ use crate::{
     },
     ld_so::dso::{Dyn, SymbolBinding},
     platform::types::c_void,
-    sync::rwlock::RwLock,
+    sync::{Mutex, rwlock::RwLock},
 };
 
 #[cfg(not(target_arch = "x86"))]
@@ -365,21 +365,22 @@ impl Linker {
     /// snapshot `Vec<Arc<DSO>>`, detaching any deferred `dlclose` unloads once
     /// no active iteration snapshots remain.
     ///
-    /// Returns detached `Arc<DSO>` handles for the caller to drop **after**
-    /// releasing the linker mutex so library destructors (`DSO::drop`) can
-    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking. When the
-    /// returned `Vec` is non-empty, the caller must drop it outside the mutex
-    /// and call [`Self::finish_drop_and_drain`] in a loop until empty so
-    /// dependencies previously retained by the dropped objects' local scopes
-    /// are also unloaded.
+    /// Returns detached `Arc<DSO>` handles for the caller to pass to
+    /// [`complete_unload_batch`] **after** releasing the linker mutex. That
+    /// function runs the objects' finalizers outside the mutex so they can
+    /// safely call `dlsym`/`dlopen`/`dlclose`, then announces and unmaps the
+    /// whole batch under the loader lock. Continue while the returned `Vec` is
+    /// non-empty so dependencies previously retained by the dropped objects'
+    /// local scopes are also unloaded.
     #[must_use]
     pub fn end_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
         self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
         self.drain_deferred_unloads()
     }
 
-    /// Marks the caller's previous non-empty detached batch as dropped outside
-    /// the linker mutex, then drains any newly eligible deferred unloads.
+    /// Marks the caller's previous non-empty detached batch as freed, then
+    /// drains any newly eligible deferred unloads. Called by
+    /// [`complete_unload_batch`] while it holds the loader lock.
     #[must_use]
     pub fn finish_drop_and_drain(&mut self) -> Vec<Arc<DSO>> {
         self.pending_drop_depth = self.pending_drop_depth.saturating_sub(1);
@@ -535,9 +536,11 @@ impl Linker {
     }
 
     /// Detaches `obj` (and any dependencies that become unreferenced) from the
-    /// linker tables and returns the owning `Arc<DSO>` handles so the caller
-    /// can drop them (running `DT_FINI`/`DT_FINI_ARRAY` destructors) after
-    /// releasing the linker mutex.
+    /// linker tables and returns the owning `Arc<DSO>` handles. The caller
+    /// must release the linker mutex and pass the handles to
+    /// [`complete_unload_batch`], which runs `DT_FINI`/`DT_FINI_ARRAY`
+    /// destructors while the link-map entries are still visible to debuggers
+    /// and then announces and unmaps the batch under the loader lock.
     #[must_use]
     pub fn unload(&mut self, obj: Arc<DSO>) -> Vec<Arc<DSO>> {
         let mut to_drop = Vec::new();
@@ -607,10 +610,9 @@ impl Linker {
             }
             self.name_to_object_id_map.remove(&obj.name);
             assert!(Arc::strong_count(&obj) == 1);
-            // The caller already holds the loader lock, so announce the
-            // unload rendezvous here instead of taking the lock again when
-            // the DSO is dropped outside it.
-            obj.detach_debug();
+            // Keep the link-map entry until `complete_unload_batch` has run the
+            // object's finalizers; it then detaches/announces under the loader
+            // lock before unmapping the batch.
             to_drop.push(obj);
         }
     }
@@ -1103,6 +1105,36 @@ impl Linker {
             println!("[ld.so]: ==============================");
         }
     }
+}
+
+/// Finishes a detached unload batch returned by [`Linker::unload`],
+/// [`Linker::end_phdr_iter`], or [`Linker::finish_drop_and_drain`].
+///
+/// Runs every object's `DT_FINI`/`DT_FINI_ARRAY` finalizers without holding the
+/// loader lock, while each object is still mapped and its `_r_debug` link-map
+/// entry is still registered and the debugger state is consistent. A debugger
+/// therefore keeps the object's symbols and breakpoints available until its
+/// destructors have actually run. The function then acquires the loader lock
+/// once for the whole batch to announce `RtDelete`/`RtConsistent`, remove the
+/// link-map entries, and unmap the objects, and returns the next detached batch
+/// (dependencies released when this batch dropped) for the caller to repeat.
+pub fn complete_unload_batch(linker: &Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Vec<Arc<DSO>> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    for obj in &batch {
+        // SAFETY: every object in the batch is still mapped until `batch` is
+        // dropped below, after its finalizers have run.
+        unsafe {
+            obj.run_fini_once();
+        }
+    }
+    let mut linker = linker.lock();
+    for obj in &batch {
+        obj.detach_debug();
+    }
+    drop(batch);
+    linker.finish_drop_and_drain()
 }
 
 // GOT[1] = object_id
