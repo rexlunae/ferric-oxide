@@ -995,6 +995,13 @@ table, `Fstat`, asynchronous chains and waits, closing a ring with a chain
 blocked, the refusals, back-pressure and a corrupt tail, and prints ring
 versus system call timings, by descriptor, by slot and on the worker.
 
+The host tests in `crates/ring/tests/threads.rs` also run the need-wakeup
+handshake in both directions — a producer publishing into an empty ring
+against a consumer starting to wait, and a consumer popping from a full ring
+against a producer starting to wait — in aligned, repeated rounds with a
+bounded timeout, so a lost wake-up fails with the queue state instead of
+hanging.
+
 ## Page cache
 
 The fill queue's fixed 40-byte little-endian records use a native `Endianize`
