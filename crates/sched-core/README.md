@@ -1,16 +1,22 @@
 # ferric-sched-core
 
-Allocation-free, safe Rust, `no_std` accounting used by the kernel's EEVDF
-timeslice owners. `FairState` stores measured remaining execution time and
-weighted virtual runtime/deadlines. `FairClock` advances a CPU's virtual timeline
-using its timestamped population changes under the run-queue lock. `set_weight`
-and `set_activity` settle the preceding interval first; `settle` never rewinds
-for an older observation. Remote steals settle both queues at one timestamp
-before moving weight and translating virtual lag. This shared clock has its own
-observation time, independent of a timeslice owner's full elapsed execution.
-Both clocks preserve division residue when weights are unchanged, so frequent
-short observations do not erase service. Virtual times use `u128` and saturate
-rather than wrap.
+Allocation-free accounting primitives in safe Rust (`no_std`) used by the
+kernel's EEVDF timeslice owners. `FairState` stores measured remaining execution
+time and weighted virtual runtime/deadlines. `FairClock` advances a CPU's virtual
+timeline using its timestamped population changes under the run-queue lock.
+`set_weight` and `set_activity` settle the preceding interval first; `settle`
+never rewinds for an older observation. Remote steals settle both queues at one
+timestamp before moving weight and translating virtual lag. This shared clock
+has its own observation time, independent of a timeslice owner's full elapsed
+execution. Both clocks preserve division residue when weights are unchanged, so
+frequent short observations do not erase service. Virtual times use `u128` and
+saturate rather than wrap.
+
+The host-testable `runqueue` module adds `FairEntity` (accounting plus its
+current weight) and `FairRunQueue` (EEVDF ordering over a shared `FairClock`).
+It sits behind the crate's optional `alloc` feature (off by default) and uses
+`alloc` for its ordered maps, matching the kernel's existing run queue; the
+accounting primitives themselves remain allocation-free.
 
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.
@@ -19,6 +25,17 @@ charged to the original timeslice owner. Migration translates virtual lag withou
 changing remaining real service. The requested base slice stays 20.25 ms; it is
 independent of the periodic IRQ cadence and is not a dispatch-latency guarantee.
 
+`FairRunQueue::reweight` implements a coordinated live weight event. At the
+change timestamp the clock settles the preceding interval at the old aggregate
+weight, then receives the new total weight. The entity's weighted runtime and
+remaining real service stay unchanged, so its signed lag `runtime - clock.time()`
+is preserved at a fixed clock observation; future accounting uses the new weight.
+The virtual deadline is recomputed from the new weight and remaining slice, and a
+queued entity is removed from its old ordering key and reinserted in EEVDF order.
+A running entity stays running and out of the queue. Reweighting to the same
+weight is a no-op, and an unknown or removed id returns a typed
+`RunQueueError::UnknownEntity`.
+
 The kernel still owns runnable selection, affinity, locks, direct handoffs and
 architecture switching. Its wake-up lists remain lock-protected per-CPU state,
 and the kernel performs IPI delivery and run-queue admission; `wakeup` holds the
@@ -26,15 +43,17 @@ pure decisions around them: `wakeup_route` chooses local versus targeted remote
 delivery, `forward_wakeups` enqueues every forwarded context before one IPI per
 distinct online target, and `drain_remote` moves a CPU's cross-CPU list into its
 local list as the schedule fallback when an IPI was suppressed or not yet
-handled. This crate does not suppress periodic interrupts, implement a unified
-deadline/rearm protocol, make the scheduler IRQ-safe, bind async workers or
-provide reservations. Those remain Phase S work.
+handled. Kernel priority writes are not wired to the reweight event yet. This
+crate does not suppress periodic interrupts, implement a unified deadline/rearm
+protocol, make the scheduler IRQ-safe, bind async workers or provide
+reservations. Those remain Phase S work.
 
 ```sh
 cargo test --locked -p ferric-sched-core
-cargo miri test --locked -p ferric-sched-core
-cargo clippy --locked --all-targets -p ferric-sched-core -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-sched-core
+cargo test --locked -p ferric-sched-core --features alloc
+cargo miri test --locked -p ferric-sched-core --features alloc
+cargo clippy --locked --all-targets -p ferric-sched-core --features alloc -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-sched-core --features alloc
 cargo run --locked --release -p ferric-sched-core --example accounting_bench
 ```
 
@@ -42,7 +61,11 @@ Tests cover event granularity, explicit yields, overruns, blocked-owner charging
 fractional progress, migration, wide timestamps and a competing-task model with
 irregular event intervals. Regressions cover remote population changes, a stale
 local timestamp after a steal, idle/zero-weight intervals, migration observations
-and full-width timestamp deltas. A fake-CPU wake-up model checks that a targeted
+and full-width timestamp deltas. The `runqueue` tests cover live weight increase
+and decrease for queued entities, numeric lag preservation, deadline
+recomputation and queue-order restoration, running-entity reweight, same-weight
+no-ops, typed unknown/removed errors and clock settlement at the old weight. A
+fake-CPU wake-up model checks that a targeted
 wake-up reaches only its target CPU's remote list and run queue, a suppressed IPI
 still drains on the target's next schedule while idle or blocked, forwarded
 contexts enqueue before one IPI per distinct target, and missing/current/offline
@@ -50,8 +73,8 @@ targets fall back locally. These tests use the same routing, forwarding and drai
 functions as the kernel, but do not execute its locks, IPI handlers, run queues or
 timer path. The competing-task model selects independently of the kernel: it does
 not validate `select_next_context`, queue-key maintenance, direct physical
-handoffs or native fairness. Live priority writes still require coordinated
-reweight events under
+handoffs or native fairness. Kernel priority writes still need wiring to the
+reweight event under
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187).
 
 The example compares the old runnable-owner arithmetic with the new accounting
