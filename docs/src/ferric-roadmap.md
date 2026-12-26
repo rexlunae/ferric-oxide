@@ -75,7 +75,7 @@ This runs alongside Phases 1–2 because every later benchmark depends on it. Be
 - **Consumers:** a `ftrace`-like text viewer, export to Perfetto/Chrome trace format and OpenTelemetry, flamegraphs from the existing profiler extended to user space with frame pointers, and a `/scheme/sys`-style introspection view of per-process state (fds, grants, rings, IOMMU domains, CPU time).
 - **Persistent kernel log:** a crash-surviving pstore-style buffer in reserved memory, so panic logs survive a reboot. A panic dumps the last N trace events.
 - **Programmable probes (later):** dynamic filters and aggregations that run inside the kernel use the same verified-bytecode machinery as Phase W, eBPF-style, and appear in the config as an opt-in.
-- **Overhead budget in CI:** the Phase 0 benchmarks run with the default tracing profile, and CI fails if the "all compiled in, all disabled" build is more than 1% slower than the "compiled out" build, or if enabling the default event set costs more than about 5%.
+- **Overhead budget in CI:** the Phase 0 benchmarks run with the default tracing profile, and CI fails if the "all compiled in, all disabled" build is more than 1% slower than the "compiled out" build, or if enabling every compiled-in event costs more than about 5% (the CI gate budgets 6% so that the runner CPU's tracing cost does not cause false failures).
 
 **Exit:** one storage request can be traced end to end across the app, RedoxFS, the NVMe driver and the IRQ path, from a TOML toggle, with no reboot, and the overhead budgets above hold.
 

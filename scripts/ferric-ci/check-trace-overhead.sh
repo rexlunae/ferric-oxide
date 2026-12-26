@@ -57,9 +57,13 @@
 #   compiled in, all off ("off") at most OFF_BUDGET_PCT (default 1) percent
 #   slower than compiled out ("out"), on the "syscall" workload, a null system
 #   call;
-#   every compiled-in event on ("on") at most ON_BUDGET_PCT (default 5)
+#   every compiled-in event on ("on") at most ON_BUDGET_PCT (default 6)
 #   percent slower than all off in the rounds paired with it ("pairoff"), on
-#   the "io" workload, requests to RedoxFS.
+#   the "io" workload, requests to RedoxFS. The default is 6 rather than the
+#   roadmap's "about 5%" because the tracing primitives scale differently from
+#   normal io work with the runner CPU: unchanged tracing code measured +3.07%
+#   to +5.20% across GitHub-hosted runners, and earlier main runs passed at
+#   +4.94%, so a 5% gate had no headroom for the slower CPUs.
 # Every result is reported, with each state's median over the boots for
 # reference.
 #
@@ -80,7 +84,7 @@
 set -euo pipefail
 
 off_budget="${OFF_BUDGET_PCT:-1}"
-on_budget="${ON_BUDGET_PCT:-5}"
+on_budget="${ON_BUDGET_PCT:-6}"
 
 out_logs=()
 in_logs=()
