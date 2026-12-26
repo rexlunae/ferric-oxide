@@ -130,8 +130,12 @@ mod header {
     pub mod errno {
         pub const ENOENT: i32 = 2;
         pub const EINTR: i32 = 4;
+        pub const EINVAL: i32 = 22;
         pub const EOVERFLOW: i32 = 75;
         pub const STR_ERROR: [&str; 1] = ["Success"];
+    }
+    pub mod limits {
+        pub const PTHREAD_DESTRUCTOR_ITERATIONS: i64 = 4;
     }
     pub mod sys_stat {
         #[derive(Default)]
@@ -225,6 +229,8 @@ mod header {
                 (entry.routine)(entry.arg);
             }
         }
+
+        pub(crate) use crate::pthread_tls as tls;
     }
 }
 mod c_str {
@@ -280,6 +286,16 @@ mod fs {
 mod io {
     pub use std::io::Error;
 }
+
+// `header/pthread/tls.rs` imports its key type from its parent module. Compile
+// it at the crate root so its relative `#[path]` matches the other adapters
+// here, and re-export it as `header::pthread::tls` for the tests.
+pub type c_int = i32;
+pub type c_void = core::ffi::c_void;
+pub type pthread_key_t = usize;
+#[path = "../../crates/relibc/src/header/pthread/tls.rs"]
+mod pthread_tls;
+
 #[path = "../../crates/relibc/src/error.rs"]
 mod error;
 #[path = "../../crates/relibc/src/ld_so/load_error.rs"]
@@ -1132,6 +1148,12 @@ mod linker_tests {
         Unmap {
             addr: usize,
         },
+        KeyDtor {
+            base: usize,
+            value: usize,
+            mapped: bool,
+            link_map_present: bool,
+        },
     }
 
     /// Records and filesystem queries are process-global so a test can observe
@@ -1143,6 +1165,11 @@ mod linker_tests {
         core::sync::atomic::AtomicBool::new(false);
     static FINI_BASES: StdMutex<Vec<(&'static str, usize)>> = StdMutex::new(Vec::new());
     static UNLOAD_TIMELINE: StdMutex<Vec<UnloadEvent>> = StdMutex::new(Vec::new());
+    static KEY_PLUGIN_BASE: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static KEY_SENTINEL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static KEY_PLUGIN_KEY: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(usize::MAX);
 
     fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
         mutex
@@ -1386,10 +1413,13 @@ mod linker_tests {
     compile_error!("define SYS_EXIT for this host architecture");
 
     /// Emulates relibc's `pthread_exit` on a worker thread: run registered
-    /// relibc cleanup handlers, then terminate the OS thread with the `exit`
-    /// syscall without unwinding Rust frames or dropping stack locals.
+    /// relibc cleanup handlers, then the pthread key destructor passes (which
+    /// release any unload batches deferred during thread exit), and terminate
+    /// the OS thread with the `exit` syscall without unwinding Rust frames or
+    /// dropping stack locals.
     unsafe fn exit_thread_without_unwinding() -> ! {
         unsafe { super::header::pthread::run_destructor_stack() };
+        unsafe { super::header::pthread::tls::run_all_destructors() };
         unsafe { syscall(SYS_EXIT, 0) };
         unreachable!("SYS_exit does not return")
     }
@@ -1409,6 +1439,34 @@ mod linker_tests {
     /// A later destructor in a batch that exits the worker thread mid-unload.
     unsafe extern "C" fn fini_b_exit() {
         observe_fini("libb.so");
+        unsafe { exit_thread_without_unwinding() }
+    }
+
+    /// A pthread key destructor implemented "in" an unloaded library. Records
+    /// whether its library was still mapped and registered with `_r_debug` when
+    /// thread teardown called it.
+    extern "C" fn key_destructor_in_plugin(value: *mut c_void) {
+        let base = KEY_PLUGIN_BASE.load(Ordering::SeqCst);
+        let mapped = with_fs(|fs| fs.is_mapped(base)).unwrap_or(false);
+        let link_map_present = _r_debug.lock().contains(base);
+        lock(&UNLOAD_TIMELINE).push(UnloadEvent::KeyDtor {
+            base,
+            value: value as usize,
+            mapped,
+            link_map_present,
+        });
+    }
+
+    /// A plugin finalizer that sets a non-null pthread key value whose
+    /// destructor is implemented in the plugin, then exits the worker thread
+    /// through the production `pthread_exit` sequence.
+    unsafe extern "C" fn fini_plugin_set_key_and_exit() {
+        observe_fini("libplugin.so");
+        let key = KEY_PLUGIN_KEY.load(Ordering::SeqCst);
+        assert_ne!(key, usize::MAX, "the test must create a pthread key");
+        let sentinel = KEY_SENTINEL.load(Ordering::SeqCst) as *const c_void;
+        let result = unsafe { super::header::pthread::tls::pthread_setspecific(key, sentinel) };
+        assert_eq!(result, 0, "pthread_setspecific failed in the finalizer");
         unsafe { exit_thread_without_unwinding() }
     }
 
@@ -2261,6 +2319,143 @@ mod linker_tests {
                 (RTLDState::RtConsistent, true),
             ],
             "thread exit must announce RtDelete/RtConsistent while detaching"
+        );
+    }
+
+    struct KeyThreadExitContext {
+        linker: &'static super::sync::Mutex<Linker>,
+        base: core::sync::atomic::AtomicUsize,
+    }
+
+    /// Loads a plugin from a worker thread and `dlclose`s it. Its finalizer sets
+    /// a pthread key value whose destructor is in the plugin and then calls
+    /// `pthread_exit`, so this `dlclose` never returns.
+    unsafe extern "C" fn key_thread_exit_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<KeyThreadExitContext>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let handle = open_library(c"libplugin.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null(), "worker must load libplugin.so");
+        let base = unsafe { (*handle.cast::<DSO>()).base as usize };
+        ctx.base.store(base, Ordering::SeqCst);
+        KEY_PLUGIN_BASE.store(base, Ordering::SeqCst);
+        set_fini_base("libplugin.so", base);
+        clear_debug_events();
+        clear_unload_timeline();
+        let _ = unsafe { dlclose(handle) };
+        ptr::null_mut()
+    }
+
+    /// A `dlclose` finalizer that sets a non-null pthread key value with a
+    /// destructor implemented in the library, then calls `pthread_exit`, must
+    /// not unmap the library before the pthread key destructor passes run. The
+    /// destructor must still observe its library mapped and registered in
+    /// `_r_debug`; only after it returns may the batch be detached and unmapped.
+    #[test]
+    fn thread_exit_key_destructor_runs_before_unloading_library() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libplugin.so",
+            object_with_fini(
+                "libplugin.so",
+                &[],
+                &[("plugin_only", 0x40)],
+                &[fini_plugin_set_key_and_exit],
+            ),
+        )]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let mut key = 0usize;
+        let created = unsafe {
+            super::header::pthread::tls::pthread_key_create(
+                &mut key,
+                Some(key_destructor_in_plugin),
+            )
+        };
+        assert_eq!(created, 0, "pthread_key_create failed");
+        KEY_PLUGIN_KEY.store(key, Ordering::SeqCst);
+        KEY_SENTINEL.store(0x5A5A_1234, Ordering::SeqCst);
+        KEY_PLUGIN_BASE.store(0, Ordering::SeqCst);
+
+        let ctx = Arc::new(KeyThreadExitContext {
+            linker: _loader.linker,
+            base: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created =
+            unsafe { pthread_create(&mut thread, ptr::null(), key_thread_exit_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        assert_eq!(
+            unsafe { super::header::pthread::tls::pthread_key_delete(key) },
+            0,
+            "pthread_key_delete failed"
+        );
+        KEY_PLUGIN_KEY.store(usize::MAX, Ordering::SeqCst);
+
+        let base = ctx.base.load(Ordering::SeqCst);
+        assert_ne!(base, 0, "worker loaded libplugin.so");
+        let timeline = unload_timeline();
+        let (key_base, key_value, key_mapped, key_link_map_present) = timeline
+            .iter()
+            .find_map(|event| match *event {
+                UnloadEvent::KeyDtor {
+                    base,
+                    value,
+                    mapped,
+                    link_map_present,
+                } => Some((base, value, mapped, link_map_present)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("pthread key destructor did not run: {timeline:?}"));
+        assert_eq!(key_base, base);
+        assert_eq!(
+            key_value, 0x5A5A_1234,
+            "the destructor must receive the value the finalizer set"
+        );
+        assert!(
+            key_mapped,
+            "pthread key destructor ran after its library was unmapped: {timeline:?}"
+        );
+        assert!(
+            key_link_map_present,
+            "pthread key destructor ran after its link-map entry was removed: {timeline:?}"
+        );
+        let key_dtor_index = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::KeyDtor { .. }))
+            .unwrap();
+        let first_rendezvous = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::Debug { .. }))
+            .expect("unload must announce RtDelete");
+        assert!(
+            key_dtor_index < first_rendezvous,
+            "the key destructor must run before `_r_debug` detach: {timeline:?}"
+        );
+        assert!(
+            matches!(timeline.last(), Some(UnloadEvent::Unmap { addr }) if *addr == base),
+            "the deferred library must be unmapped after the key destructor: {timeline:?}"
+        );
+        assert!(
+            !_r_debug.lock().contains(base),
+            "libplugin.so is still listed with the debugger after thread exit"
+        );
+        assert!(_r_debug.lock().is_empty());
+        assert!(
+            with_fs(|fs| !fs.is_mapped(base)).unwrap_or(false),
+            "libplugin.so is still mapped after thread exit"
+        );
+        assert!(global_scope_empty());
+        assert_eq!(
+            _loader.linker.lock().pending_drop_depth(),
+            0,
+            "thread exit did not balance the pending-drop bookkeeping"
         );
     }
 }

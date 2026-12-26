@@ -832,9 +832,13 @@ link-map entry before the mapping is unmapped, takes the loader lock only once
 for a batch release and never between its destructors, holds the loader lock
 during the unload rendezvous, and never reports `RtConsistent` over a
 concurrently started `RtAdd` transaction. A destructor that exits a worker
-thread mid-batch through `pthread_exit` still releases the detached batch
-through its thread-exit cleanup handler, leaving the finalized objects detached
-from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. It also
+thread mid-batch through `pthread_exit` keeps the detached batch mapped through
+the remaining pthread cleanup handlers and pthread key destructor passes, then
+releases it after the last key destructor pass, leaving the finalized objects
+detached from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. A
+pthread key destructor implemented in a `dlclose`d library therefore observes
+its library still mapped and registered while it runs, and the library is
+unmapped only after the destructor returns. It also
 checks that failed-load
 cleanup preserves the enclosing `RtAdd` transaction, and that a failed
 `RTLD_GLOBAL` load rolls back dependencies it promoted so

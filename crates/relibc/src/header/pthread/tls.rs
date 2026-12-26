@@ -98,6 +98,14 @@ pub unsafe extern "C" fn pthread_key_delete(key: pthread_key_t) -> c_int {
     0
 }
 
+/// Runs every non-null pthread key destructor for the calling thread, up to
+/// `PTHREAD_DESTRUCTOR_ITERATIONS` passes.
+///
+/// This is the last destructor pass of thread exit. Once it finishes, any
+/// loader unload batches deferred during thread exit are announced and unmapped
+/// (see `release_deferred_exit_unloads`). Cleanup handlers and key destructors
+/// that ran earlier may execute code in those libraries, so the release waits
+/// until no destructor pass remains.
 pub(crate) unsafe fn run_all_destructors() {
     for _ in 0..PTHREAD_DESTRUCTOR_ITERATIONS {
         let mut any_run = false;
@@ -135,4 +143,14 @@ pub(crate) unsafe fn run_all_destructors() {
     // implementation-defined. We can choose to stop calling them or continue
     // calling them until none are left. Both musl and glibc choose to stop
     // calling them so we do the same.
+
+    // Thread-exit ordering: no library may be unmapped while a cleanup handler
+    // or pthread key destructor that can execute its code remains. The cleanup
+    // stack ran before this function and the key destructor passes above just
+    // finished, so any unload batches deferred on this thread (a finalizer that
+    // called `pthread_exit`, or a destructor that called `dlclose`) can now be
+    // detached, unmapped, and balanced.
+    unsafe {
+        crate::ld_so::linker::release_deferred_exit_unloads();
+    }
 }
