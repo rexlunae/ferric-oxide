@@ -562,6 +562,14 @@ impl DSO {
         self.is_ready.store(true, Ordering::SeqCst);
     }
 
+    /// Performs the unload rendezvous for this object's link-map entry and
+    /// removes it. The caller must already hold the loader lock.
+    pub(super) fn detach_debug(&self) {
+        if let Some(r_debug) = &self.r_debug {
+            r_debug.detach();
+        }
+    }
+
     #[inline]
     pub fn scope(&self) -> &Scope {
         self.scope.get().expect("scope not initialized")

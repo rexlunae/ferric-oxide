@@ -1,18 +1,19 @@
 //! Debugger link map exported through `_r_debug`.
 //!
 //! Each loaded object is described by a `LinkMap` node. Registration returns a
-//! [`LinkMapHandle`] that unlinks and frees the entry when dropped, announcing
-//! an `RtDelete`/`RtConsistent` rendezvous around a committed unload so a
-//! debugger never keeps a stale entry for an unmapped object. The rendezvous
-//! holds the loader lock so it cannot interleave with a load's `RtAdd`
-//! transaction. Failed-load cleanup happens inside that enclosing `RtAdd`
-//! transaction and only unlinks.
+//! [`LinkMapHandle`] that unlinks and frees the entry when dropped. A committed
+//! unload calls [`LinkMapHandle::detach`] while the loader lock is already
+//! held, announcing an `RtDelete`/`RtConsistent` rendezvous so a debugger never
+//! keeps a stale entry for an unmapped object and a load cannot interleave its
+//! `RtAdd` transaction. Failed-load cleanup happens inside that enclosing
+//! `RtAdd` transaction and only unlinks.
 
 use crate::{c_str::CString, platform::types::c_char};
 use alloc::boxed::Box;
-use core::ptr;
-
-use super::linker::with_loader_lock;
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,10 @@ impl RTLDDebug {
         } else {
             unsafe { (*self.r_map).add_object(l_addr, name, l_ld) };
         }
-        LinkMapHandle { l_addr }
+        LinkMapHandle {
+            l_addr,
+            detached: AtomicBool::new(false),
+        }
     }
 
     /// Inserts an object at the head of the link map and returns a handle that
@@ -81,7 +85,10 @@ impl RTLDDebug {
             self.r_map = LinkMap::new_with_args(l_addr, name, l_ld);
             unsafe { (*self.r_map).link(&mut *tmp) };
         }
-        LinkMapHandle { l_addr }
+        LinkMapHandle {
+            l_addr,
+            detached: AtomicBool::new(false),
+        }
     }
 
     /// Removes the first link-map entry whose load address is `l_addr`.
@@ -125,20 +132,28 @@ impl RTLDDebug {
 
 /// Registration of an object in [`_r_debug`]'s link map.
 ///
-/// Dropping the handle removes the entry and, unless a load's `RtAdd`
-/// transaction is in progress, announces `RtDelete` and `RtConsistent` through
-/// the debugger hook. Keep it alive for as long as the object's mapping is
+/// A committed unload calls [`Self::detach`] while the caller already holds the
+/// loader lock; that removes the entry and announces `RtDelete` and
+/// `RtConsistent` through the debugger hook. Dropping a handle that was not
+/// detached (failed-load cleanup, or direct test drops) only unlinks, without
+/// taking the loader lock. Keep it alive for as long as the object's mapping is
 /// valid so a debugger never sees a stale `LinkMap`.
 pub struct LinkMapHandle {
     l_addr: usize,
+    detached: AtomicBool,
 }
 
-impl Drop for LinkMapHandle {
-    fn drop(&mut self) {
-        // Failed-load cleanup removes partially built entries while the
-        // enclosing `DebugStateGuard` owns the `RtAdd` transaction; another
-        // thread's load can also hold that state. Keep the transaction and
-        // leave the final `RtConsistent` notification to the guard.
+impl LinkMapHandle {
+    /// Announces `RtDelete`/`RtConsistent` around removing this entry.
+    ///
+    /// The caller must already hold the loader lock (or be in an isolated host
+    /// path with no loader), so a concurrent load cannot start its `RtAdd`
+    /// transaction between the notifications. Idempotent; dropping the handle
+    /// afterwards does not touch the linker lock.
+    pub(super) fn detach(&self) {
+        if self.detached.swap(true, Ordering::AcqRel) {
+            return;
+        }
         {
             let mut debug = _r_debug.lock();
             if matches!(debug.state, RTLDState::RtAdd) {
@@ -146,36 +161,36 @@ impl Drop for LinkMapHandle {
                 debug_assert!(removed, "link-map entry was already removed");
                 return;
             }
+            debug.state = RTLDState::RtDelete;
         }
+        notify_debugger();
 
-        // Hold the loader lock across both notifications so a load, which owns
-        // the same lock from `DebugStateGuard::new` until its final
-        // `RtConsistent`, cannot interleave its `RtAdd` transaction between
-        // them. Without a loader lock (early startup, or isolated host tests)
-        // the state checks still leave an active `RtAdd` transaction to its
-        // guard instead of reporting `RtConsistent` over it.
-        with_loader_lock(|| {
-            {
-                let mut debug = _r_debug.lock();
-                if matches!(debug.state, RTLDState::RtAdd) {
-                    let removed = debug.remove(self.l_addr);
-                    debug_assert!(removed, "link-map entry was already removed");
-                    return;
-                }
-                debug.state = RTLDState::RtDelete;
-            }
-            notify_debugger();
+        let mut debug = _r_debug.lock();
+        let removed = debug.remove(self.l_addr);
+        debug_assert!(removed, "link-map entry was already removed");
+        if matches!(debug.state, RTLDState::RtAdd) {
+            return;
+        }
+        debug.state = RTLDState::RtConsistent;
+        drop(debug);
+        notify_debugger();
+    }
+}
 
-            let mut debug = _r_debug.lock();
-            let removed = debug.remove(self.l_addr);
-            debug_assert!(removed, "link-map entry was already removed");
-            if matches!(debug.state, RTLDState::RtAdd) {
-                return;
-            }
-            debug.state = RTLDState::RtConsistent;
-            drop(debug);
-            notify_debugger();
-        });
+impl Drop for LinkMapHandle {
+    fn drop(&mut self) {
+        if self.detached.load(Ordering::Acquire) {
+            return;
+        }
+        // Failed-load cleanup removes partially built entries while the
+        // enclosing `DebugStateGuard` owns the `RtAdd` transaction; another
+        // thread's load can also hold that state. Keep the transaction and
+        // leave the final `RtConsistent` notification to the guard. Do not
+        // take the loader lock here: batched unloads drop DSOs outside it and
+        // must not block between destructors.
+        let mut debug = _r_debug.lock();
+        let removed = debug.remove(self.l_addr);
+        debug_assert!(removed, "link-map entry was already removed");
     }
 }
 

@@ -266,9 +266,37 @@ mod tcb {
 
     std::thread_local! {
         static CURRENT: Cell<*mut Tcb> = const { Cell::new(ptr::null_mut()) };
+        static MUT_ACCESSES: Cell<usize> = const { Cell::new(0) };
+        static PTR_ACCESSES: Cell<usize> = const { Cell::new(0) };
     }
 
     impl Tcb {
+        pub unsafe fn current_ptr() -> Option<*mut Self> {
+            PTR_ACCESSES.with(|count| count.set(count.get() + 1));
+            let ptr = CURRENT.with(Cell::get);
+            (!ptr.is_null()).then_some(ptr)
+        }
+
+        pub unsafe fn current_linker_ptr() -> *const crate::sync::Mutex<crate::linker::Linker> {
+            let Some(tcb) = (unsafe { Self::current_ptr() }) else {
+                return ptr::null();
+            };
+            unsafe { ptr::addr_of!((*tcb).linker_ptr).read() }
+        }
+
+        pub fn reset_access_counts() {
+            MUT_ACCESSES.with(|count| count.set(0));
+            PTR_ACCESSES.with(|count| count.set(0));
+        }
+
+        pub fn mut_access_count() -> usize {
+            MUT_ACCESSES.with(Cell::get)
+        }
+
+        pub fn ptr_access_count() -> usize {
+            PTR_ACCESSES.with(Cell::get)
+        }
+
         pub fn empty_for_test(
             linker_ptr: *const crate::sync::Mutex<crate::linker::Linker>,
         ) -> Self {
@@ -298,6 +326,7 @@ mod tcb {
         }
 
         pub unsafe fn current() -> Option<&'static mut Self> {
+            MUT_ACCESSES.with(|count| count.set(count.get() + 1));
             let ptr = CURRENT.with(Cell::get);
             if ptr.is_null() {
                 None
@@ -336,9 +365,87 @@ mod tcb {
 }
 
 mod sync {
-    pub use spin::Mutex;
+    use core::{
+        cell::Cell,
+        ops::{Deref, DerefMut},
+    };
+
     pub mod rwlock {
         pub use spin::RwLock;
+    }
+
+    std::thread_local! {
+        static LOCK_DEPTH: Cell<usize> = const { Cell::new(0) };
+        static ACQUISITIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Instrumented mutex: records acquisitions and fails instead of spinning
+    /// when the loader lock is re-entered on the same thread.
+    pub struct Mutex<T: ?Sized> {
+        inner: spin::Mutex<T>,
+    }
+
+    pub struct MutexGuard<'a, T: ?Sized> {
+        inner: spin::MutexGuard<'a, T>,
+    }
+
+    impl<T> Mutex<T> {
+        pub const fn new(value: T) -> Self {
+            Self {
+                inner: spin::Mutex::new(value),
+            }
+        }
+
+        pub fn lock(&self) -> MutexGuard<'_, T> {
+            assert_eq!(
+                LOCK_DEPTH.with(Cell::get),
+                0,
+                "loader lock re-entered on the same thread"
+            );
+            let inner = self.inner.lock();
+            LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            ACQUISITIONS.with(|count| count.set(count.get() + 1));
+            MutexGuard { inner }
+        }
+
+        pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+            if LOCK_DEPTH.with(Cell::get) != 0 {
+                return None;
+            }
+            self.inner.try_lock().map(|inner| {
+                LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+                ACQUISITIONS.with(|count| count.set(count.get() + 1));
+                MutexGuard { inner }
+            })
+        }
+    }
+
+    impl<T: ?Sized> Drop for MutexGuard<'_, T> {
+        fn drop(&mut self) {
+            LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    impl<T: ?Sized> Deref for MutexGuard<'_, T> {
+        type Target = T;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.inner
+        }
+    }
+
+    pub fn reset_lock_acquisitions() {
+        ACQUISITIONS.with(|count| count.set(0));
+    }
+
+    pub fn lock_acquisitions() -> usize {
+        ACQUISITIONS.with(Cell::get)
     }
 }
 
@@ -1057,28 +1164,27 @@ mod linker_tests {
             (debug.state, debug.is_empty())
         };
         DEBUG_EVENTS.with(|events| events.borrow_mut().push((state, empty)));
-        if state == RTLDState::RtDelete
-            && INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.get())
-        {
-            // An unload rendezvous must hold the loader lock, so a real load
-            // cannot start here. Prove that, then simulate one starting anyway
-            // to check the state check that backs up the lock.
+        if state == RTLDState::RtDelete {
             assert_loader_lock_held();
-            let mut debug = _r_debug.lock();
-            debug.state = RTLDState::RtAdd;
-            let empty = debug.is_empty();
-            DEBUG_EVENTS.with(|events| {
-                events
-                    .borrow_mut()
-                    .push((RTLDState::RtAdd, empty));
-            });
+            if INJECT_LOAD_ON_RT_DELETE.with(|inject| inject.get()) {
+                // An unload rendezvous must hold the loader lock, so a real
+                // load cannot start here. Prove that, then simulate one
+                // starting anyway to check the state check that backs up the
+                // lock.
+                let mut debug = _r_debug.lock();
+                debug.state = RTLDState::RtAdd;
+                let empty = debug.is_empty();
+                DEBUG_EVENTS.with(|events| {
+                    events.borrow_mut().push((RTLDState::RtAdd, empty));
+                });
+            }
         }
     }
 
     fn assert_loader_lock_held() {
-        let tcb = unsafe { Tcb::current() }.expect("test thread has a Tcb");
-        assert!(!tcb.linker_ptr.is_null(), "test thread has a linker");
-        let linker = unsafe { &*tcb.linker_ptr };
+        let linker_ptr = unsafe { Tcb::current_linker_ptr() };
+        assert!(!linker_ptr.is_null(), "test thread has a linker");
+        let linker = unsafe { &*linker_ptr };
         assert!(
             linker.try_lock().is_none(),
             "unload debugger rendezvous must hold the loader lock"
@@ -1457,10 +1563,7 @@ mod linker_tests {
         assert_eq!(unsafe { dlclose(handle) }, 0);
         assert_eq!(
             debug_events(),
-            vec![
-                (RTLDState::RtDelete, false),
-                (RTLDState::RtAdd, false)
-            ],
+            vec![(RTLDState::RtDelete, false), (RTLDState::RtAdd, false)],
             "the unload must not report RtConsistent over a concurrent load's RtAdd"
         );
         assert!(
@@ -1511,5 +1614,103 @@ mod linker_tests {
         assert!(global_scope_empty());
         let remaining = _loader.linker.lock().finish_drop_and_drain();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn final_dlclose_does_not_form_a_second_mut_tcb() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[(
+            "libhelper.so",
+            object("libhelper.so", &[], &[("helper_only", 0x40)]),
+        )]);
+        let _recorder = DebugRecorder::install();
+        let handle = open_library(c"libhelper.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!handle.is_null());
+        clear_debug_events();
+        assert!(
+            unsafe { Tcb::current_ptr() }.is_some(),
+            "the caller's TCB is live before dlclose"
+        );
+
+        Tcb::reset_access_counts();
+        assert_eq!(unsafe { dlclose(handle) }, 0);
+        assert_eq!(
+            Tcb::mut_access_count(),
+            0,
+            "final dlclose must not form a second &mut Tcb while the caller's tcb is live"
+        );
+        assert!(
+            Tcb::ptr_access_count() > 0,
+            "dlclose must read linker_ptr through the non-mut accessor"
+        );
+        assert_eq!(
+            debug_events(),
+            vec![
+                (RTLDState::RtDelete, false),
+                (RTLDState::RtConsistent, true)
+            ]
+        );
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        assert!(
+            unsafe { Tcb::current_ptr() }.is_some(),
+            "the caller's TCB is still live after the DSO drop"
+        );
+    }
+
+    #[test]
+    fn batched_unload_drops_all_dsos_without_relocking() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            ("liba.so", object("liba.so", &[], &[("a_only", 0x40)])),
+            ("libb.so", object("libb.so", &[], &[("b_only", 0x50)])),
+        ]);
+        let _recorder = DebugRecorder::install();
+        let a = open_library(c"liba.so", RTLD_NOW | RTLD_LOCAL);
+        let b = open_library(c"libb.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!a.is_null() && !b.is_null());
+        clear_debug_events();
+
+        let snapshot = _loader.linker.lock().begin_phdr_iter();
+        assert_eq!(unsafe { dlclose(a) }, 0);
+        assert_eq!(unsafe { dlclose(b) }, 0);
+        assert!(debug_events().is_empty(), "deferred unload announced early");
+        drop(snapshot);
+
+        super::sync::reset_lock_acquisitions();
+        let to_drop = _loader.linker.lock().end_phdr_iter();
+        assert_eq!(to_drop.len(), 2, "both deferred DSOs detach together");
+        assert_eq!(super::sync::lock_acquisitions(), 1);
+        let events = vec![
+            (RTLDState::RtDelete, false),
+            (RTLDState::RtConsistent, false),
+            (RTLDState::RtDelete, false),
+            (RTLDState::RtConsistent, true),
+        ];
+        assert_eq!(
+            debug_events(),
+            events,
+            "rendezvous must happen while detaching under the held loader lock"
+        );
+        assert!(_r_debug.lock().is_empty());
+
+        // Hold the loader lock while dropping the detached batch: a lock
+        // acquisition in LinkMapHandle::drop would re-enter it and fail.
+        let held = _loader.linker.lock();
+        let acquisitions = super::sync::lock_acquisitions();
+        drop(to_drop);
+        assert_eq!(
+            super::sync::lock_acquisitions(),
+            acquisitions,
+            "dropping detached DSOs must not acquire the loader lock"
+        );
+        assert_eq!(
+            debug_events(),
+            events,
+            "dropping detached DSOs must not announce another rendezvous"
+        );
+        drop(held);
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
     }
 }

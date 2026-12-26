@@ -302,31 +302,6 @@ pub struct Linker {
 
 const ROOT_ID: usize = 1;
 
-/// Runs `f` while holding the current thread's loader lock, when it has one.
-///
-/// Loads hold the loader lock from before `DebugStateGuard::new` until their
-/// final `RtConsistent` notification, so running an unload rendezvous under it
-/// keeps the two from interleaving. Early startup (before the linker is
-/// installed in the TCB) and isolated host tests have no loader mutex; callers
-/// then rely on the `_r_debug` state checks.
-///
-/// Callers must not already hold the loader lock.
-pub(super) fn with_loader_lock<R>(f: impl FnOnce() -> R) -> R {
-    // SAFETY: `Tcb::current` reads the calling thread's TLS slot, which is
-    // valid for any thread running relibc code.
-    let Some(tcb) = (unsafe { Tcb::current() }) else {
-        return f();
-    };
-    if tcb.linker_ptr.is_null() {
-        return f();
-    }
-    // SAFETY: `linker_ptr` is either null (checked above) or points to the
-    // process-wide linker mutex for the lifetime of the process.
-    let linker = unsafe { &*tcb.linker_ptr };
-    let _guard = linker.lock();
-    f()
-}
-
 /// Keeps `_r_debug` in the adding state for the duration of a load and
 /// restores the consistent state on success, error, or unwinding.
 struct DebugStateGuard;
@@ -632,6 +607,10 @@ impl Linker {
             }
             self.name_to_object_id_map.remove(&obj.name);
             assert!(Arc::strong_count(&obj) == 1);
+            // The caller already holds the loader lock, so announce the
+            // unload rendezvous here instead of taking the lock again when
+            // the DSO is dropped outside it.
+            obj.detach_debug();
             to_drop.push(obj);
         }
     }
