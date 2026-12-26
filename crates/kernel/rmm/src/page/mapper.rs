@@ -514,9 +514,11 @@ impl<A: Arch, F> PageMapper<A, F> {
     /// same order as [`Self::unmap_span_deferring_tables`]: a page's emptied page tables come
     /// before the page.
     ///
-    /// The mapper counts the present entries of each page table it visits once for the span and
-    /// decrements them as it clears the leaf entries, so emptying a table costs no rescan of its
-    /// entries after every page.
+    /// The mapper counts a page table's present entries lazily on the first entry it clears from
+    /// it and then decrements the count, so a table the span drains is scanned once instead of
+    /// after every page. The count stops at the first surviving entry once the rest of the span
+    /// cannot clear the table, so unmapping one page next to surviving mappings does not scan
+    /// every entry of its tables.
     ///
     /// # Safety
     ///
@@ -541,11 +543,15 @@ impl<A: Arch, F> PageMapper<A, F> {
         path[top_level] = Some(PathNode {
             table: self.table(),
             slot: 0,
-            present: 0,
+            present: PresentCount::Untracked,
         });
         let mut unmapper = SpanUnmapper {
             path,
             top_level,
+            span_end: VirtualAddress::new(
+                base.data()
+                    .saturating_add(page_count.saturating_mul(A::PAGE_SIZE)),
+            ),
             unmapped,
         };
         for page in 0..page_count {
@@ -558,18 +564,32 @@ impl<A: Arch, F> PageMapper<A, F> {
 /// Maximum page-table depth cached by [`SpanUnmapper`], deeper than RISC-V Sv57.
 const PATH_LEVELS: usize = 8;
 
-/// One table on the path to the page being unmapped, with its present-entry count.
+/// What is known about the present entries of a cached page table.
+enum PresentCount {
+    /// The table has not been counted yet; the first entry cleared from it counts it.
+    Untracked,
+    /// The exact number of present entries, decremented as entries are cleared.
+    Known(usize),
+    /// The table has more present entries than the rest of the span can clear, so the span will
+    /// not empty it.
+    Populated,
+}
+
+/// One table on the path to the page being unmapped, with what is known about its present
+/// entries.
 struct PathNode<A> {
     table: PageTable<A>,
     slot: usize,
-    present: usize,
+    present: PresentCount,
 }
 
-/// Unmaps a span page by page while reusing the page-table path and present-entry counts, so
-/// emptiness is checked by decrementing a count instead of rescanning each table.
+/// Unmaps a span page by page while reusing the page-table path and lazily tracked present-entry
+/// counts, so emptiness is checked by decrementing a count instead of rescanning each table.
 struct SpanUnmapper<'a, A: Arch, P> {
     path: [Option<PathNode<A>>; PATH_LEVELS],
     top_level: usize,
+    /// First virtual address after the span, bounding how many more pages can clear a table.
+    span_end: VirtualAddress,
     unmapped: &'a mut P,
 }
 
@@ -580,13 +600,65 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
         }
     }
 
-    fn count_present(table: &PageTable<A>) -> usize {
-        (0..A::PAGE_ENTRIES)
-            .filter(|&i| {
-                // SAFETY: `i` is a valid page-table index.
-                unsafe { table.entry(i) }.is_some_and(|entry| entry.present())
-            })
-            .count()
+    /// Number of span pages after `virt` that still fall in the level-`level` table containing
+    /// it. At most this many more entries of that table can be cleared by the rest of the span.
+    fn pages_left_in_table(&self, level: usize, virt: VirtualAddress) -> usize {
+        let page = virt.data() / A::PAGE_SIZE;
+        let pages_per_table = A::PAGE_ENTRIES.saturating_pow((level + 1) as u32);
+        let table_end = (page / pages_per_table)
+            .saturating_add(1)
+            .saturating_mul(pages_per_table);
+        let span_end = self.span_end.data() / A::PAGE_SIZE;
+        table_end
+            .min(span_end)
+            .saturating_sub(page.saturating_add(1))
+    }
+
+    /// Counts the present entries of `table`, stopping as soon as more than `max_clearable`
+    /// are found because the rest of the span cannot empty such a table. Returns `None` then,
+    /// and otherwise the exact count.
+    fn count_present_at_most(table: &PageTable<A>, max_clearable: usize) -> Option<usize> {
+        let mut present = 0;
+        for i in 0..A::PAGE_ENTRIES {
+            // SAFETY: `i` is a valid page-table index.
+            if unsafe { table.entry(i) }.is_some_and(|entry| entry.present()) {
+                present += 1;
+                if present > max_clearable {
+                    return None;
+                }
+            }
+        }
+        Some(present)
+    }
+
+    /// Accounts for the entry just cleared from `path[level]`'s table and returns whether the
+    /// table now has no present entries. Counts the table lazily on the first clear; while the
+    /// rest of the span cannot clear it, that count stops at the first surviving entry.
+    ///
+    /// # Safety
+    ///
+    /// `virt` must be inside the table and the cleared entry must have been present.
+    unsafe fn account_clear(&mut self, level: usize, virt: VirtualAddress) -> bool {
+        let max_clearable = self.pages_left_in_table(level, virt);
+        let Some(node) = self.path[level].as_mut() else {
+            return false;
+        };
+        let present = match node.present {
+            PresentCount::Known(present) => present.saturating_sub(1),
+            PresentCount::Populated => return false,
+            PresentCount::Untracked => {
+                // SAFETY: the node caches a valid table from the caller's page table.
+                match Self::count_present_at_most(&node.table, max_clearable) {
+                    Some(present) => present,
+                    None => {
+                        node.present = PresentCount::Populated;
+                        return false;
+                    }
+                }
+            }
+        };
+        node.present = PresentCount::Known(present);
+        present == 0
     }
 
     unsafe fn unmap_page(&mut self, virt: VirtualAddress) {
@@ -621,12 +693,9 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
                 }
                 self.clear_below(level);
                 if let Ok(phys) = entry.address() {
-                    if let Some(node) = self.path[level].as_mut() {
-                        node.present = node.present.saturating_sub(1);
-                    }
                     if unmap_parents {
                         // SAFETY: `level` is the table whose entry was just cleared.
-                        unsafe { self.unlink_upwards(level) };
+                        unsafe { self.unlink_upwards(level, virt) };
                     }
                     (self.unmapped)(UnmappedSpan::Page {
                         virt,
@@ -650,15 +719,10 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
                     let Some(child_table) = child_table else {
                         return;
                     };
-                    let present = if unmap_parents && child_level < self.top_level {
-                        Self::count_present(&child_table)
-                    } else {
-                        0
-                    };
                     self.path[child_level] = Some(PathNode {
                         table: child_table,
                         slot: i,
-                        present,
+                        present: PresentCount::Untracked,
                     });
                 }
                 level = child_level;
@@ -689,12 +753,9 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
         let Ok(phys) = entry.address() else {
             return;
         };
-        if let Some(node) = self.path[0].as_mut() {
-            node.present = node.present.saturating_sub(1);
-        }
         if unmap_parents {
             // SAFETY: level 0's entry was just cleared.
-            unsafe { self.unlink_upwards(0) };
+            unsafe { self.unlink_upwards(0, virt) };
         }
         (self.unmapped)(UnmappedSpan::Page {
             virt,
@@ -704,14 +765,14 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
         });
     }
 
-    /// Unlinks the now-empty table `level` and each ancestor that its removal empties, reporting
-    /// every unlinked table before the page that emptied it.
-    unsafe fn unlink_upwards(&mut self, mut level: usize) {
+    /// Unlinks the table at `level` and each ancestor that clearing it empties, reporting every
+    /// unlinked table before the page that emptied it. The entry at `level` was just cleared from
+    /// its table on the path to `virt`.
+    unsafe fn unlink_upwards(&mut self, mut level: usize, virt: VirtualAddress) {
         while level < self.top_level {
-            if !self.path[level]
-                .as_ref()
-                .is_some_and(|node| node.present == 0)
-            {
+            // SAFETY: the entry at `level` was just cleared by the caller, or by unlinking the
+            // child table on the previous iteration.
+            if !unsafe { self.account_clear(level, virt) } {
                 break;
             }
             let Some(node) = self.path[level].take() else {
@@ -724,7 +785,6 @@ impl<A: Arch, P: FnMut(UnmappedSpan<A>)> SpanUnmapper<'_, A, P> {
             };
             // SAFETY: the parent holds this child at `slot`; unlink before handing out the frame.
             unsafe { parent.table.set_entry(slot, PageEntry::new(0, 0)) };
-            parent.present = parent.present.saturating_sub(1);
             (self.unmapped)(UnmappedSpan::Table(child_phys));
             level += 1;
         }
@@ -1283,6 +1343,105 @@ mod tests {
             "unmapping {page_count} pages took {table_accesses} table accesses; \
              rescanning a {}-entry table per page would be quadratic",
             EmulateArch::PAGE_ENTRIES
+        );
+    }
+
+    /// A one-page unmap next to a surviving mapping stops counting its leaf table at the first
+    /// surviving entry, and never counts the tables above it, instead of reading all 1,536
+    /// entries of the three tables on its path.
+    #[test]
+    fn unmap_one_page_stops_counting_at_the_first_surviving_entry() {
+        let _machine = fresh_machine();
+        let mut allocator = RecordingAllocator::new(crate::MEGABYTE, 64);
+        // SAFETY: `init` loaded a valid table.
+        let mut mapper = unsafe { PageMapper::current(TableKind::User, &mut allocator) };
+
+        let base = VirtualAddress::new(0x1_0000_0000);
+        map_frame(&mut mapper, page_at(base, 0), frame(0));
+        map_frame(&mut mapper, page_at(base, 1), frame(1));
+
+        reset_accesses();
+        let mut unmapped = Vec::new();
+        // SAFETY: page 0 was mapped above and nothing else uses the table.
+        unsafe {
+            mapper.unmap_span_deferring_tables_with(base, 1, &mut |item| unmapped.push(item));
+        }
+        let table_accesses = accesses();
+
+        match &unmapped[..] {
+            [UnmappedSpan::Page {
+                virt,
+                phys,
+                level: 0,
+                ..
+            }] => {
+                assert_eq!(*virt, base);
+                assert_eq!(*phys, frame(0));
+            }
+            _ => panic!("expected only the unmapped page, got {unmapped:?}"),
+        }
+        assert!(mapper.translate(page_at(base, 0)).is_none());
+        assert_eq!(
+            mapper.translate(page_at(base, 1)).map(|m| m.0),
+            Some(frame(1)),
+            "the surviving mapping stays"
+        );
+        assert!(
+            table_accesses < 64,
+            "one-page unmap took {table_accesses} table accesses; full scans of the three \
+             tables on its path would read {} entries",
+            3 * EmulateArch::PAGE_ENTRIES
+        );
+    }
+
+    /// When a one-page unmap empties its leaf table, counting the parent stops at the first
+    /// surviving entry (a sibling table) instead of reading all of its entries.
+    #[test]
+    fn unmap_one_page_stops_counting_parent_at_first_surviving_entry() {
+        let _machine = fresh_machine();
+        let mut allocator = RecordingAllocator::new(crate::MEGABYTE, 64);
+        // SAFETY: `init` loaded a valid table.
+        let mut mapper = unsafe { PageMapper::current(TableKind::User, &mut allocator) };
+
+        let base = VirtualAddress::new(0x1_0000_0000);
+        map_frame(&mut mapper, page_at(base, 0), frame(0));
+        // Page 512 is in the next PT under the same PD.
+        map_frame(
+            &mut mapper,
+            page_at(base, EmulateArch::PAGE_ENTRIES),
+            frame(1),
+        );
+
+        reset_accesses();
+        let mut pages = Vec::new();
+        let mut tables = Vec::new();
+        // SAFETY: page 0 was mapped above and nothing else uses the table.
+        unsafe {
+            mapper.unmap_span_deferring_tables_with(base, 1, &mut |item| match item {
+                UnmappedSpan::Page {
+                    virt, phys, level, ..
+                } => pages.push((virt, phys, level)),
+                UnmappedSpan::Table(table) => tables.push(table),
+            });
+        }
+        let table_accesses = accesses();
+
+        assert_eq!(pages, [(base, frame(0), 0)]);
+        assert_eq!(tables.len(), 1, "the emptied PT is unlinked; the PD stays");
+        assert!(mapper.translate(page_at(base, 0)).is_none());
+        assert_eq!(
+            mapper
+                .translate(page_at(base, EmulateArch::PAGE_ENTRIES))
+                .map(|m| m.0),
+            Some(frame(1)),
+            "the sibling PT's mapping stays"
+        );
+        // Proving the leaf PT is empty requires reading all of it, but the parent must stop at
+        // the first surviving entry. Full scans of all three path tables would read 1,536.
+        assert!(
+            table_accesses < EmulateArch::PAGE_ENTRIES + 64,
+            "one-page unmap took {table_accesses} table accesses; the parent table was scanned \
+             instead of stopping at the surviving sibling table"
         );
     }
 }
