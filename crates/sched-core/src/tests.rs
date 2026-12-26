@@ -832,3 +832,59 @@ fn live_reweight_settles_the_preceding_interval_at_the_old_weight() {
     assert_eq!(queue.clock().time(), VirtualTime::new(10_000_000));
     assert_eq!(queue.clock().total_weight(), high.get());
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn delayed_live_reweight_charges_old_weight_through_the_queued_write() {
+    let normal = normal();
+    let high = Weight::for_priority(5).unwrap();
+    let id = EntityId::new(44);
+    let mut entity = FairEntity::new(normal);
+    entity.activate(VirtualTime::ZERO);
+
+    let mut queue = FairRunQueue::new();
+    queue.enqueue(id, entity, 0).unwrap();
+    queue.set_activity(0, CpuActivity::Running);
+    // A scheduler observation settles at 110 us while the old weight is active.
+    queue.settle(110_000);
+    assert_eq!(queue.clock().time(), VirtualTime::new(110_000));
+    assert_eq!(queue.clock().total_weight(), normal.get());
+
+    // The write samples time inside the locked queue, after that observation.
+    assert_eq!(
+        queue.reweight(id, high, 130_000).unwrap(),
+        ReweightOutcome::Changed
+    );
+    assert_eq!(queue.clock().time(), VirtualTime::new(130_000));
+    assert_eq!(queue.clock().total_weight(), high.get());
+
+    // Only time after the write is charged at the new aggregate weight.
+    queue.settle(140_000);
+    assert_eq!(
+        queue.clock().time(),
+        VirtualTime::new(130_000 + 10_000 * NORMAL_WEIGHT / u128::from(high.get()))
+    );
+}
+
+#[test]
+fn reweight_between_observations_keeps_past_service_at_the_old_weight() {
+    let normal = normal();
+    let high = Weight::for_priority(10).unwrap();
+    let mut task = active(normal);
+
+    task.account(Duration::from_millis(8), normal, ScheduleReason::Reconsider);
+    task.reweight(high);
+    assert_eq!(task.runtime(), VirtualTime::new(8_000_000));
+    assert_eq!(
+        task.deadline(),
+        VirtualTime::new(
+            8_000_000 + task.remaining().as_nanos() * NORMAL_WEIGHT / u128::from(high.get())
+        )
+    );
+
+    task.account(Duration::from_millis(4), high, ScheduleReason::Preempt);
+    assert_eq!(
+        task.runtime(),
+        VirtualTime::new(8_000_000 + 4_000_000 * NORMAL_WEIGHT / u128::from(high.get()))
+    );
+}

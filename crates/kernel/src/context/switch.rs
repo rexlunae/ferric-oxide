@@ -11,6 +11,7 @@ use crate::{
         self, arch,
         handoff::{Handoff, Scheduled},
         memory::AddrSpaceSwitchReadGuard,
+        reweight::{self, Placement},
         ArcContextLockWriteGuard, Context, ContextLock, ContextQueueKey, ContextQueueValue,
         RunContextData, WeakContextRef,
     },
@@ -32,7 +33,7 @@ use core::{
     time::Duration,
 };
 pub use ferric_sched_core::ScheduleReason;
-use ferric_sched_core::{CpuActivity, VirtualTime, wakeup};
+use ferric_sched_core::{wakeup, CpuActivity, ReweightOutcome, VirtualTime};
 use smallvec::SmallVec;
 use spin::mutex::SpinMutex;
 use syscall::PtraceFlags;
@@ -472,14 +473,11 @@ fn schedule(
                         .store(run_queue.queue.len(), Ordering::Relaxed);
                 }
 
-                let key = ContextQueueKey {
-                    vd: guard.fair.deadline(),
-                    rem_slice: Reverse(guard.fair.remaining()),
-                    ctxt_id: guard.debug_id,
-                };
+                let key = ContextQueueKey::new(guard.debug_id, &guard.fair);
                 guard.queue_key = Some(key);
-                drop(guard);
 
+                // Keep the context locked through insertion so a concurrent live
+                // reweight sees a consistent queue key and queue entry.
                 run_queue.queue_insert(
                     key,
                     ContextQueueValue {
@@ -488,6 +486,7 @@ fn schedule(
                         context_ref,
                     },
                 );
+                drop(guard);
                 percpu
                     .switch_internals
                     .queue_len
@@ -519,7 +518,6 @@ fn schedule(
         percpu,
         percpu.cpu_id,
         schedule_time,
-        elapsed,
         reason,
         was_idle,
         &mut prev_context_guard,
@@ -545,13 +543,185 @@ fn schedule(
         prev_context_guard.sched_cpu_time +=
             schedule_time.saturating_sub(prev_context_guard.schedule_time);
     }
+    // The fair-accounting boundary follows the timestamp actually charged for
+    // the outgoing owner and never moves backward: if a live reweight charged
+    // through a later timestamp after this pass sampled `schedule_time`, the
+    // incoming owner starts at that later boundary rather than being charged
+    // for an interval already settled at the old weight. Periodic scheduling
+    // and CPU statistics keep the original `schedule_time`.
+    let fair_boundary = schedule_time
+        .max(prev_context_guard.fair_accounted_at)
+        .max(next_sched_context.fair_accounted_at);
     next_sched_context.schedule_time = schedule_time;
+    next_sched_context.fair_accounted_at = fair_boundary;
 
     ScheduleResult::Replaced {
         previous: prev_context_guard,
         next: next_sched_context,
         address_space: next_address_space,
     }
+}
+
+/// Applies a live priority change to `context`, which must be write-locked.
+///
+/// `priority` is clamped to `0..=39` and mapped through `Weight::for_priority`,
+/// then applied through `ferric-sched-core`'s reweight event. A queued context
+/// is removed from its old run-queue key, reweighted, and reinserted under the
+/// new key while keeping the owning CPU's queue-length and aggregate-weight
+/// atomics consistent. A running context first charges its unaccounted owner
+/// execution at the old weight, then updates its deadline and the owning CPU's
+/// aggregate weight. A blocked context keeps the new weight for its next
+/// activation. The owning run-queue lock is taken only after the context lock
+/// and never while another run-queue lock is held, and the reweight timestamp
+/// is sampled inside that lock so an intervening clock observation cannot
+/// backdate the weight change.
+pub(crate) fn apply_priority(
+    context: &mut Context,
+    priority: usize,
+    token: &mut CleanLockToken,
+) -> ReweightOutcome {
+    let old_priority = context.prio;
+    let requested = reweight::clamp_priority(priority);
+    let placement = Placement::classify(context.is_active, context.queue_key.is_some());
+
+    let outcome = match placement {
+        Placement::Running => reweight_running(context, old_priority, requested, token),
+        Placement::Queued => {
+            let change = reweight::reweight_fair(
+                &mut context.fair,
+                placement,
+                old_priority,
+                requested,
+                Duration::ZERO,
+            );
+            if change.adjusts_clock() {
+                reweight_queued(context, &change, token);
+            }
+            change.outcome
+        }
+        Placement::Blocked => {
+            reweight::reweight_fair(
+                &mut context.fair,
+                placement,
+                old_priority,
+                requested,
+                Duration::ZERO,
+            )
+            .outcome
+        }
+    };
+    context.prio = requested;
+    outcome
+}
+
+/// Updates an active (running, unqueued) context's fair state and its owning
+/// run-queue clock. Elapsed owner execution is charged at the old weight before
+/// the deadline is recomputed, and the monotonic timestamp is sampled under the
+/// run-queue lock so an intervening observation cannot backdate the change.
+/// The accounting timestamp never moves backward, and the clock is settled at
+/// the boundary that was actually charged.
+fn reweight_running(
+    context: &mut Context,
+    old_priority: usize,
+    requested_priority: usize,
+    token: &mut CleanLockToken,
+) -> ReweightOutcome {
+    let cpu_id = context.cpu_id.unwrap_or_else(crate::cpu_id);
+    let Some(percpu) = get_percpu_block(cpu_id) else {
+        return reweight::reweight_fair(
+            &mut context.fair,
+            Placement::Running,
+            old_priority,
+            requested_priority,
+            Duration::ZERO,
+        )
+        .outcome;
+    };
+    let mut run_queue = percpu.switch_internals.run_queue.lock();
+    let now = crate::time::monotonic(token);
+    let Context {
+        fair,
+        fair_accounted_at,
+        ..
+    } = context;
+    let (change, charged_at) = reweight::reweight_owner(
+        fair,
+        fair_accounted_at,
+        now,
+        old_priority,
+        requested_priority,
+    );
+    if !change.adjusts_clock() {
+        return change.outcome;
+    }
+    let total_weight = reweight::settle_clock(&mut run_queue.clock, &change, charged_at);
+    percpu
+        .switch_internals
+        .total_weight
+        .store(total_weight, Ordering::Relaxed);
+    change.outcome
+}
+
+/// Removes, reweights and reinserts a queued context under the owning CPU's
+/// run-queue lock. The context's CPU is checked first, then the other CPUs for
+/// a context the scheduler moved without updating `cpu_id` (for example by work
+/// stealing); each queue is locked alone.
+fn reweight_queued(
+    context: &mut Context,
+    change: &reweight::PriorityChange,
+    token: &mut CleanLockToken,
+) {
+    let Some(old_key) = context.queue_key else {
+        return;
+    };
+    let preferred = context.cpu_id;
+    if let Some(cpu_id) = preferred
+        && let Some(percpu) = get_percpu_block(cpu_id)
+        && reweight_in_queue(percpu, context, old_key, change, token)
+    {
+        return;
+    }
+    for percpu in crate::percpu::all_percpu_blocks() {
+        if Some(percpu.cpu_id) == preferred {
+            continue;
+        }
+        if reweight_in_queue(percpu, context, old_key, change, token) {
+            return;
+        }
+    }
+}
+
+/// Applies the queued reweight to `percpu`'s run queue if it holds `old_key`.
+/// The timestamp is sampled under the locked queue for the same reason as
+/// [`reweight_running`].
+fn reweight_in_queue(
+    percpu: &'static PercpuBlock,
+    context: &mut Context,
+    old_key: ContextQueueKey,
+    change: &reweight::PriorityChange,
+    token: &mut CleanLockToken,
+) -> bool {
+    let mut run_queue = percpu.switch_internals.run_queue.lock();
+    let Some(mut value) = run_queue.queue.remove(&old_key) else {
+        return false;
+    };
+    let now = crate::time::monotonic(token);
+    let new_key = ContextQueueKey::new(context.debug_id, &context.fair);
+    context.queue_key = Some(new_key);
+    value.vtime = context.fair.runtime();
+    value.weight = change.new_weight.get();
+    run_queue.queue_insert(new_key, value);
+
+    let total_weight = reweight::settle_clock(&mut run_queue.clock, change, now);
+    percpu
+        .switch_internals
+        .queue_len
+        .store(run_queue.queue.len(), Ordering::Relaxed);
+    percpu
+        .switch_internals
+        .total_weight
+        .store(total_weight, Ordering::Relaxed);
+    true
 }
 
 /// This is the scheduler function which currently utilises EEVDF Scheduler
@@ -602,7 +772,6 @@ fn select_next_context(
     percpu: &PercpuBlock,
     cpu_id: LogicalCpuId,
     schedule_time: u128,
-    elapsed: Duration,
     reason: ScheduleReason,
     was_idle: bool,
     prev_context_guard: &mut ArcRwLockWriteGuard<L4, Context>,
@@ -627,7 +796,16 @@ fn select_next_context(
 
     if !is_idle {
         let weight = prev_context_guard.scheduling_weight();
-        prev_context_guard.fair.account(elapsed, weight, reason);
+        let Context {
+            fair,
+            fair_accounted_at,
+            ..
+        } = &mut **prev_context_guard;
+        // Clamp the older tick sample to the recorded boundary: a remote
+        // reweight may have already charged the owner through a later
+        // timestamp at the old weight, and that interval must not be charged
+        // again at the new weight or the boundary moved backward.
+        reweight::charge_owner(fair, fair_accounted_at, schedule_time, weight, reason);
     }
 
     if !prev_runnable && !is_idle {

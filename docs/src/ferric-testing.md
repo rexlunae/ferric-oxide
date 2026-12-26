@@ -243,6 +243,13 @@ after the direct-switch check, retention of the running owner, selection of
 an already-running handler, and preservation of the previous/next context and
 address-space guards when a switch is needed. These are the actual handoff
 decisions used by the kernel; host tests do not execute the architecture switch.
+The included `context/reweight.rs` tests cover priority clamping at 39,
+same-weight no-ops, queued context key changes and queue reordering, running
+reweights that charge elapsed owner service at the old weight before recomputing
+the deadline, slice renewal at the new weight, and the blocked weight updates
+that feed the kernel's live priority path. The `ferric-sched-core` clock tests
+also cover a reweight delayed past an intervening queue observation. The queue
+lock, clock settlement and context atomics remain in-guest-only.
 
 The helper package also compiles the actual ordered-lock and wait-condition
 code for empty-list destruction tests, including `drop_panic`. Its host-only
@@ -1261,8 +1268,10 @@ exercise the production `wakeup` routing, forwarding and drain decisions used by
 but do not execute the kernel's wake-up locks, IPI handlers, run queues or timer
 path. They also exercise the production `FairClock` used by the kernel; the
 competing-task model still selects independently of the kernel's run queue,
-direct handoffs and migration. Kernel priority writes are not wired to the live
-reweight event yet; that wiring and native fairness remain
+direct handoffs and migration. Kernel priority writes route through the live
+reweight path under the owning CPU's run-queue lock; the pure decisions in
+`context/reweight.rs` are compiled into the kernel helper suite above, while
+native fairness remains
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
 `cargo miri test --locked -p ferric-sched-core --features alloc` runs the same
 host logic. Host CI runs both the default allocation-free and `alloc`

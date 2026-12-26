@@ -32,6 +32,7 @@ use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE
 use super::{
     empty_cr3,
     memory::{AddrSpaceWrapper, GrantFileRef},
+    reweight::weight_for_priority,
     ContextQueueKey,
 };
 
@@ -185,6 +186,11 @@ pub struct Context {
     pub prio: usize,
     /// Measured execution and slice state of this timeslice owner.
     pub fair: FairState,
+    /// Monotonic time through which this context's service as a timeslice owner
+    /// has been charged to [`Self::fair`]. Kept separate from [`Self::schedule_time`],
+    /// which periodic scheduling and CPU statistics use, so a live priority
+    /// reweight charges only the unaccounted interval at the old weight.
+    pub fair_accounted_at: u128,
     /// Is currently active?
     pub is_active: bool,
     /// Key for the RunQueue.
@@ -499,6 +505,7 @@ impl Context {
             fmap_ret: super::fmap_reply::FmapReply::new(),
             prio: 20,
             fair: FairState::new(),
+            fair_accounted_at: 0,
             is_active: false,
             queue_key: None,
             being_sigkilled: false,
@@ -554,7 +561,7 @@ impl Context {
     /// Panics if kernel code violates the `prio < 40` invariant. Process-control
     /// writes clamp priorities before storing them.
     pub fn scheduling_weight(&self) -> Weight {
-        Weight::for_priority(self.prio).expect("context priority is in 0..40")
+        weight_for_priority(self.prio)
     }
 
     /// Blocks this context, returning whether it was runnable.
