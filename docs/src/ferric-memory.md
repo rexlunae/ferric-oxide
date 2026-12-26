@@ -502,9 +502,18 @@ point at it. Before this, a CPU running another thread of the process could
 walk through a freed and reused table
 ([#259](https://github.com/rexlunae/ferric-oxide/issues/259)). Address spaces
 that no CPU has loaded, such as one being dropped, use `NopFlusher` and free
-tables at once. `PageMapper::unmap_phys` still frees emptied tables
-immediately; it is used for kernel-half unmaps, which never free tables on
-x86_64 and RISC-V, and for the boot-time AP trampoline.
+tables at once. `PageMapper::unmap_phys` still frees emptied tables immediately,
+so its contract allows only callers where no other CPU can still walk a table it
+frees. Every caller was audited for
+[#336](https://github.com/rexlunae/ferric-oxide/issues/336). The boot-time AP
+trampoline (`acpi/madt/arch/x86.rs`) and shadow-stack teardown
+(`arch/x86_64/shstk.rs`) use `unmap_phys_deferring_tables` and free any emptied
+tables only after `percpu::shootdown_tlb_all()` has waited for every other CPU to
+drop its paging-structure caches. The early local-APIC setup
+(`arch/x86_shared/device/local_apic.rs`) runs on the boot processor before any AP
+starts and, on x86 and x86_64, unmaps an upper-half address that frees no parent
+table; the `rmm` binary's emulator is single-threaded. New kernel callers must
+use the deferred path unless they can establish the same guarantee.
 
 The same ordering applies to CPU translations. When a scheme shares a page
 it holds copy-on-write with a client (`Grant::borrow_fmap`), the kernel first

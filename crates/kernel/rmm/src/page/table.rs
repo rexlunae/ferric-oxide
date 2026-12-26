@@ -63,6 +63,12 @@ impl<A: Arch> PageTable<A> {
         }
     }
 
+    /// Reads entry `i` of this table.
+    ///
+    /// # Safety
+    ///
+    /// This table must be a valid page-table frame mapped through `A`'s physical map, and `i`
+    /// must be within the architecture's page-table index range.
     pub unsafe fn entry(&self, i: usize) -> Option<PageEntry<A>> {
         unsafe {
             let addr = self.entry_virt(i)?;
@@ -97,6 +103,13 @@ impl<A: Arch> PageTable<A> {
         }
     }
 
+    /// Follows the non-leaf table entry `i` to the next-level table.
+    ///
+    /// # Safety
+    ///
+    /// This table must be valid as for [`Self::entry`], the entry at `i` must be a present
+    /// non-leaf entry, and the child frame it addresses must remain a valid page table while the
+    /// returned handle is used.
     pub unsafe fn next(&self, i: usize) -> Option<Self> {
         if self.level == 0 {
             return None;

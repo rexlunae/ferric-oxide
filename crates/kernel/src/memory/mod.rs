@@ -337,6 +337,18 @@ pub unsafe fn deallocate_frame(frame: Frame) {
     unsafe { deallocate_p2frame(frame, 0) }
 }
 
+/// Returns a page-table frame that a deferred unmap (`rmm`'s `unmap_*_deferring_tables`) unlinked
+/// to the frame allocator.
+///
+/// The frame must have come from this allocator as a page table, hold no `PageInfo` reference, and
+/// have been unlinked from its parent by a deferred unmap. Callers must only invoke this after a
+/// TLB shootdown covering every CPU that could still hold a paging-structure-cache entry pointing
+/// at it has completed, or after establishing that no CPU has the table loaded.
+pub(crate) fn free_table_frame(frame: Frame) {
+    // SAFETY: the caller guarantees the frame is an unlinked page table no CPU can still walk.
+    unsafe { deallocate_frame(frame) }
+}
+
 /// Free `count` contiguous unreferenced frames as buddy blocks.
 ///
 /// # Safety

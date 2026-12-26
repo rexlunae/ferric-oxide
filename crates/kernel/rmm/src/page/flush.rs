@@ -24,6 +24,12 @@ impl<A: Arch> PageFlush<A> {
         A::invalidate(self.virt);
     }
 
+    /// Drops this flush without invalidating the local TLB.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the changed translation cannot be observed stale, for example
+    /// because a later TLB shootdown covers it or no other entry refers to it.
     #[expect(clippy::forget_non_drop)]
     pub unsafe fn ignore(self) {
         mem::forget(self);
@@ -45,6 +51,12 @@ impl<A: Arch> PageFlushAll<A> {
 
     pub fn flush(self) {}
 
+    /// Drops this full-flush guard without invalidating the local TLB.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure every changed translation cannot be observed stale, for example
+    /// because a later shootdown covers it or no CPU can reach the table.
     pub unsafe fn ignore(self) {
         mem::forget(self);
     }

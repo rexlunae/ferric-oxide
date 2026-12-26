@@ -27,15 +27,15 @@ unsafe fn dump_tables<A: Arch>(table: PageTable<A>) {
         let level = table.level();
         for i in 0..A::PAGE_ENTRIES {
             if level == 0 {
-                if let Some(entry) = table.entry(i) {
-                    if entry.present() {
-                        let base = table.entry_base(i).unwrap();
-                        println!(
-                            "0x{:X}: 0x{:X}",
-                            base.data(),
-                            entry.address().unwrap().data()
-                        );
-                    }
+                if let Some(entry) = table.entry(i)
+                    && entry.present()
+                {
+                    let base = table.entry_base(i).unwrap();
+                    println!(
+                        "0x{:X}: 0x{:X}",
+                        base.data(),
+                        entry.address().unwrap().data()
+                    );
                 }
             } else {
                 if let Some(next) = table.next(i) {
@@ -65,6 +65,12 @@ impl<A: Arch> SlabNode<A> {
         Self::new(PhysicalAddress::new(0), 0)
     }
 
+    /// Links `phys` at the head of this slab list.
+    ///
+    /// # Safety
+    ///
+    /// `phys` must be a valid, writable frame that is not already in a list, and `A::phys_to_virt`
+    /// must map it.
     pub unsafe fn insert(&mut self, phys: PhysicalAddress) {
         unsafe {
             let virt = A::phys_to_virt(phys);
@@ -74,6 +80,11 @@ impl<A: Arch> SlabNode<A> {
         }
     }
 
+    /// Unlinks and returns the head frame of this slab list.
+    ///
+    /// # Safety
+    ///
+    /// Every frame in the list must be valid and readable through `A::phys_to_virt`.
     pub unsafe fn remove(&mut self) -> Option<PhysicalAddress> {
         unsafe {
             if self.count > 0 {
@@ -96,6 +107,12 @@ pub struct SlabAllocator<A> {
 }
 
 impl<A: Arch> SlabAllocator<A> {
+    /// Builds a slab allocator over the memory left free after `offset` bytes of `areas`.
+    ///
+    /// # Safety
+    ///
+    /// `areas` must be valid, disjoint, page-aligned physical memory mapped through
+    /// `A::phys_to_virt`, and no other allocator may own it.
     pub unsafe fn new(areas: &'static [MemoryArea], offset: usize) -> Self {
         unsafe {
             let mut allocator = Self {
@@ -125,16 +142,22 @@ impl<A: Arch> SlabAllocator<A> {
         }
     }
 
+    /// Allocates one block of at least `size` bytes, splitting a larger free block if needed.
+    ///
+    /// # Safety
+    ///
+    /// The allocator must own the memory it reports as free, and every returned frame must stay
+    /// allocated to the caller.
     pub unsafe fn allocate(&mut self, size: usize) -> Option<PhysicalAddress> {
         unsafe {
             for level in 0..A::PAGE_LEVELS - 1 {
                 let level_shift = level * A::PAGE_ENTRY_SHIFT + A::PAGE_SHIFT;
                 let level_size = 1 << level_shift;
-                if size <= level_size {
-                    if let Some(base) = self.nodes[level].remove() {
-                        self.free(base.add(size), level_size - size);
-                        return Some(base);
-                    }
+                if size <= level_size
+                    && let Some(base) = self.nodes[level].remove()
+                {
+                    self.free(base.add(size), level_size - size);
+                    return Some(base);
                 }
             }
             None
@@ -143,6 +166,12 @@ impl<A: Arch> SlabAllocator<A> {
 
     //TODO: This causes fragmentation, since neighbors are not identified
     //TODO: remainders less than PAGE_SIZE will be lost
+    /// Returns `base..base + size` to the allocator's free lists.
+    ///
+    /// # Safety
+    ///
+    /// The range must be currently allocated to the caller, mapped through `A::phys_to_virt`,
+    /// and not overlap any other allocation.
     pub unsafe fn free(&mut self, mut base: PhysicalAddress, mut size: usize) {
         unsafe {
             for level in (0..A::PAGE_LEVELS - 1).rev() {
@@ -158,6 +187,12 @@ impl<A: Arch> SlabAllocator<A> {
         }
     }
 
+    /// Returns the total bytes in this allocator's free lists.
+    ///
+    /// # Safety
+    ///
+    /// The free-list nodes must be readable through `A::phys_to_virt`; the count is computed from
+    /// the in-memory lists.
     pub unsafe fn remaining(&mut self) -> usize {
         let mut remaining = 0;
         for level in (0..A::PAGE_LEVELS - 1).rev() {
@@ -212,22 +247,22 @@ unsafe fn new_tables<A: Arch>(areas: &'static [MemoryArea]) {
             {
                 let phys_opt = allocator.allocate_one();
                 println!("page {}: {:X?}", i, phys_opt);
-                if i % 3 == 0 {
-                    if let Some(phys) = phys_opt {
-                        println!("free {}: {:X?}", i, phys_opt);
-                        allocator.free_one(phys);
-                    }
+                if i % 3 == 0
+                    && let Some(phys) = phys_opt
+                {
+                    println!("free {}: {:X?}", i, phys_opt);
+                    allocator.free_one(phys);
                 }
             }
 
             {
                 let phys_opt = allocator.allocate(FrameCount::new(16));
                 println!("page*16 {}: {:X?}", i, phys_opt);
-                if i % 2 == 0 {
-                    if let Some(phys) = phys_opt {
-                        println!("free*16 {}: {:X?}", i, phys_opt);
-                        allocator.free(phys, FrameCount::new(16));
-                    }
+                if i % 2 == 0
+                    && let Some(phys) = phys_opt
+                {
+                    println!("free*16 {}: {:X?}", i, phys_opt);
+                    allocator.free(phys, FrameCount::new(16));
                 }
             }
         }
@@ -250,6 +285,8 @@ unsafe fn new_tables<A: Arch>(areas: &'static [MemoryArea]) {
         let mut flush_all = PageFlushAll::new();
         for i in 0..16 {
             let virt = VirtualAddress::new(MEGABYTE + i * A::PAGE_SIZE);
+            // Audit (#336): this is the single-threaded host test harness, so no other CPU can
+            // walk through a table that `unmap_phys` frees.
             let (old, _, _, flush) = mapper.unmap_phys(virt).expect("failed to unmap page");
             mapper.allocator_mut().free_one(old);
             flush_all.consume(flush);

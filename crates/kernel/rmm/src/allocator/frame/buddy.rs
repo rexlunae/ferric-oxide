@@ -80,6 +80,12 @@ pub struct BuddyAllocator<A> {
 impl<A: Arch> BuddyAllocator<A> {
     const BUDDY_ENTRIES: usize = A::PAGE_SIZE / mem::size_of::<BuddyEntry<A>>();
 
+    /// Builds a buddy allocator over the memory areas left free by `bump_allocator`.
+    ///
+    /// # Safety
+    ///
+    /// `bump_allocator`'s areas must describe valid, page-aligned physical memory that no other
+    /// allocator owns, and `A`'s physical map must reach every frame in them.
     pub unsafe fn new(mut bump_allocator: BumpAllocator<A>) -> Option<Self> {
         unsafe {
             // Allocate buddy table

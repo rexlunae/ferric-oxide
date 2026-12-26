@@ -2,7 +2,7 @@
   "clippy::arithmetic_side_effects": 338,
   "clippy::assertions_on_constants": 5,
   "clippy::indexing_slicing": 157,
-  "clippy::missing_safety_doc": 29,
+  "clippy::missing_safety_doc": 11,
   "clippy::undocumented_unsafe_blocks": 513,
   "clippy::unwrap_used": 69,
   "dead_code": 10,

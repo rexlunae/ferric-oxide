@@ -1,3 +1,4 @@
+use arrayvec::ArrayVec;
 use core::{
     hint,
     sync::atomic::{AtomicU8, Ordering},
@@ -11,7 +12,8 @@ use crate::{
     context::context::Kstack,
     cpu_set::LogicalCpuId,
     memory::{
-        Frame, KernelMapper, Page, PageFlags, PhysicalAddress, RmmA, RmmArch, VirtualAddress,
+        free_table_frame, Frame, KernelMapper, Page, PageFlags, PhysicalAddress, RmmA, RmmArch,
+        VirtualAddress,
     },
     startup::AP_READY,
 };
@@ -148,12 +150,26 @@ pub(super) fn init(madt: Madt) {
         }
     }
 
-    // Unmap trampoline
+    // Unmap trampoline. The mapping is in the lower half of the shared kernel table, so the unmap
+    // can empty its parent tables, and the just-started APs may still hold cached walks through
+    // them from executing the trampoline. Defer freeing those tables until a broadcast shootdown
+    // covering every AP has completed (issue #336).
+    let mut deferred_tables = ArrayVec::<PhysicalAddress, 8>::new();
     let (_frame, lvl, _, flush) = unsafe {
         KernelMapper::lock_rw()
-            .unmap_phys(trampoline_page.start_address())
+            .unmap_phys_deferring_tables(trampoline_page.start_address(), &mut |table| {
+                deferred_tables
+                    .try_push(table)
+                    .expect("at most one emptied table per page-table level below the top");
+            })
             .expect("failed to unmap trampoline page")
     };
     assert_eq!(lvl, 0, "not mapped with huge pages");
     flush.flush();
+    crate::percpu::shootdown_tlb_all();
+    for table in deferred_tables {
+        // The unmap unlinked the table, and the broadcast shootdown above waited for every AP to
+        // drop its cached paging-structure entries before the frame is reused.
+        free_table_frame(Frame::containing(table));
+    }
 }
