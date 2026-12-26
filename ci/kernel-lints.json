@@ -3,7 +3,7 @@
   "clippy::assertions_on_constants": 5,
   "clippy::indexing_slicing": 157,
   "clippy::missing_safety_doc": 11,
-  "clippy::undocumented_unsafe_blocks": 510,
+  "clippy::undocumented_unsafe_blocks": 509,
   "clippy::unwrap_used": 69,
   "dead_code": 10,
   "unsafe keyword": 1151

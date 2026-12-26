@@ -12,12 +12,16 @@
 //! Lag preservation and deadline recomputation follow
 //! [`ferric_sched_core::FairState::reweight`]: weighted runtime and remaining
 //! real service stay unchanged, and the virtual
-//! deadline is recomputed from the new weight and remaining slice.
+//! deadline is recomputed from the new weight and remaining slice. A running
+//! owner first charges its unaccounted execution at the old weight, so service
+//! from before the change is never repriced at the new weight.
 
 #![forbid(unsafe_code)]
 
 use core::{cmp::Reverse, time::Duration};
-use ferric_sched_core::{FairState, ReweightOutcome, VirtualTime, Weight};
+use ferric_sched_core::{
+    FairClock, FairState, ReweightOutcome, ScheduleReason, VirtualTime, Weight,
+};
 
 /// Highest priority value accepted from the proc scheme (0 is highest).
 pub(crate) const MAX_PRIORITY: usize = 39;
@@ -128,17 +132,27 @@ impl PriorityChange {
 /// `requested_priority` is clamped to `0..=39` and mapped with
 /// `Weight::for_priority`. If the resulting weight matches the current weight,
 /// the fair state is unchanged and the outcome is `ReweightOutcome::Unchanged`.
+///
+/// For [`Placement::Running`], `elapsed` is the owner execution not yet charged
+/// since its last accounting observation. It is charged at `old_weight` before
+/// the deadline is recomputed, so past service is never repriced at the new
+/// weight. Other placements have no unaccounted owner execution and treat
+/// `elapsed` as zero.
 pub(crate) fn reweight_fair(
     fair: &mut FairState,
     placement: Placement,
     old_priority: usize,
     requested_priority: usize,
+    elapsed: Duration,
 ) -> PriorityChange {
     let old_weight = weight_for_priority(old_priority);
     let new_weight = weight_for_priority(clamp_priority(requested_priority));
     let outcome = if old_weight == new_weight {
         ReweightOutcome::Unchanged
     } else {
+        if placement == Placement::Running {
+            fair.account(elapsed, old_weight, ScheduleReason::Reconsider);
+        }
         fair.reweight(new_weight);
         ReweightOutcome::Changed
     };
@@ -150,12 +164,23 @@ pub(crate) fn reweight_fair(
     }
 }
 
+/// Settles the owning run-queue clock through `now` at its old aggregate
+/// weight, then installs the total weight adjusted for `change`.
+///
+/// `now` must be sampled while the caller holds the run-queue lock, so an
+/// intervening clock observation cannot backdate the weight change.
+pub(crate) fn settle_clock(clock: &mut FairClock, change: &PriorityChange, now: u128) -> u64 {
+    let total_weight = change.adjusted_total_weight(clock.total_weight());
+    clock.set_weight(now, total_weight);
+    total_weight
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
     use core::time::Duration;
-    use ferric_sched_core::{ScheduleReason, Weight, BASE_SLICE};
+    use ferric_sched_core::{CpuActivity, ScheduleReason, Weight, BASE_SLICE};
 
     const NORMAL_WEIGHT: u128 = 1024;
 
@@ -185,12 +210,19 @@ mod tests {
         let normal = weight_for_priority(20);
         let mut fair = activated(20);
         let deadline = fair.deadline();
-        let unchanged = reweight_fair(&mut fair, Placement::Running, 20, 20);
+        let unchanged = reweight_fair(
+            &mut fair,
+            Placement::Running,
+            20,
+            20,
+            Duration::from_millis(4),
+        );
         assert_eq!(unchanged.outcome, ReweightOutcome::Unchanged);
         assert!(!unchanged.adjusts_clock());
         assert_eq!(fair.deadline(), deadline);
+        assert_eq!(fair.runtime(), VirtualTime::ZERO);
 
-        let clamped = reweight_fair(&mut fair, Placement::Running, 20, 40);
+        let clamped = reweight_fair(&mut fair, Placement::Running, 20, 40, Duration::ZERO);
         assert_eq!(clamped.outcome, ReweightOutcome::Changed);
         assert_eq!(clamped.new_weight, weight_for_priority(39));
         assert_ne!(clamped.new_weight, normal);
@@ -215,7 +247,13 @@ mod tests {
         queue.insert(second_key, 2u32);
         assert_eq!(queue.keys().next().copied(), Some(second_key));
 
-        let change = reweight_fair(&mut first, Placement::Queued, 20, 10);
+        let change = reweight_fair(
+            &mut first,
+            Placement::Queued,
+            20,
+            10,
+            Duration::from_millis(9),
+        );
         assert_eq!(change.outcome, ReweightOutcome::Changed);
         assert_eq!(change.old_weight, normal);
         assert_eq!(change.new_weight, high);
@@ -249,7 +287,13 @@ mod tests {
         let runtime = fair.runtime();
         let remaining = fair.remaining();
 
-        let change = reweight_fair(&mut fair, Placement::classify(true, false), 20, 30);
+        let change = reweight_fair(
+            &mut fair,
+            Placement::classify(true, false),
+            20,
+            30,
+            Duration::ZERO,
+        );
         assert_eq!(change.placement, Placement::Running);
         assert_eq!(change.outcome, ReweightOutcome::Changed);
         assert!(change.adjusts_clock());
@@ -263,6 +307,82 @@ mod tests {
     }
 
     #[test]
+    fn running_reweight_charges_elapsed_service_at_the_old_weight() {
+        let high = weight_for_priority(10);
+        let mut fair = activated(20);
+        let elapsed = Duration::from_millis(8);
+        let new_elapsed = Duration::from_millis(4);
+
+        let change = reweight_fair(&mut fair, Placement::Running, 20, 10, elapsed);
+        assert_eq!(change.outcome, ReweightOutcome::Changed);
+        assert_eq!(fair.runtime(), VirtualTime::new(elapsed.as_nanos()));
+        assert_eq!(fair.remaining(), BASE_SLICE - elapsed);
+        assert_eq!(
+            fair.deadline(),
+            deadline_for(fair.runtime(), fair.remaining(), high)
+        );
+
+        fair.account(new_elapsed, high, ScheduleReason::Preempt);
+        let expected =
+            elapsed.as_nanos() + new_elapsed.as_nanos() * NORMAL_WEIGHT / u128::from(high.get());
+        assert_eq!(fair.runtime(), VirtualTime::new(expected));
+        assert_eq!(fair.remaining(), BASE_SLICE - elapsed - new_elapsed);
+
+        // Repricing the whole interval at the new weight would charge only
+        // ~1.3 ms of virtual runtime instead of the 8 ms earned at normal weight.
+        let mut all_at_high = activated(20);
+        reweight_fair(&mut all_at_high, Placement::Running, 20, 10, Duration::ZERO);
+        all_at_high.account(elapsed + new_elapsed, high, ScheduleReason::Preempt);
+        assert_eq!(
+            all_at_high.runtime(),
+            VirtualTime::new(
+                (elapsed + new_elapsed).as_nanos() * NORMAL_WEIGHT / u128::from(high.get())
+            )
+        );
+        assert_ne!(all_at_high.runtime(), fair.runtime());
+    }
+
+    #[test]
+    fn running_reweight_renews_a_completed_slice_at_the_new_weight() {
+        let high = weight_for_priority(10);
+        let mut fair = activated(20);
+        let elapsed = Duration::from_millis(25);
+
+        let change = reweight_fair(&mut fair, Placement::Running, 20, 10, elapsed);
+        assert_eq!(change.outcome, ReweightOutcome::Changed);
+        assert_eq!(fair.runtime(), VirtualTime::new(elapsed.as_nanos()));
+        assert_eq!(fair.remaining(), BASE_SLICE);
+        assert_eq!(
+            fair.deadline(),
+            deadline_for(fair.runtime(), BASE_SLICE, high)
+        );
+    }
+
+    #[test]
+    fn delayed_queued_reweight_settles_old_weight_through_the_write() {
+        let normal = weight_for_priority(20);
+        let high = weight_for_priority(10);
+        let mut fair = activated(20);
+        let change = reweight_fair(&mut fair, Placement::Queued, 20, 10, Duration::ZERO);
+        let mut clock = FairClock::new();
+        clock.set_weight(0, normal.get());
+        clock.set_activity(0, CpuActivity::Running);
+        // An intervening scheduler observation settles at 110 us.
+        clock.settle(110_000);
+        assert_eq!(clock.time(), VirtualTime::new(110_000));
+
+        // The write timestamp is sampled inside the locked queue at 130 us.
+        assert_eq!(settle_clock(&mut clock, &change, 130_000), high.get());
+        assert_eq!(clock.time(), VirtualTime::new(130_000));
+
+        clock.settle(140_000);
+        assert_eq!(
+            clock.time(),
+            VirtualTime::new(130_000 + 10_000 * NORMAL_WEIGHT / u128::from(high.get()))
+        );
+    }
+
+    #[test]
     fn blocked_context_keeps_new_weight_for_activation_without_clock_change() {
         let normal = weight_for_priority(20);
         let low = weight_for_priority(30);
@@ -272,7 +392,13 @@ mod tests {
         assert_eq!(Placement::classify(false, false), Placement::Blocked);
         assert_eq!(Placement::classify(false, true), Placement::Blocked);
 
-        let change = reweight_fair(&mut fair, Placement::Blocked, 20, 30);
+        let change = reweight_fair(
+            &mut fair,
+            Placement::Blocked,
+            20,
+            30,
+            Duration::from_millis(6),
+        );
         assert_eq!(change.outcome, ReweightOutcome::Changed);
         assert!(!change.adjusts_clock());
 

@@ -61,15 +61,21 @@ Kernel priority writes use that live reweight path. The proc scheme's
 `Weight::for_priority` before `context/switch.rs` applies it while the target
 context is write-locked. A queued context is removed from its old run-queue key,
 reweighted, and reinserted under the new key with the owning CPU's queue-length
-and aggregate-weight atomics updated; a running context updates its deadline
-and the owning CPU's aggregate weight; a blocked context keeps the new weight
-for its next activation. The clock settles the preceding interval at the old
-aggregate weight before installing the new one, preserving virtual lag. The
-owning queue is taken one at a time—never while another queue is held—and the
-context's `cpu_id` is tried first, with the other CPUs searched for a queue that
-still holds the context's key after work stealing. The pure clamp, placement,
-queue-key and reweight decisions live in `context/reweight.rs` and are covered
-by the kernel host tests; native fairness and SMP timing remain
+and aggregate-weight atomics updated; a running context charges its unaccounted
+owner execution at the old weight before recomputing its deadline at the new
+weight, so earlier service is never repriced, and updates the owning CPU's
+aggregate weight; a blocked context keeps the new weight for its next
+activation. The clock settles the preceding interval at the old aggregate
+weight before installing the new one, preserving virtual lag. The reweight
+timestamp is sampled inside the owning run-queue critical section, after its
+lock is held, so an intervening clock observation cannot backdate the weight
+change; the running owner's accounting timestamp is tracked separately from
+periodic scheduling and CPU statistics. The owning queue is taken one at a
+time—never while another queue is held—and the context's `cpu_id` is tried
+first, with the other CPUs searched for a queue that still holds the context's
+key after work stealing. The pure clamp, placement, queue-key and reweight
+decisions live in `context/reweight.rs` and are covered by the kernel host
+tests; native fairness and SMP timing remain
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
 
 ### Run queues and CPUs

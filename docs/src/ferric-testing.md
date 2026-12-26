@@ -244,9 +244,12 @@ an already-running handler, and preservation of the previous/next context and
 address-space guards when a switch is needed. These are the actual handoff
 decisions used by the kernel; host tests do not execute the architecture switch.
 The included `context/reweight.rs` tests cover priority clamping at 39,
-same-weight no-ops, queued context key changes and queue reordering, and the
-running and blocked weight updates that feed the kernel's live priority path.
-The queue lock, clock settlement and context atomics remain in-guest-only.
+same-weight no-ops, queued context key changes and queue reordering, running
+reweights that charge elapsed owner service at the old weight before recomputing
+the deadline, slice renewal at the new weight, and the blocked weight updates
+that feed the kernel's live priority path. The `ferric-sched-core` clock tests
+also cover a reweight delayed past an intervening queue observation. The queue
+lock, clock settlement and context atomics remain in-guest-only.
 
 The helper package also compiles the actual ordered-lock and wait-condition
 code for empty-list destruction tests, including `drop_panic`. Its host-only

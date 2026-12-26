@@ -186,6 +186,11 @@ pub struct Context {
     pub prio: usize,
     /// Measured execution and slice state of this timeslice owner.
     pub fair: FairState,
+    /// Monotonic time through which this context's service as a timeslice owner
+    /// has been charged to [`Self::fair`]. Kept separate from [`Self::schedule_time`],
+    /// which periodic scheduling and CPU statistics use, so a live priority
+    /// reweight charges only the unaccounted interval at the old weight.
+    pub fair_accounted_at: u128,
     /// Is currently active?
     pub is_active: bool,
     /// Key for the RunQueue.
@@ -500,6 +505,7 @@ impl Context {
             fmap_ret: super::fmap_reply::FmapReply::new(),
             prio: 20,
             fair: FairState::new(),
+            fair_accounted_at: 0,
             is_active: false,
             queue_key: None,
             being_sigkilled: false,

@@ -1500,7 +1500,16 @@ impl ContextHandle {
                 }
             }
             ContextHandle::Attr => {
-                let info = unsafe { buf.read_exact::<ProcSchemeAttrs>()? };
+                // SAFETY: `ProcSchemeAttrs` is plain old data read from the
+                // user slice. Taking the context lock without a token, as the
+                // scheduler does, leaves the caller's clean token available for
+                // the monotonic clock read inside the owning run-queue critical
+                // section; `apply_priority` still takes the context lock before
+                // any run-queue lock.
+                let (info, mut guard) = unsafe {
+                    let info = buf.read_exact::<ProcSchemeAttrs>()?;
+                    (info, context.write_arc())
+                };
 
                 let len = info
                     .debug_name
@@ -1510,11 +1519,7 @@ impl ContextHandle {
                     .min(crate::context::context::CONTEXT_NAME_CAPAC);
                 let debug_name = core::str::from_utf8(&info.debug_name[..len])
                     .map_err(|_| Error::new(EINVAL))?;
-                // Read the reweight timestamp before taking the context write
-                // lock, whose token borrows `token` for its guard lifetime.
-                let now = crate::time::monotonic(token);
 
-                let mut guard = context.write(token.token());
                 guard.name.clear();
                 guard.name.push_str(debug_name);
 
@@ -1522,7 +1527,7 @@ impl ContextHandle {
                 guard.euid = info.euid;
                 guard.egid = info.egid;
                 let priority = crate::context::reweight::clamp_priority(info.prio as usize);
-                context::switch::apply_priority(&mut guard, priority, now);
+                context::switch::apply_priority(&mut guard, priority, token);
 
                 #[cfg(feature = "profiling")]
                 {
