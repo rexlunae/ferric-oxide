@@ -234,7 +234,7 @@ struct RedoxPump {
 impl Pump for RedoxPump {
     fn forward(&mut self, records: &[u8]) -> Result<(), ClientError> {
         self.own
-            .call_wo(records, CallFlags::empty(), &[FORWARDED_RECORDS])
+            .call_wo(records, CallFlags::empty(), &[FORWARDED_RECORDS.to_native()])
             .map(drop)
             .map_err(|source| ClientError::Call {
                 call: Call::Forward,
@@ -900,7 +900,7 @@ fn start_writeback(socket: &Socket, queue: &Queue) -> Option<Writeback> {
         .map(Fd::new)
         .and_then(|own| {
             let tick = move || {
-                if let Err(err) = own.call_wo(&[], CallFlags::empty(), &[FLUSH_DUE]) {
+                if let Err(err) = own.call_wo(&[], CallFlags::empty(), &[FLUSH_DUE.to_native()]) {
                     log::warn!("page cache: writeback timer: {err}");
                 }
             };

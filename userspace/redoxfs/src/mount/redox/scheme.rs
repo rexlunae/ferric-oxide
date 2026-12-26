@@ -1349,7 +1349,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         // can make. They cannot put bytes in the cache that are not the file's anyway, since
         // RedoxFS reads the pages itself and the kernel takes an answer only for pages it is
         // filling.
-        if metadata.first() == Some(&ferric_pcache::client::FORWARDED_RECORDS) {
+        if metadata.first() == Some(&ferric_pcache::client::FORWARDED_RECORDS.to_native()) {
             if id != super::pcache::PUMP_HANDLE || ctx.uid != 0 {
                 return Err(Error::new(EPERM));
             }
@@ -1359,7 +1359,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             return Ok(0);
         }
         // Ferric Oxide: the page cache's writeback timer, through the same description.
-        if metadata.first() == Some(&ferric_pcache::client::FLUSH_DUE) {
+        if metadata.first() == Some(&ferric_pcache::client::FLUSH_DUE.to_native()) {
             if id != super::pcache::PUMP_HANDLE || ctx.uid != 0 {
                 return Err(Error::new(EPERM));
             }
