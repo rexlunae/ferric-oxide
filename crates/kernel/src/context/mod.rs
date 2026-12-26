@@ -6,10 +6,10 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
-use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref, time::Duration};
+use core::{cell::Ref, num::NonZeroUsize, ops::Deref};
 use ferric_sched_core::{
+    wakeup::{wakeup_route, WakeupRoute},
     FairClock, VirtualTime,
-    wakeup::{WakeupRoute, wakeup_route},
 };
 
 use crate::{
@@ -68,6 +68,9 @@ pub(crate) mod handoff;
 /// Context switch function
 pub mod switch;
 
+/// Live priority reweight decisions, shared with host regression tests.
+pub(crate) mod reweight;
+
 /// Spurious user page-fault classification, shared with host regression tests.
 pub(crate) mod fault_access;
 
@@ -100,12 +103,7 @@ pub use self::arch::empty_cr3;
 // the context file descriptors.
 static CONTEXTS: RwLock<L2, BTreeSet<ContextRef>> = RwLock::new(BTreeSet::new());
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ContextQueueKey {
-    vd: VirtualTime,
-    rem_slice: Reverse<Duration>,
-    ctxt_id: u32,
-}
+pub use self::reweight::ContextQueueKey;
 
 #[derive(Debug)]
 pub struct ContextQueueValue {
@@ -362,11 +360,7 @@ pub fn spawn(
 
     context.userspace = userspace_allowed;
     context.runs_user_code = userspace_allowed;
-    context.queue_key = Some(ContextQueueKey {
-        vd: context.fair.deadline(),
-        rem_slice: Reverse(context.fair.remaining()),
-        ctxt_id: context.debug_id,
-    });
+    context.queue_key = Some(ContextQueueKey::new(context.debug_id, &context.fair));
 
     let context_lock = Arc::new(ContextLock::new(context));
     let context_ref = ContextRef(Arc::clone(&context_lock));

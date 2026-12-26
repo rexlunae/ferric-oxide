@@ -1508,17 +1508,21 @@ impl ContextHandle {
                     .position(|c| *c == 0)
                     .unwrap_or(info.debug_name.len())
                     .min(crate::context::context::CONTEXT_NAME_CAPAC);
-
-                let mut guard = context.write(token.token());
                 let debug_name = core::str::from_utf8(&info.debug_name[..len])
                     .map_err(|_| Error::new(EINVAL))?;
+                // Read the reweight timestamp before taking the context write
+                // lock, whose token borrows `token` for its guard lifetime.
+                let now = crate::time::monotonic(token);
+
+                let mut guard = context.write(token.token());
                 guard.name.clear();
                 guard.name.push_str(debug_name);
 
                 guard.pid = info.pid as usize;
                 guard.euid = info.euid;
                 guard.egid = info.egid;
-                guard.prio = (info.prio as usize).min(39);
+                let priority = crate::context::reweight::clamp_priority(info.prio as usize);
+                context::switch::apply_priority(&mut guard, priority, now);
 
                 #[cfg(feature = "profiling")]
                 {

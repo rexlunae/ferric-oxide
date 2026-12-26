@@ -32,6 +32,7 @@ use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE
 use super::{
     empty_cr3,
     memory::{AddrSpaceWrapper, GrantFileRef},
+    reweight::weight_for_priority,
     ContextQueueKey,
 };
 
@@ -554,7 +555,7 @@ impl Context {
     /// Panics if kernel code violates the `prio < 40` invariant. Process-control
     /// writes clamp priorities before storing them.
     pub fn scheduling_weight(&self) -> Weight {
-        Weight::for_priority(self.prio).expect("context priority is in 0..40")
+        weight_for_priority(self.prio)
     }
 
     /// Blocks this context, returning whether it was runnable.

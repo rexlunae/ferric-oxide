@@ -54,9 +54,23 @@ interval at the old aggregate weight, the entity's weighted runtime and remainin
 slice (and so its signed lag `runtime - clock.time()`) are preserved, the virtual
 deadline is recomputed from the new weight, and queued order is restored; a
 running entity stays running, the same weight is a no-op, and an unknown or
-removed entity returns a typed error. Kernel-side live priority writes still use
-legacy queue-weight bookkeeping until they are wired to that event as part of
-[#187](https://github.com/rexlunae/ferric-oxide/issues/187).
+removed entity returns a typed error.
+
+Kernel priority writes use that live reweight path. The proc scheme's
+`proc:<id>/attrs` priority write clamps to `0..=39` and maps through
+`Weight::for_priority` before `context/switch.rs` applies it while the target
+context is write-locked. A queued context is removed from its old run-queue key,
+reweighted, and reinserted under the new key with the owning CPU's queue-length
+and aggregate-weight atomics updated; a running context updates its deadline
+and the owning CPU's aggregate weight; a blocked context keeps the new weight
+for its next activation. The clock settles the preceding interval at the old
+aggregate weight before installing the new one, preserving virtual lag. The
+owning queue is taken one at a time—never while another queue is held—and the
+context's `cpu_id` is tried first, with the other CPUs searched for a queue that
+still holds the context's key after work stealing. The pure clamp, placement,
+queue-key and reweight decisions live in `context/reweight.rs` and are covered
+by the kernel host tests; native fairness and SMP timing remain
+[#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
 
 ### Run queues and CPUs
 
