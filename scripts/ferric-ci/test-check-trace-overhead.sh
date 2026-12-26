@@ -255,6 +255,16 @@ grep -qF "on 5.203% vs pairoff (median of pairs, one-sided 97.5% bounds +5.068% 
     "$work/output" || fail main-runner "median and bounds"
 echo "PASS: main run 51915126262 passes the 6% io budget"
 
+# 7c. The io "on" 6% budget edge: just over fails although it rounds to the budget's
+# printed precision; just under passes.
+for i in $(seq 10); do echo "0 6.0004"; done | from_pairs | logs on-over
+expect on-over 1
+grep -qF "io with every event on is 6.000% slower than all off in paired rounds (budget 6%)" \
+    "$work/output" || fail on-over "error message"
+for i in $(seq 10); do echo "0 5.9999"; done | from_pairs | logs on-under
+expect on-under 0
+echo "PASS: io on budget edge"
+
 # 8. Issue #340: PR #374 (relibc only) in run 41384451285, syscall "off vs out" +2.391% with
 # these paired differences. The runner's spread (-6.43% to +7.77%) is far larger than the
 # 1% budget: inconclusive, not a failure. (The pairs are rounded to two places, so their

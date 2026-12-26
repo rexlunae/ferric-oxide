@@ -1920,8 +1920,8 @@ need tracing.
 
 ## Overhead budget
 
-Tracing must stay cheap enough to leave compiled in. The roadmap budget, which
-the `trace-overhead` job in `image.yml` enforces on the workloads below, is:
+Tracing must stay cheap enough to leave compiled in. The budget the
+`trace-overhead` job in `image.yml` enforces on the workloads below is:
 
 | Comparison | Workload | Budget |
 | --- | --- | --- |
