@@ -38,6 +38,11 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use core::mem::{offset_of, size_of};
+
+mod wire;
+
+use wire::{read_le, record, write_le};
 
 const EHDR_SIZE: usize = 64;
 const SHDR_SIZE: usize = 64;
@@ -62,6 +67,110 @@ const R_X86_64_PLT32: u32 = 4;
 const R_X86_64_32: u32 = 10;
 const R_X86_64_32S: u32 = 11;
 const R_X86_64_PC64: u32 = 24;
+
+record!(
+    /// The little-endian 64-byte ELF-64 file header.
+    FileHeader,
+    FileHeaderWire,
+    EHDR_SIZE,
+    {
+        e_ident: [u8; 16],
+        e_type: u16,
+        e_machine: u16,
+        e_version: u32,
+        e_entry: u64,
+        e_phoff: u64,
+        e_shoff: u64,
+        e_flags: u32,
+        e_ehsize: u16,
+        e_phentsize: u16,
+        e_phnum: u16,
+        e_shentsize: u16,
+        e_shnum: u16,
+        e_shstrndx: u16,
+    }
+);
+
+record!(
+    /// The little-endian 64-byte ELF-64 section header.
+    SectionHeader,
+    SectionHeaderWire,
+    SHDR_SIZE,
+    {
+        sh_name: u32,
+        sh_type: u32,
+        sh_flags: u64,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_link: u32,
+        sh_info: u32,
+        sh_addralign: u64,
+        sh_entsize: u64,
+    }
+);
+
+record!(
+    /// The little-endian 24-byte ELF-64 symbol table entry.
+    Symbol,
+    SymbolWire,
+    SYM_SIZE,
+    {
+        st_name: u32,
+        st_info: u8,
+        st_other: u8,
+        st_shndx: u16,
+        st_value: u64,
+        st_size: u64,
+    }
+);
+
+record!(
+    /// The little-endian 24-byte ELF-64 relocation-with-addend entry.
+    ///
+    /// `simple_endian` 0.4's `no_std` slice codec covers unsigned integer widths, so the
+    /// signed addend is carried as its two's-complement `u64` bit pattern.
+    Rela,
+    RelaWire,
+    RELA_SIZE,
+    {
+        r_offset: u64,
+        r_info: u64,
+        r_addend: u64,
+    }
+);
+
+const _: () = {
+    assert!(size_of::<FileHeaderWire>() == EHDR_SIZE);
+    assert!(offset_of!(FileHeaderWire, e_ident) == 0);
+    assert!(offset_of!(FileHeaderWire, e_machine) == 18);
+    assert!(offset_of!(FileHeaderWire, e_entry) == 24);
+    assert!(offset_of!(FileHeaderWire, e_shoff) == 40);
+    assert!(offset_of!(FileHeaderWire, e_shentsize) == 58);
+    assert!(offset_of!(FileHeaderWire, e_shnum) == 60);
+    assert!(size_of::<SectionHeaderWire>() == SHDR_SIZE);
+    assert!(offset_of!(SectionHeaderWire, sh_name) == 0);
+    assert!(offset_of!(SectionHeaderWire, sh_type) == 4);
+    assert!(offset_of!(SectionHeaderWire, sh_flags) == 8);
+    assert!(offset_of!(SectionHeaderWire, sh_addr) == 16);
+    assert!(offset_of!(SectionHeaderWire, sh_offset) == 24);
+    assert!(offset_of!(SectionHeaderWire, sh_size) == 32);
+    assert!(offset_of!(SectionHeaderWire, sh_link) == 40);
+    assert!(offset_of!(SectionHeaderWire, sh_info) == 44);
+    assert!(offset_of!(SectionHeaderWire, sh_addralign) == 48);
+    assert!(offset_of!(SectionHeaderWire, sh_entsize) == 56);
+    assert!(size_of::<SymbolWire>() == SYM_SIZE);
+    assert!(offset_of!(SymbolWire, st_name) == 0);
+    assert!(offset_of!(SymbolWire, st_info) == 4);
+    assert!(offset_of!(SymbolWire, st_other) == 5);
+    assert!(offset_of!(SymbolWire, st_shndx) == 6);
+    assert!(offset_of!(SymbolWire, st_value) == 8);
+    assert!(offset_of!(SymbolWire, st_size) == 16);
+    assert!(size_of::<RelaWire>() == RELA_SIZE);
+    assert!(offset_of!(RelaWire, r_offset) == 0);
+    assert!(offset_of!(RelaWire, r_info) == 8);
+    assert!(offset_of!(RelaWire, r_addend) == 16);
+};
 
 /// Why an image could not be relocated. The image is unchanged in every case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,25 +268,12 @@ pub fn relocate(image: &mut [u8], slide: u64) -> Result<Stats, Error> {
 ///
 /// Fails if the image is not an x86_64 ELF-64 file.
 pub fn entry(image: &[u8]) -> Result<u64, Error> {
-    header(image)?;
-    read_u64(image, 24)
+    Ok(header(image)?.e_entry)
 }
 
-/// The fields of a section header this crate uses.
-struct Section {
-    kind: u32,
-    flags: u64,
-    addr: u64,
-    offset: u64,
-    size: u64,
-    link: u32,
-    info: u32,
-    entsize: u64,
-}
-
-impl Section {
+impl SectionHeader {
     fn loaded(&self) -> bool {
-        self.flags & SHF_ALLOC != 0
+        self.sh_flags & SHF_ALLOC != 0
     }
 }
 
@@ -190,74 +286,78 @@ enum Target {
     Fixed,
 }
 
-/// Header fields: section header table offset, count and string table index.
-fn header(image: &[u8]) -> Result<(u64, u16), Error> {
-    if image.len() < EHDR_SIZE || image[..4] != *b"\x7fELF" {
+/// Reads and validates the ELF-64 file header.
+fn header(image: &[u8]) -> Result<FileHeader, Error> {
+    if image.len() < EHDR_SIZE {
         return Err(Error::NotElf64);
     }
-    if image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
+    let header = FileHeader::read(image).ok_or(Error::Truncated)?;
+    if header.e_ident[..4] != *b"\x7fELF" {
         return Err(Error::NotElf64);
     }
-    let machine = read_u16(image, 18)?;
-    if machine != EM_X86_64 {
-        return Err(Error::WrongMachine(machine));
-    }
-    if read_u16(image, 58)? as usize != SHDR_SIZE {
+    if header.e_ident[4] != ELFCLASS64 || header.e_ident[5] != ELFDATA2LSB {
         return Err(Error::NotElf64);
     }
-    Ok((read_u64(image, 40)?, read_u16(image, 60)?))
+    if header.e_machine != EM_X86_64 {
+        return Err(Error::WrongMachine(header.e_machine));
+    }
+    if header.e_shentsize as usize != SHDR_SIZE {
+        return Err(Error::NotElf64);
+    }
+    Ok(header)
 }
 
-fn section(image: &[u8], shoff: u64, shnum: u16, index: u32) -> Result<Section, Error> {
+fn section(image: &[u8], shoff: u64, shnum: u16, index: u32) -> Result<SectionHeader, Error> {
     if index >= u32::from(shnum) {
         return Err(Error::BadSectionIndex(index));
     }
     let at = to_usize(shoff)?
         .checked_add(index as usize * SHDR_SIZE)
         .ok_or(Error::Truncated)?;
-    Ok(Section {
-        kind: read_u32(image, at + 4)?,
-        flags: read_u64(image, at + 8)?,
-        addr: read_u64(image, at + 16)?,
-        offset: read_u64(image, at + 24)?,
-        size: read_u64(image, at + 32)?,
-        link: read_u32(image, at + 40)?,
-        info: read_u32(image, at + 44)?,
-        entsize: read_u64(image, at + 56)?,
-    })
+    let bytes = image.get(at..).ok_or(Error::Truncated)?;
+    SectionHeader::read(bytes).ok_or(Error::Truncated)
 }
 
 /// Goes through every relocation of every loaded section. Without `apply`
 /// it only checks them; with it, it writes the new values.
 fn walk(image: &mut [u8], slide: u64, apply: bool) -> Result<Stats, Error> {
-    let (shoff, shnum) = header(image)?;
+    let header = header(image)?;
+    let (shoff, shnum) = (header.e_shoff, header.e_shnum);
     let mut stats = Stats::default();
     for index in 0..u32::from(shnum) {
         let rela = section(image, shoff, shnum, index)?;
-        if rela.kind != SHT_RELA {
+        if rela.sh_type != SHT_RELA {
             continue;
         }
-        let place = section(image, shoff, shnum, rela.info)?;
+        let place = section(image, shoff, shnum, rela.sh_info)?;
         if !place.loaded() {
             continue;
         }
-        let symtab = section(image, shoff, shnum, rela.link)?;
-        if symtab.kind != SHT_SYMTAB || symtab.entsize as usize != SYM_SIZE {
-            return Err(Error::BadSectionIndex(rela.link));
+        let symtab = section(image, shoff, shnum, rela.sh_link)?;
+        if symtab.sh_type != SHT_SYMTAB || symtab.sh_entsize as usize != SYM_SIZE {
+            return Err(Error::BadSectionIndex(rela.sh_link));
         }
-        if rela.entsize as usize != RELA_SIZE {
+        if rela.sh_entsize as usize != RELA_SIZE {
             return Err(Error::Truncated);
         }
-        let start = to_usize(rela.offset)?;
-        let count = to_usize(rela.size)? / RELA_SIZE;
+        let start = to_usize(rela.sh_offset)?;
+        let count = to_usize(rela.sh_size)? / RELA_SIZE;
         for i in 0..count {
             let at = start + i * RELA_SIZE;
-            let offset = read_u64(image, at)?;
-            let info = read_u64(image, at + 8)?;
-            let (sym, kind) = ((info >> 32) as u32, info as u32);
+            let relocation =
+                Rela::read(image.get(at..).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
+            let (sym, kind) = ((relocation.r_info >> 32) as u32, relocation.r_info as u32);
             stats.relocations += 1;
             let target = symbol_target(image, shoff, shnum, &symtab, sym)?;
-            if patch(image, &place, offset, kind, target, slide, apply)? {
+            if patch(
+                image,
+                &place,
+                relocation.r_offset,
+                kind,
+                target,
+                slide,
+                apply,
+            )? {
                 stats.patched += 1;
             }
         }
@@ -269,18 +369,19 @@ fn symbol_target(
     image: &[u8],
     shoff: u64,
     shnum: u16,
-    symtab: &Section,
+    symtab: &SectionHeader,
     sym: u32,
 ) -> Result<Target, Error> {
     // Symbol 0 is "no symbol": the addend alone is the (absolute) value.
     if sym == 0 {
         return Ok(Target::Fixed);
     }
-    if u64::from(sym) >= symtab.size / SYM_SIZE as u64 {
+    if u64::from(sym) >= symtab.sh_size / SYM_SIZE as u64 {
         return Err(Error::BadSymbol(sym));
     }
-    let at = to_usize(symtab.offset)? + sym as usize * SYM_SIZE;
-    let shndx = read_u16(image, at + 6)?;
+    let at = to_usize(symtab.sh_offset)? + sym as usize * SYM_SIZE;
+    let symbol = Symbol::read(image.get(at..).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
+    let shndx = symbol.st_shndx;
     if shndx == SHN_UNDEF || shndx >= SHN_LORESERVE {
         // Undefined (a weak symbol resolved to 0) or absolute (SHN_ABS), or
         // another reserved index; none of them move with the image.
@@ -298,7 +399,7 @@ fn symbol_target(
 /// whether the field changes.
 fn patch(
     image: &mut [u8],
-    place: &Section,
+    place: &SectionHeader,
     offset: u64,
     kind: u32,
     target: Target,
@@ -321,10 +422,13 @@ fn patch(
         _ => 4,
     };
     let rel = offset
-        .checked_sub(place.addr)
-        .filter(|rel| rel.checked_add(width).is_some_and(|end| end <= place.size))
+        .checked_sub(place.sh_addr)
+        .filter(|rel| {
+            rel.checked_add(width)
+                .is_some_and(|end| end <= place.sh_size)
+        })
         .ok_or(Error::OutOfSection { offset })?;
-    let at = to_usize(place.offset)?
+    let at = to_usize(place.sh_offset)?
         .checked_add(to_usize(rel)?)
         .ok_or(Error::Truncated)?;
     if delta == 0 {
@@ -348,8 +452,15 @@ fn patch(
         return Err(Error::Overflow { offset });
     }
     if apply {
-        let bytes = (new as u64).to_le_bytes();
-        image[at..at + width as usize].copy_from_slice(&bytes[..width as usize]);
+        let out = image.get_mut(at..).ok_or(Error::Truncated)?;
+        let wrote = if width == 8 {
+            write_le(new as u64, out)
+        } else {
+            write_le(new as u32, out)
+        };
+        if !wrote {
+            return Err(Error::Truncated);
+        }
     }
     Ok(true)
 }
@@ -358,29 +469,11 @@ fn to_usize(v: u64) -> Result<usize, Error> {
     usize::try_from(v).map_err(|_| Error::Truncated)
 }
 
-fn bytes<const N: usize>(image: &[u8], at: usize) -> Result<[u8; N], Error> {
-    image
-        .get(at..at.checked_add(N).ok_or(Error::Truncated)?)
-        .and_then(|b| b.try_into().ok())
-        .ok_or(Error::Truncated)
-}
-
-fn read_u16(image: &[u8], at: usize) -> Result<u16, Error> {
-    bytes(image, at).map(u16::from_le_bytes)
-}
-
-fn read_u32(image: &[u8], at: usize) -> Result<u32, Error> {
-    bytes(image, at).map(u32::from_le_bytes)
-}
-
-fn read_u64(image: &[u8], at: usize) -> Result<u64, Error> {
-    bytes(image, at).map(u64::from_le_bytes)
-}
-
 fn read_field(image: &[u8], at: usize, width: u64) -> Result<u64, Error> {
+    let bytes = image.get(at..).ok_or(Error::Truncated)?;
     match width {
-        8 => read_u64(image, at),
-        _ => read_u32(image, at).map(u64::from),
+        8 => read_le::<u64>(bytes).ok_or(Error::Truncated),
+        _ => read_le::<u32>(bytes).map(u64::from).ok_or(Error::Truncated),
     }
 }
 
@@ -416,103 +509,182 @@ mod tests {
         let shnum = 6;
         let mut out = std::vec![0_u8; sh_off + shnum * SHDR_SIZE];
 
-        out[..4].copy_from_slice(b"\x7fELF");
-        out[4] = ELFCLASS64;
-        out[5] = ELFDATA2LSB;
-        out[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        out[24..32].copy_from_slice(&TEXT.to_le_bytes());
-        out[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
-        out[58..60].copy_from_slice(&(SHDR_SIZE as u16).to_le_bytes());
-        out[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
-
-        let mut shdr = |i: usize,
-                        kind: u32,
-                        flags: u64,
-                        addr: u64,
-                        off: usize,
-                        size: usize,
-                        link: u32,
-                        info: u32,
-                        entsize: usize| {
-            let at = sh_off + i * SHDR_SIZE;
-            out[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
-            out[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
-            out[at + 16..at + 24].copy_from_slice(&addr.to_le_bytes());
-            out[at + 24..at + 32].copy_from_slice(&(off as u64).to_le_bytes());
-            out[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
-            out[at + 40..at + 44].copy_from_slice(&link.to_le_bytes());
-            out[at + 44..at + 48].copy_from_slice(&info.to_le_bytes());
-            out[at + 56..at + 64].copy_from_slice(&(entsize as u64).to_le_bytes());
+        let header = FileHeader {
+            e_ident: [
+                0x7f,
+                b'E',
+                b'L',
+                b'F',
+                ELFCLASS64,
+                ELFDATA2LSB,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            e_type: 2,
+            e_machine: EM_X86_64,
+            e_version: 1,
+            e_entry: TEXT,
+            e_phoff: 0,
+            e_shoff: sh_off as u64,
+            e_flags: 0,
+            e_ehsize: EHDR_SIZE as u16,
+            e_phentsize: 0,
+            e_phnum: 0,
+            e_shentsize: SHDR_SIZE as u16,
+            e_shnum: shnum as u16,
+            e_shstrndx: 0,
         };
-        shdr(1, 1, SHF_ALLOC | 4, TEXT, text_off, text_len, 0, 0, 0);
-        shdr(2, 1, 0, 0, debug_off, debug_len, 0, 0, 0);
-        shdr(
-            3,
-            SHT_SYMTAB,
-            0,
-            0,
-            sym_off,
-            syms * SYM_SIZE,
-            0,
-            0,
-            SYM_SIZE,
-        );
-        shdr(
-            4,
-            SHT_RELA,
-            0,
-            0,
-            rela_off,
-            rels.len() * RELA_SIZE,
-            3,
+        out[..EHDR_SIZE].copy_from_slice(&header.bytes());
+
+        let mut put_section = |i: usize, section: SectionHeader| {
+            let at = sh_off + i * SHDR_SIZE;
+            out[at..at + SHDR_SIZE].copy_from_slice(&section.bytes());
+        };
+        put_section(
             1,
-            RELA_SIZE,
+            SectionHeader {
+                sh_name: 0,
+                sh_type: 1,
+                sh_flags: SHF_ALLOC | 4,
+                sh_addr: TEXT,
+                sh_offset: text_off as u64,
+                sh_size: text_len as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: 0,
+            },
         );
-        shdr(
-            5,
-            SHT_RELA,
-            0,
-            0,
-            rela_debug_off,
-            RELA_SIZE,
-            3,
+        put_section(
             2,
-            RELA_SIZE,
+            SectionHeader {
+                sh_name: 0,
+                sh_type: 1,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: debug_off as u64,
+                sh_size: debug_len as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            },
+        );
+        put_section(
+            3,
+            SectionHeader {
+                sh_name: 0,
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: sym_off as u64,
+                sh_size: (syms * SYM_SIZE) as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: SYM_SIZE as u64,
+            },
+        );
+        put_section(
+            4,
+            SectionHeader {
+                sh_name: 0,
+                sh_type: SHT_RELA,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: rela_off as u64,
+                sh_size: (rels.len() * RELA_SIZE) as u64,
+                sh_link: 3,
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: RELA_SIZE as u64,
+            },
+        );
+        put_section(
+            5,
+            SectionHeader {
+                sh_name: 0,
+                sh_type: SHT_RELA,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: rela_debug_off as u64,
+                sh_size: RELA_SIZE as u64,
+                sh_link: 3,
+                sh_info: 2,
+                sh_addralign: 8,
+                sh_entsize: RELA_SIZE as u64,
+            },
         );
 
         // Symbol 1: section symbol of .text. Symbol 2: absolute.
         let s1 = sym_off + SYM_SIZE;
-        out[s1 + 6..s1 + 8].copy_from_slice(&1_u16.to_le_bytes());
+        let symbol1 = Symbol {
+            st_name: 0,
+            st_info: 3,
+            st_other: 0,
+            st_shndx: 1,
+            st_value: 0,
+            st_size: 0,
+        };
+        out[s1..s1 + SYM_SIZE].copy_from_slice(&symbol1.bytes());
         let s2 = sym_off + 2 * SYM_SIZE;
-        out[s2 + 6..s2 + 8].copy_from_slice(&0xfff1_u16.to_le_bytes());
+        let symbol2 = Symbol {
+            st_name: 0,
+            st_info: 3,
+            st_other: 0,
+            st_shndx: 0xfff1,
+            st_value: ABS,
+            st_size: 0,
+        };
+        out[s2..s2 + SYM_SIZE].copy_from_slice(&symbol2.bytes());
 
         for (i, &(off, kind, sym, value)) in rels.iter().enumerate() {
             let at = rela_off + i * RELA_SIZE;
-            out[at..at + 8].copy_from_slice(&(TEXT + off).to_le_bytes());
-            let info = (u64::from(sym) << 32) | u64::from(kind);
-            out[at + 8..at + 16].copy_from_slice(&info.to_le_bytes());
+            let relocation = Rela {
+                r_offset: TEXT + off,
+                r_info: (u64::from(sym) << 32) | u64::from(kind),
+                r_addend: 0,
+            };
+            out[at..at + RELA_SIZE].copy_from_slice(&relocation.bytes());
             let field = text_off + off as usize;
             let width = if matches!(kind, R_X86_64_64 | R_X86_64_PC64) {
                 8
             } else {
                 4
             };
-            out[field..field + width].copy_from_slice(&value.to_le_bytes()[..width]);
+            let wrote = if width == 8 {
+                write_le(value, &mut out[field..])
+            } else {
+                write_le(value as u32, &mut out[field..])
+            };
+            assert!(wrote);
         }
         // A debug relocation that must be ignored.
-        let at = rela_debug_off;
-        out[at..at + 8].copy_from_slice(&0_u64.to_le_bytes());
-        out[at + 8..at + 16]
-            .copy_from_slice(&((1_u64 << 32) | u64::from(R_X86_64_64)).to_le_bytes());
-        out[debug_off..debug_off + 8].copy_from_slice(&0x55_u64.to_le_bytes());
+        let relocation = Rela {
+            r_offset: 0,
+            r_info: (1_u64 << 32) | u64::from(R_X86_64_64),
+            r_addend: 0,
+        };
+        out[rela_debug_off..rela_debug_off + RELA_SIZE].copy_from_slice(&relocation.bytes());
+        assert!(write_le(0x55_u64, &mut out[debug_off..]));
         out
     }
 
     fn word(image: &[u8], off: u64, width: usize) -> u64 {
         let at = 0x1000 + off as usize;
-        let mut b = [0_u8; 8];
-        b[..width].copy_from_slice(&image[at..at + width]);
-        u64::from_le_bytes(b)
+        if width == 8 {
+            read_le::<u64>(&image[at..]).unwrap()
+        } else {
+            u64::from(read_le::<u32>(&image[at..]).unwrap())
+        }
     }
 
     #[test]
@@ -560,7 +732,7 @@ mod tests {
     fn debug_sections_are_ignored() {
         let mut img = image(&[(0, R_X86_64_NONE, 0, 0)]);
         relocate(&mut img, 0x1000).unwrap();
-        assert_eq!(&img[0x1080..0x1088], &0x55_u64.to_le_bytes());
+        assert_eq!(&img[0x1080..0x1088], &[0x55, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
