@@ -1565,6 +1565,7 @@ dependencies = [
  "libredox",
  "redox_event",
  "redox_syscall 0.9.4",
+ "simple_endian",
 ]
 
 [[package]]

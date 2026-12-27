@@ -10,7 +10,9 @@ use driver_block::{Disk, DiskScheme, ExecutorTrait, TrivialExecutor};
 use syscall::error::*;
 
 mod spec;
+mod wire;
 use spec::*;
+use wire::*;
 
 const SECTOR_SIZE: u32 = 512;
 
@@ -36,25 +38,25 @@ impl NbdDisk {
 
         let mut handshake_flags = [0; 2];
         conn.read_exact(&mut handshake_flags).unwrap();
-        let handshake_flags = u16::from_be_bytes(handshake_flags);
+        let handshake_flags = decode_be_u16(handshake_flags);
         assert!(handshake_flags & NBD_FLAG_FIXED_NEWSTYLE != 0);
         assert!(handshake_flags & NBD_FLAG_NO_ZEROES != 0);
 
         let client_flags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
-        conn.write_all(&client_flags.to_be_bytes()).unwrap();
+        conn.write_all(&encode_be_u32(client_flags)).unwrap();
 
         conn.write_all(b"IHAVEOPT")?;
-        conn.write_all(&NBD_OPT_EXPORT_NAME.to_be_bytes())?;
-        conn.write_all(&(export_name.len() as u32).to_be_bytes())?;
+        conn.write_all(&encode_be_u32(NBD_OPT_EXPORT_NAME))?;
+        conn.write_all(&encode_be_u32(export_name.len() as u32))?;
         conn.write_all(export_name.as_bytes())?;
 
         let mut size = [0; 8];
         conn.read_exact(&mut size).unwrap();
-        let size = u64::from_be_bytes(size);
+        let size = decode_be_u64(size);
 
         let mut transmission_flags = [0; 2];
         conn.read_exact(&mut transmission_flags).unwrap();
-        let transmission_flags = u16::from_be_bytes(transmission_flags);
+        let transmission_flags = decode_be_u16(transmission_flags);
         assert!(transmission_flags & NBD_FLAG_HAS_FLAGS != 0);
 
         Ok(NbdDisk { conn, size })
@@ -70,32 +72,20 @@ impl NbdDisk {
         write_data: &[u8],
         read_data: &mut [u8],
     ) -> anyhow::Result<()> {
-        let cookie = 0xfefefefededededeu64;
+        let cookie = 0xfefefefededededeu64; // FIXME cookie
 
-        self.conn.write_all(&NBD_REQUEST_MAGIC.to_be_bytes())?;
-        self.conn.write_all(&flags.to_be_bytes())?;
-        self.conn.write_all(&type_.to_be_bytes())?;
-        self.conn.write_all(&cookie.to_be_bytes())?; // FIXME cookie
-        self.conn.write_all(&offset.to_be_bytes())?;
-        self.conn.write_all(&length.to_be_bytes())?;
+        let request = NbdRequest::new(flags, type_, cookie, offset, length);
+        self.conn.write_all(&request.bytes())?;
         self.conn.write_all(write_data)?;
 
-        let mut magic = [0; 4];
-        self.conn.read_exact(&mut magic)?;
-        let magic = u32::from_be_bytes(magic);
-        assert_eq!(magic, NBD_SIMPLE_REPLY_MAGIC);
+        let mut reply_bytes = [0; NBD_SIMPLE_REPLY_BYTES];
+        self.conn.read_exact(&mut reply_bytes)?;
+        let reply = NbdSimpleReply::from_bytes(&reply_bytes);
+        assert_eq!(reply.magic, NBD_SIMPLE_REPLY_MAGIC);
+        assert_eq!(reply.error, 0);
+        assert_eq!(reply.cookie, cookie);
 
-        let mut error = [0; 4];
-        self.conn.read_exact(&mut error)?;
-        let error = u32::from_be_bytes(error);
-        assert_eq!(error, 0);
-
-        let mut reply_cookie = [0; 8];
-        self.conn.read_exact(&mut reply_cookie)?;
-        let reply_cookie = u64::from_be_bytes(reply_cookie);
-        assert_eq!(reply_cookie, cookie);
-
-        if error == 0 {
+        if reply.error == 0 {
             self.conn.read_exact(read_data)?;
         }
 
