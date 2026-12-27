@@ -17,7 +17,12 @@
 //! [`Exit::read`] and the kernel checks the completion against the exit it reported with
 //! [`Completion::read`], each from its own copy of the bytes.
 
+use core::mem::{offset_of, size_of};
+
+use simple_endian::Endianize;
 use thiserror::Error;
+
+use crate::wire::{field, put};
 
 /// The layout version the kernel writes.
 pub const VERSION: u32 = 1;
@@ -25,12 +30,298 @@ pub const VERSION: u32 = 1;
 /// The bytes of the page the layout uses.
 pub const AREA_BYTES: usize = 128;
 
+const EXIT_BYTES: usize = 48;
+const COMPLETION_BYTES: usize = 64;
+const IO_EXIT_BYTES: usize = 12;
+const MMIO_EXIT_BYTES: usize = 24;
+const MSR_EXIT_BYTES: usize = 16;
+const ENTRY_FAILED_BYTES: usize = 8;
+
 const KIND_IO: u32 = 1;
 const KIND_MMIO: u32 = 2;
 const KIND_MSR: u32 = 3;
 const KIND_SHUTDOWN: u32 = 4;
 const KIND_ENTRY_FAILED: u32 = 5;
 const KIND_INTERRUPTED: u32 = 6;
+
+/// The little-endian layout of the whole run area: header, exit fields and completion.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct RunAreaLayout {
+    version: u32,
+    kind: u32,
+    reserved: [u8; 8],
+    exit: [u8; EXIT_BYTES],
+    completion: [u8; COMPLETION_BYTES],
+}
+
+/// The little-endian layout of a port I/O exit.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct IoExitLayout {
+    port: u16,
+    size: u8,
+    input: u8,
+    reserved: [u8; 4],
+    data: u32,
+}
+
+/// The little-endian layout of a guest-physical MMIO exit.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct MmioExitLayout {
+    gpa: u64,
+    size: u8,
+    write: u8,
+    reserved: [u8; 6],
+    data: u64,
+}
+
+/// The little-endian layout of an MSR exit.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct MsrExitLayout {
+    index: u32,
+    write: u8,
+    reserved: [u8; 3],
+    value: u64,
+}
+
+/// The little-endian layout of a failed VM-entry exit.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct EntryFailedLayout {
+    code: u64,
+}
+
+/// The little-endian layout of the completion half: data, flags and reserved zero bytes.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct CompletionLayout {
+    data: u64,
+    fault: u32,
+    reserved: [u8; 52],
+}
+
+const _: () = {
+    assert!(size_of::<RunAreaLayoutWire>() == AREA_BYTES);
+    assert!(offset_of!(RunAreaLayoutWire, version) == 0);
+    assert!(offset_of!(RunAreaLayoutWire, kind) == 4);
+    assert!(offset_of!(RunAreaLayoutWire, reserved) == 8);
+    assert!(offset_of!(RunAreaLayoutWire, exit) == 16);
+    assert!(offset_of!(RunAreaLayoutWire, completion) == 64);
+    assert!(size_of::<IoExitLayoutWire>() == IO_EXIT_BYTES);
+    assert!(offset_of!(IoExitLayoutWire, port) == 0);
+    assert!(offset_of!(IoExitLayoutWire, size) == 2);
+    assert!(offset_of!(IoExitLayoutWire, input) == 3);
+    assert!(offset_of!(IoExitLayoutWire, data) == 8);
+    assert!(size_of::<MmioExitLayoutWire>() == MMIO_EXIT_BYTES);
+    assert!(offset_of!(MmioExitLayoutWire, gpa) == 0);
+    assert!(offset_of!(MmioExitLayoutWire, size) == 8);
+    assert!(offset_of!(MmioExitLayoutWire, write) == 9);
+    assert!(offset_of!(MmioExitLayoutWire, data) == 16);
+    assert!(size_of::<MsrExitLayoutWire>() == MSR_EXIT_BYTES);
+    assert!(offset_of!(MsrExitLayoutWire, index) == 0);
+    assert!(offset_of!(MsrExitLayoutWire, write) == 4);
+    assert!(offset_of!(MsrExitLayoutWire, value) == 8);
+    assert!(size_of::<EntryFailedLayoutWire>() == ENTRY_FAILED_BYTES);
+    assert!(offset_of!(EntryFailedLayoutWire, code) == 0);
+    assert!(size_of::<CompletionLayoutWire>() == COMPLETION_BYTES);
+    assert!(offset_of!(CompletionLayoutWire, data) == 0);
+    assert!(offset_of!(CompletionLayoutWire, fault) == 8);
+    assert!(offset_of!(CompletionLayoutWire, reserved) == 12);
+};
+
+impl RunAreaLayout {
+    /// Reads the run area from its fixed-size bytes.
+    fn read(bytes: &[u8; AREA_BYTES]) -> Self {
+        let wire = RunAreaLayoutWire {
+            version: field(bytes, offset_of!(RunAreaLayoutWire, version)),
+            kind: field(bytes, offset_of!(RunAreaLayoutWire, kind)),
+            reserved: field(bytes, offset_of!(RunAreaLayoutWire, reserved)),
+            exit: field(bytes, offset_of!(RunAreaLayoutWire, exit)),
+            completion: field(bytes, offset_of!(RunAreaLayoutWire, completion)),
+        };
+        wire.into()
+    }
+
+    /// Writes the run area into its fixed-size bytes.
+    fn bytes(self) -> [u8; AREA_BYTES] {
+        let wire = RunAreaLayoutWire::from(self);
+        let mut out = [0; AREA_BYTES];
+        put(
+            &wire.version,
+            &mut out,
+            offset_of!(RunAreaLayoutWire, version),
+        );
+        put(&wire.kind, &mut out, offset_of!(RunAreaLayoutWire, kind));
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(RunAreaLayoutWire, reserved),
+        );
+        put(&wire.exit, &mut out, offset_of!(RunAreaLayoutWire, exit));
+        put(
+            &wire.completion,
+            &mut out,
+            offset_of!(RunAreaLayoutWire, completion),
+        );
+        out
+    }
+}
+
+impl IoExitLayout {
+    /// Reads the I/O exit layout from the start of the exit region.
+    fn read(bytes: &[u8]) -> Self {
+        let wire = IoExitLayoutWire {
+            port: field(bytes, offset_of!(IoExitLayoutWire, port)),
+            size: field(bytes, offset_of!(IoExitLayoutWire, size)),
+            input: field(bytes, offset_of!(IoExitLayoutWire, input)),
+            reserved: field(bytes, offset_of!(IoExitLayoutWire, reserved)),
+            data: field(bytes, offset_of!(IoExitLayoutWire, data)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; IO_EXIT_BYTES] {
+        let wire = IoExitLayoutWire::from(self);
+        let mut out = [0; IO_EXIT_BYTES];
+        put(&wire.port, &mut out, offset_of!(IoExitLayoutWire, port));
+        put(&wire.size, &mut out, offset_of!(IoExitLayoutWire, size));
+        put(&wire.input, &mut out, offset_of!(IoExitLayoutWire, input));
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(IoExitLayoutWire, reserved),
+        );
+        put(&wire.data, &mut out, offset_of!(IoExitLayoutWire, data));
+        out
+    }
+}
+
+impl MmioExitLayout {
+    /// Reads the MMIO exit layout from the start of the exit region.
+    fn read(bytes: &[u8]) -> Self {
+        let wire = MmioExitLayoutWire {
+            gpa: field(bytes, offset_of!(MmioExitLayoutWire, gpa)),
+            size: field(bytes, offset_of!(MmioExitLayoutWire, size)),
+            write: field(bytes, offset_of!(MmioExitLayoutWire, write)),
+            reserved: field(bytes, offset_of!(MmioExitLayoutWire, reserved)),
+            data: field(bytes, offset_of!(MmioExitLayoutWire, data)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; MMIO_EXIT_BYTES] {
+        let wire = MmioExitLayoutWire::from(self);
+        let mut out = [0; MMIO_EXIT_BYTES];
+        put(&wire.gpa, &mut out, offset_of!(MmioExitLayoutWire, gpa));
+        put(&wire.size, &mut out, offset_of!(MmioExitLayoutWire, size));
+        put(&wire.write, &mut out, offset_of!(MmioExitLayoutWire, write));
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(MmioExitLayoutWire, reserved),
+        );
+        put(&wire.data, &mut out, offset_of!(MmioExitLayoutWire, data));
+        out
+    }
+}
+
+impl MsrExitLayout {
+    /// Reads the MSR exit layout from the start of the exit region.
+    fn read(bytes: &[u8]) -> Self {
+        let wire = MsrExitLayoutWire {
+            index: field(bytes, offset_of!(MsrExitLayoutWire, index)),
+            write: field(bytes, offset_of!(MsrExitLayoutWire, write)),
+            reserved: field(bytes, offset_of!(MsrExitLayoutWire, reserved)),
+            value: field(bytes, offset_of!(MsrExitLayoutWire, value)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; MSR_EXIT_BYTES] {
+        let wire = MsrExitLayoutWire::from(self);
+        let mut out = [0; MSR_EXIT_BYTES];
+        put(&wire.index, &mut out, offset_of!(MsrExitLayoutWire, index));
+        put(&wire.write, &mut out, offset_of!(MsrExitLayoutWire, write));
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(MsrExitLayoutWire, reserved),
+        );
+        put(&wire.value, &mut out, offset_of!(MsrExitLayoutWire, value));
+        out
+    }
+}
+
+impl EntryFailedLayout {
+    /// Reads the entry-failed layout from the start of the exit region.
+    fn read(bytes: &[u8]) -> Self {
+        let wire = EntryFailedLayoutWire {
+            code: field(bytes, offset_of!(EntryFailedLayoutWire, code)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; ENTRY_FAILED_BYTES] {
+        let wire = EntryFailedLayoutWire::from(self);
+        let mut out = [0; ENTRY_FAILED_BYTES];
+        put(
+            &wire.code,
+            &mut out,
+            offset_of!(EntryFailedLayoutWire, code),
+        );
+        out
+    }
+}
+
+impl CompletionLayout {
+    /// Reads the completion layout from the start of the completion region.
+    fn read(bytes: &[u8]) -> Self {
+        let wire = CompletionLayoutWire {
+            data: field(bytes, offset_of!(CompletionLayoutWire, data)),
+            fault: field(bytes, offset_of!(CompletionLayoutWire, fault)),
+            reserved: field(bytes, offset_of!(CompletionLayoutWire, reserved)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; COMPLETION_BYTES] {
+        let wire = CompletionLayoutWire::from(self);
+        let mut out = [0; COMPLETION_BYTES];
+        put(&wire.data, &mut out, offset_of!(CompletionLayoutWire, data));
+        put(
+            &wire.fault,
+            &mut out,
+            offset_of!(CompletionLayoutWire, fault),
+        );
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(CompletionLayoutWire, reserved),
+        );
+        out
+    }
+}
+
+/// Copies one exit variant's bytes into the zero-filled exit region.
+fn exit_region<const N: usize>(bytes: [u8; N]) -> [u8; EXIT_BYTES] {
+    let mut exit = [0; EXIT_BYTES];
+    exit[..N].copy_from_slice(&bytes);
+    exit
+}
 
 /// An exit the VMM must handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -95,51 +386,74 @@ impl Exit {
     /// Writes the exit into `area` (the first [`AREA_BYTES`] of the run page), clearing the
     /// completion fields.
     pub fn write(&self, area: &mut [u8; AREA_BYTES]) {
-        area.fill(0);
-        put(area, 0, &VERSION.to_le_bytes());
-        let kind = match *self {
+        let (kind, exit) = match *self {
             Self::Io {
                 port,
                 size,
                 input,
                 data,
-            } => {
-                put(area, 16, &port.to_le_bytes());
-                area[18] = size;
-                area[19] = u8::from(input);
-                put(area, 24, &data.to_le_bytes());
-                KIND_IO
-            }
+            } => (
+                KIND_IO,
+                exit_region(
+                    IoExitLayout {
+                        port,
+                        size,
+                        input: u8::from(input),
+                        reserved: [0; 4],
+                        data,
+                    }
+                    .bytes(),
+                ),
+            ),
             Self::Mmio {
                 gpa,
                 size,
                 write,
                 data,
-            } => {
-                put(area, 16, &gpa.to_le_bytes());
-                area[24] = size;
-                area[25] = u8::from(write);
-                put(area, 32, &data.to_le_bytes());
-                KIND_MMIO
-            }
+            } => (
+                KIND_MMIO,
+                exit_region(
+                    MmioExitLayout {
+                        gpa,
+                        size,
+                        write: u8::from(write),
+                        reserved: [0; 6],
+                        data,
+                    }
+                    .bytes(),
+                ),
+            ),
             Self::Msr {
                 index,
                 write,
                 value,
-            } => {
-                put(area, 16, &index.to_le_bytes());
-                area[20] = u8::from(write);
-                put(area, 24, &value.to_le_bytes());
-                KIND_MSR
-            }
-            Self::Shutdown => KIND_SHUTDOWN,
-            Self::EntryFailed { code } => {
-                put(area, 16, &code.to_le_bytes());
-                KIND_ENTRY_FAILED
-            }
-            Self::Interrupted => KIND_INTERRUPTED,
+            } => (
+                KIND_MSR,
+                exit_region(
+                    MsrExitLayout {
+                        index,
+                        write: u8::from(write),
+                        reserved: [0; 3],
+                        value,
+                    }
+                    .bytes(),
+                ),
+            ),
+            Self::Shutdown => (KIND_SHUTDOWN, [0; EXIT_BYTES]),
+            Self::EntryFailed { code } => (
+                KIND_ENTRY_FAILED,
+                exit_region(EntryFailedLayout { code }.bytes()),
+            ),
+            Self::Interrupted => (KIND_INTERRUPTED, [0; EXIT_BYTES]),
         };
-        put(area, 4, &kind.to_le_bytes());
+        *area = RunAreaLayout {
+            version: VERSION,
+            kind,
+            reserved: [0; 8],
+            exit,
+            completion: [0; COMPLETION_BYTES],
+        }
+        .bytes();
     }
 
     /// The exit an area holds.
@@ -150,30 +464,40 @@ impl Exit {
     /// kind, [`RunError::Size`] for an access size the kind does not allow, and
     /// [`RunError::Reserved`] when a field the kind does not use is not zero.
     pub fn read(area: &[u8; AREA_BYTES]) -> Result<Self, RunError> {
-        if u32_at(area, 0) != VERSION {
+        let layout = RunAreaLayout::read(area);
+        if layout.version != VERSION {
             return Err(RunError::Version);
         }
-        let exit = match u32_at(area, 4) {
-            KIND_IO => Self::Io {
-                port: u16::from_le_bytes([area[16], area[17]]),
-                size: io_size(area[18])?,
-                input: flag(area[19])?,
-                data: u32_at(area, 24),
-            },
-            KIND_MMIO => Self::Mmio {
-                gpa: u64_at(area, 16),
-                size: mmio_size(area[24])?,
-                write: flag(area[25])?,
-                data: u64_at(area, 32),
-            },
-            KIND_MSR => Self::Msr {
-                index: u32_at(area, 16),
-                write: flag(area[20])?,
-                value: u64_at(area, 24),
-            },
+        let exit = match layout.kind {
+            KIND_IO => {
+                let io = IoExitLayout::read(&layout.exit);
+                Self::Io {
+                    port: io.port,
+                    size: io_size(io.size)?,
+                    input: flag(io.input)?,
+                    data: io.data,
+                }
+            }
+            KIND_MMIO => {
+                let mmio = MmioExitLayout::read(&layout.exit);
+                Self::Mmio {
+                    gpa: mmio.gpa,
+                    size: mmio_size(mmio.size)?,
+                    write: flag(mmio.write)?,
+                    data: mmio.data,
+                }
+            }
+            KIND_MSR => {
+                let msr = MsrExitLayout::read(&layout.exit);
+                Self::Msr {
+                    index: msr.index,
+                    write: flag(msr.write)?,
+                    value: msr.value,
+                }
+            }
             KIND_SHUTDOWN => Self::Shutdown,
             KIND_ENTRY_FAILED => Self::EntryFailed {
-                code: u64_at(area, 16),
+                code: EntryFailedLayout::read(&layout.exit).code,
             },
             KIND_INTERRUPTED => Self::Interrupted,
             _ => return Err(RunError::Kind),
@@ -200,9 +524,14 @@ pub struct Completion {
 impl Completion {
     /// Writes the completion fields of `area`.
     pub fn write(&self, area: &mut [u8; AREA_BYTES]) {
-        put(area, 64, &self.data.to_le_bytes());
-        put(area, 72, &u32::from(self.fault).to_le_bytes());
-        area[76..].fill(0);
+        let completion = CompletionLayout {
+            data: self.data,
+            fault: u32::from(self.fault),
+            reserved: [0; 52],
+        }
+        .bytes();
+        let at = offset_of!(RunAreaLayoutWire, completion);
+        area[at..at + COMPLETION_BYTES].copy_from_slice(&completion);
     }
 
     /// The completion for `exit` in `area`.
@@ -213,13 +542,14 @@ impl Completion {
     /// [`RunError::Fault`] when a fault answers an exit other than an MSR access, and
     /// [`RunError::DataTooWide`] when the data does not fit the access size.
     pub fn read(area: &[u8; AREA_BYTES], exit: &Exit) -> Result<Self, RunError> {
-        let flags = u32_at(area, 72);
-        if flags & !1 != 0 || area[76..].iter().any(|&b| b != 0) {
+        let at = offset_of!(RunAreaLayoutWire, completion);
+        let layout = CompletionLayout::read(&area[at..]);
+        if layout.fault & !1 != 0 || layout.reserved.iter().any(|&b| b != 0) {
             return Err(RunError::Reserved);
         }
         let completion = Self {
-            data: u64_at(area, 64),
-            fault: flags == 1,
+            data: layout.data,
+            fault: layout.fault == 1,
         };
         if completion.fault && !matches!(exit, Exit::Msr { .. }) {
             return Err(RunError::Fault);
@@ -233,20 +563,6 @@ impl Completion {
         }
         Ok(completion)
     }
-}
-
-fn put(area: &mut [u8; AREA_BYTES], at: usize, bytes: &[u8]) {
-    area[at..at + bytes.len()].copy_from_slice(bytes);
-}
-
-fn u32_at(area: &[u8; AREA_BYTES], at: usize) -> u32 {
-    u32::from_le_bytes([area[at], area[at + 1], area[at + 2], area[at + 3]])
-}
-
-fn u64_at(area: &[u8; AREA_BYTES], at: usize) -> u64 {
-    let mut le = [0; 8];
-    le.copy_from_slice(&area[at..at + 8]);
-    u64::from_le_bytes(le)
 }
 
 fn flag(byte: u8) -> Result<bool, RunError> {
@@ -411,5 +727,158 @@ mod tests {
         );
         area[100] = 1;
         assert_eq!(Completion::read(&area, &rdmsr), Err(RunError::Reserved));
+    }
+
+    #[test]
+    fn run_area_has_literal_little_endian_bytes() {
+        let exit = Exit::Mmio {
+            gpa: 0x1122_3344_5566_7788,
+            size: 8,
+            write: true,
+            data: 0x99aa_bbcc_ddee_ff00,
+        };
+        let fixture = [
+            0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // version, kind, reserved
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // gpa, size, write, reserved
+            0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // data, exit padding
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // exit padding
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // completion data, fault, reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // completion reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // completion reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // completion reserved
+        ];
+        let mut area = [0xff; AREA_BYTES];
+        exit.write(&mut area);
+        assert_eq!(&area[..64], &fixture[..64]);
+        Completion {
+            data: 0x0102_0304_0506_0708,
+            fault: false,
+        }
+        .write(&mut area);
+        assert_eq!(area, fixture);
+        assert_eq!(Exit::read(&area), Ok(exit));
+        assert_eq!(
+            Completion::read(&area, &exit),
+            Ok(Completion {
+                data: 0x0102_0304_0506_0708,
+                fault: false,
+            })
+        );
+        let layout = RunAreaLayout::read(&fixture);
+        assert_eq!(layout.version, VERSION);
+        assert_eq!(layout.kind, KIND_MMIO);
+        assert_eq!(layout.reserved, [0; 8]);
+        assert_eq!(layout.bytes(), fixture);
+    }
+
+    #[test]
+    fn exit_records_have_literal_little_endian_bytes() {
+        let io = IoExitLayout {
+            port: 0x3f8,
+            size: 1,
+            input: 1,
+            reserved: [0; 4],
+            data: 0x1122_3344,
+        };
+        let io_fixture = [
+            0xf8, 0x03, // port
+            0x01, // size
+            0x01, // input
+            0x00, 0x00, 0x00, 0x00, // reserved
+            0x44, 0x33, 0x22, 0x11, // data
+        ];
+        assert_eq!(io.bytes(), io_fixture);
+        let decoded = IoExitLayout::read(&io_fixture);
+        assert_eq!(
+            (decoded.port, decoded.size, decoded.input, decoded.data),
+            (0x3f8, 1, 1, 0x1122_3344)
+        );
+        assert_eq!(decoded.reserved, [0; 4]);
+
+        let mmio = MmioExitLayout {
+            gpa: 0x0102_0304_0506_0708,
+            size: 4,
+            write: 1,
+            reserved: [0; 6],
+            data: 0x1112_1314_1516_1718,
+        };
+        let mmio_fixture = [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // gpa
+            0x04, // size
+            0x01, // write
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // data
+        ];
+        assert_eq!(mmio.bytes(), mmio_fixture);
+        let decoded = MmioExitLayout::read(&mmio_fixture);
+        assert_eq!(
+            (decoded.gpa, decoded.size, decoded.write, decoded.data),
+            (0x0102_0304_0506_0708, 4, 1, 0x1112_1314_1516_1718)
+        );
+        assert_eq!(decoded.reserved, [0; 6]);
+
+        let msr = MsrExitLayout {
+            index: 0x1122_3344,
+            write: 1,
+            reserved: [0; 3],
+            value: 0x0102_0304_0506_0708,
+        };
+        let msr_fixture = [
+            0x44, 0x33, 0x22, 0x11, // index
+            0x01, // write
+            0x00, 0x00, 0x00, // reserved
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // value
+        ];
+        assert_eq!(msr.bytes(), msr_fixture);
+        let decoded = MsrExitLayout::read(&msr_fixture);
+        assert_eq!(
+            (decoded.index, decoded.write, decoded.value),
+            (0x1122_3344, 1, 0x0102_0304_0506_0708)
+        );
+        assert_eq!(decoded.reserved, [0; 3]);
+
+        let failed = EntryFailedLayout {
+            code: 0x1122_3344_5566_7788,
+        };
+        let failed_fixture = [
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // code
+        ];
+        assert_eq!(failed.bytes(), failed_fixture);
+        assert_eq!(
+            EntryFailedLayout::read(&failed_fixture).code,
+            0x1122_3344_5566_7788
+        );
+    }
+
+    #[test]
+    fn completion_record_has_literal_little_endian_bytes() {
+        let completion = CompletionLayout {
+            data: 0x0102_0304_0506_0708,
+            fault: 1,
+            reserved: [0; 52],
+        };
+        let fixture = [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // data, fault, reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // reserved
+        ];
+        assert_eq!(completion.bytes(), fixture);
+        let decoded = CompletionLayout::read(&fixture);
+        assert_eq!(decoded.data, 0x0102_0304_0506_0708);
+        assert_eq!(decoded.fault, 1);
+        assert_eq!(decoded.reserved, [0; 52]);
     }
 }

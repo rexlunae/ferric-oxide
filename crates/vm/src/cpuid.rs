@@ -8,7 +8,12 @@
 //! any ECX. A function not in the table answers zeros, as CPUs do for leaves above their
 //! maximum.
 
+use core::mem::{offset_of, size_of};
+
+use simple_endian::Endianize;
 use thiserror::Error;
+
+use crate::wire::{field, put};
 
 /// The most entries a table may hold.
 pub const MAX_ENTRIES: usize = 256;
@@ -26,6 +31,74 @@ pub struct CpuidEntry {
     pub regs: [u32; 4],
 }
 
+/// The little-endian wire layout of [`CpuidEntry`]: function, index, flags, the four answer
+/// registers and a reserved zero word.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct CpuidRecord {
+    function: u32,
+    index: u32,
+    flags: u32,
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+    reserved: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CpuidRecordWire>() == CpuidEntry::BYTES);
+    assert!(offset_of!(CpuidRecordWire, function) == 0);
+    assert!(offset_of!(CpuidRecordWire, index) == 4);
+    assert!(offset_of!(CpuidRecordWire, flags) == 8);
+    assert!(offset_of!(CpuidRecordWire, eax) == 12);
+    assert!(offset_of!(CpuidRecordWire, ebx) == 16);
+    assert!(offset_of!(CpuidRecordWire, ecx) == 20);
+    assert!(offset_of!(CpuidRecordWire, edx) == 24);
+    assert!(offset_of!(CpuidRecordWire, reserved) == 28);
+};
+
+impl CpuidRecord {
+    /// Reads the wire layout from its fixed-size bytes.
+    fn read(bytes: &[u8; CpuidEntry::BYTES]) -> Self {
+        let wire = CpuidRecordWire {
+            function: field(bytes, offset_of!(CpuidRecordWire, function)),
+            index: field(bytes, offset_of!(CpuidRecordWire, index)),
+            flags: field(bytes, offset_of!(CpuidRecordWire, flags)),
+            eax: field(bytes, offset_of!(CpuidRecordWire, eax)),
+            ebx: field(bytes, offset_of!(CpuidRecordWire, ebx)),
+            ecx: field(bytes, offset_of!(CpuidRecordWire, ecx)),
+            edx: field(bytes, offset_of!(CpuidRecordWire, edx)),
+            reserved: field(bytes, offset_of!(CpuidRecordWire, reserved)),
+        };
+        wire.into()
+    }
+
+    /// The layout's fixed little-endian bytes.
+    fn bytes(self) -> [u8; CpuidEntry::BYTES] {
+        let wire = CpuidRecordWire::from(self);
+        let mut out = [0; CpuidEntry::BYTES];
+        put(
+            &wire.function,
+            &mut out,
+            offset_of!(CpuidRecordWire, function),
+        );
+        put(&wire.index, &mut out, offset_of!(CpuidRecordWire, index));
+        put(&wire.flags, &mut out, offset_of!(CpuidRecordWire, flags));
+        put(&wire.eax, &mut out, offset_of!(CpuidRecordWire, eax));
+        put(&wire.ebx, &mut out, offset_of!(CpuidRecordWire, ebx));
+        put(&wire.ecx, &mut out, offset_of!(CpuidRecordWire, ecx));
+        put(&wire.edx, &mut out, offset_of!(CpuidRecordWire, edx));
+        put(
+            &wire.reserved,
+            &mut out,
+            offset_of!(CpuidRecordWire, reserved),
+        );
+        out
+    }
+}
+
 impl CpuidEntry {
     /// The record's size.
     pub const BYTES: usize = 32;
@@ -33,21 +106,17 @@ impl CpuidEntry {
     /// The record: function, index, flags (bit 0 indexed), EAX, EBX, ECX, EDX, and a
     /// reserved zero word.
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
-        let words = [
-            self.function,
-            self.index,
-            u32::from(self.indexed),
-            self.regs[0],
-            self.regs[1],
-            self.regs[2],
-            self.regs[3],
-            0,
-        ];
-        let mut out = [0; Self::BYTES];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        CpuidRecord {
+            function: self.function,
+            index: self.index,
+            flags: u32::from(self.indexed),
+            eax: self.regs[0],
+            ebx: self.regs[1],
+            ecx: self.regs[2],
+            edx: self.regs[3],
+            reserved: 0,
         }
-        out
+        .bytes()
     }
 
     /// The entry a record holds.
@@ -58,22 +127,19 @@ impl CpuidEntry {
     /// [`CpuidError::Reserved`] when an unknown flag or the reserved word is set, or an
     /// unindexed entry has a non-zero index.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CpuidError> {
-        if bytes.len() != Self::BYTES {
-            return Err(CpuidError::Length);
-        }
-        let mut words = [0u32; 8];
-        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
-            *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        let [function, index, flags, eax, ebx, ecx, edx, reserved] = words;
-        if flags & !1 != 0 || reserved != 0 || (flags == 0 && index != 0) {
+        let bytes: &[u8; Self::BYTES] = bytes.try_into().map_err(|_| CpuidError::Length)?;
+        let record = CpuidRecord::read(bytes);
+        if record.flags & !1 != 0
+            || record.reserved != 0
+            || (record.flags == 0 && record.index != 0)
+        {
             return Err(CpuidError::Reserved);
         }
         Ok(Self {
-            function,
-            index,
-            indexed: flags == 1,
-            regs: [eax, ebx, ecx, edx],
+            function: record.function,
+            index: record.index,
+            indexed: record.flags == 1,
+            regs: [record.eax, record.ebx, record.ecx, record.edx],
         })
     }
 
@@ -230,5 +296,32 @@ mod tests {
         bad[31] = 1;
         assert_eq!(CpuidEntry::from_bytes(&bad), Err(CpuidError::Reserved));
         assert_eq!(CpuidEntry::from_bytes(&bad[..16]), Err(CpuidError::Length));
+    }
+
+    #[test]
+    fn cpuid_record_has_literal_little_endian_bytes() {
+        let leaf = CpuidEntry {
+            function: 0x0000_000d,
+            index: 0x0000_0001,
+            indexed: true,
+            regs: [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00],
+        };
+        let fixture = [
+            0x0d, 0x00, 0x00, 0x00, // function
+            0x01, 0x00, 0x00, 0x00, // index
+            0x01, 0x00, 0x00, 0x00, // flags: indexed
+            0x44, 0x33, 0x22, 0x11, // eax
+            0x88, 0x77, 0x66, 0x55, // ebx
+            0xcc, 0xbb, 0xaa, 0x99, // ecx
+            0x00, 0xff, 0xee, 0xdd, // edx
+            0x00, 0x00, 0x00, 0x00, // reserved
+        ];
+        assert_eq!(leaf.to_bytes(), fixture);
+        assert_eq!(CpuidEntry::from_bytes(&fixture), Ok(leaf));
+        assert_eq!(
+            CpuidEntry::from_bytes(&fixture[..31]),
+            Err(CpuidError::Length)
+        );
+        assert_eq!(CpuidEntry::from_bytes(&[0; 33]), Err(CpuidError::Length));
     }
 }
