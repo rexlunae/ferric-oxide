@@ -17,17 +17,42 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod wire;
+
+use crate::wire::record;
 use core::{fmt, str};
 use fdt::nodes::AsNode;
 use fdt::{
     helpers::UnalignedFallibleNode,
     parsing::{NoPanic, unaligned::UnalignedParser},
 };
+use simple_endian::{BigEndian, FromSlice};
 
 /// Address and size cell counts, with the specification's default values.
 pub use fdt::properties::cells::CellSizes;
 
 type Parser<'a> = (UnalignedParser<'a>, NoPanic);
+
+record!(
+    /// The 40-byte flattened-device-tree header (Devicetree Specification v0.4, section 5.2).
+    Header,
+    HeaderWire,
+    40,
+    {
+        magic: u32,
+        totalsize: u32,
+        off_dt_struct: u32,
+        off_dt_strings: u32,
+        off_mem_rsvmap: u32,
+        version: u32,
+        last_comp_version: u32,
+        boot_cpuid_phys: u32,
+        size_dt_strings: u32,
+        size_dt_struct: u32,
+    }
+);
+
+const HEADER_SIZE: usize = core::mem::size_of::<HeaderWire>();
 
 /// A failure to construct a device tree.
 #[derive(Debug)]
@@ -67,25 +92,20 @@ impl From<fdt::FdtError> for Error {
     }
 }
 
-fn word(data: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        data.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
 fn check_bounds(data: &[u8]) -> Option<&[u8]> {
-    let total = usize::try_from(word(data, 4)?).ok()?;
+    let header = Header::read(data)?;
+    let total = usize::try_from(header.totalsize).ok()?;
     let data = data.get(..total)?;
-    if total < 40 {
+    if total < HEADER_SIZE {
         return None;
     }
-    let block = |offset, size| -> Option<core::ops::Range<usize>> {
-        let start = usize::try_from(word(data, offset)?).ok()?;
-        let end = start.checked_add(usize::try_from(word(data, size)?).ok()?)?;
-        (start >= 40 && end <= total).then_some(start..end)
+    let block = |offset: u32, size: u32| -> Option<core::ops::Range<usize>> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        (start >= HEADER_SIZE && end <= total).then_some(start..end)
     };
-    let structure = block(8, 36)?;
-    let strings = block(12, 32)?;
+    let structure = block(header.off_dt_struct, header.size_dt_struct)?;
+    let strings = block(header.off_dt_strings, header.size_dt_strings)?;
     if structure.start % 4 != 0 || structure.start < strings.end && strings.start < structure.end {
         return None;
     }
@@ -404,11 +424,12 @@ fn cells(bytes: &[u8]) -> Option<u128> {
     if bytes.len() > 12 || !bytes.len().is_multiple_of(4) {
         return None;
     }
-    Some(
-        bytes
-            .iter()
-            .fold(0u128, |n, byte| (n << 8) | u128::from(*byte)),
-    )
+    let mut value = 0u128;
+    for cell in bytes.chunks_exact(4) {
+        let cell = BigEndian::<u32>::read_from_slice(cell).ok()?.to_native();
+        value = (value << 32) | u128::from(cell);
+    }
+    Some(value)
 }
 
 /// A property borrowing its original name and bytes.

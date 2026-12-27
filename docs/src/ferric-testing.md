@@ -286,7 +286,9 @@ cargo miri test --locked -p ferric-devicetree
 Tests cover console aliases and parameters, compatible lists, phandles, CPU
 registers with zero size cells, independent default cell widths, PCI ranges,
 nested MMIO translation and range boundaries, malformed headers/structures and
-invalid cell widths. CI runs these with the host workspace, strict docs/Clippy
+invalid cell widths. Literal-byte fixtures pin the big-endian FDT header,
+memory reservation entry, structure token and property header wire layouts. CI
+runs these with the host workspace, strict docs/Clippy
 and Miri. Regenerate the local DTS fixture with the command in the crate README.
 These tests do not execute firmware or initialize hardware. Dependency updates
 also require ARM64 bootloader/kernel builds and a software QEMU image boot;
