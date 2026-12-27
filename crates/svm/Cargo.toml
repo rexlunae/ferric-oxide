@@ -6,4 +6,7 @@ license = "MIT"
 description = "AMD SVM encodings for the Ferric Oxide hypervisor: the VMCB layout, intercepts, exit codes, event injection and permission maps"
 
 [dependencies]
+# Keep `io-core` only: `io-std` emits `std::io` impls under feature unification, which breaks
+# this crate's `no_std` build.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 thiserror.workspace = true

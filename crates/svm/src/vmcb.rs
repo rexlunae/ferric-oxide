@@ -1,11 +1,16 @@
 //! The VMCB: the 4 KiB control block `VMRUN` takes (AMD64 APM Vol. 2, appendix B).
 //!
 //! The control area is at offsets 0–3FFh and the state-save area from 400h. [`Vmcb`] wraps the
-//! page as bytes with typed fields, so no layout is written by hand twice. Writing a field
-//! through [`Vmcb::write`] also clears its *clean bit* (offset C0h): the hint that tells the CPU
-//! which cached parts of the VMCB it may keep. Fields with no clean bit are reloaded on every
+//! page as bytes with typed fields, so no layout is written by hand twice. Little-endian register
+//! records are defined with `simple_endian`'s `#[derive(Endianize)]` and the offset-based
+//! accessors convert through `simple_endian` types, so no byte order is written by hand. Writing a
+//! field through [`Vmcb::write`] also clears its *clean bit* (offset C0h): the hint that tells the
+//! CPU which cached parts of the VMCB it may keep. Fields with no clean bit are reloaded on every
 //! `VMRUN` anyway.
 
+use core::mem::{offset_of, size_of};
+
+use simple_endian::{Endianize, FromSlice, LittleEndian, SpecificEndian};
 use thiserror::Error;
 
 use crate::exit::ExitCode;
@@ -273,6 +278,119 @@ impl Segment {
     }
 }
 
+/// The 16-byte little-endian segment-register record in the state-save area.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct SegmentRecord {
+    selector: u16,
+    attributes: u16,
+    limit: u32,
+    base: u64,
+}
+
+const _: () = {
+    assert!(size_of::<SegmentRecordWire>() == 16);
+    assert!(offset_of!(SegmentRecordWire, selector) == 0);
+    assert!(offset_of!(SegmentRecordWire, attributes) == 2);
+    assert!(offset_of!(SegmentRecordWire, limit) == 4);
+    assert!(offset_of!(SegmentRecordWire, base) == 8);
+};
+
+impl From<SegmentRecord> for Segment {
+    fn from(record: SegmentRecord) -> Self {
+        Self {
+            selector: record.selector,
+            attributes: record.attributes,
+            limit: record.limit,
+            base: record.base,
+        }
+    }
+}
+
+impl From<Segment> for SegmentRecord {
+    fn from(segment: Segment) -> Self {
+        Self {
+            selector: segment.selector,
+            attributes: segment.attributes,
+            limit: segment.limit,
+            base: segment.base,
+        }
+    }
+}
+
+/// The 4-byte little-endian clean-bits record at offset C0h.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct CleanBits {
+    bits: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CleanBitsWire>() == 4);
+    assert!(offset_of!(CleanBitsWire, bits) == 0);
+};
+
+/// Adapts a fixed slice to `simple_endian`'s `Extend`-based writer.
+struct Sink<'a> {
+    bytes: &'a mut [u8],
+    at: usize,
+}
+
+impl Extend<u8> for Sink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.at] = byte;
+            self.at += 1;
+        }
+    }
+}
+
+/// Reads a little-endian wire field at `at` in `bytes`.
+fn read_wire<T>(bytes: &[u8], at: usize) -> LittleEndian<T>
+where
+    T: SpecificEndian<T>,
+    LittleEndian<T>: FromSlice,
+{
+    LittleEndian::<T>::read_from_slice(&bytes[at..])
+        .expect("a VMCB field is inside its fixed record layout")
+}
+
+/// Writes a little-endian wire field at `at` in `bytes`.
+fn put_wire<T>(bytes: &mut [u8], at: usize, value: LittleEndian<T>)
+where
+    T: SpecificEndian<T>,
+    LittleEndian<T>: FromSlice,
+{
+    let mut sink = Sink {
+        bytes: &mut bytes[at..],
+        at: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a VMCB field always fits its little-endian width");
+    assert_eq!(sink.at, size_of::<T>());
+}
+
+/// Reads a little-endian integer at `at` in `bytes`.
+fn read_le<T>(bytes: &[u8], at: usize) -> T
+where
+    T: SpecificEndian<T>,
+    LittleEndian<T>: FromSlice,
+{
+    read_wire(bytes, at).to_native()
+}
+
+/// Writes a little-endian integer to the start of `bytes`.
+fn write_le<T>(bytes: &mut [u8], value: T)
+where
+    T: SpecificEndian<T>,
+    LittleEndian<T>: FromSlice,
+{
+    put_wire(bytes, 0, LittleEndian::from(value));
+}
+
 /// TLB control values for [`TLB_CONTROL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TlbControl {
@@ -356,10 +474,15 @@ impl Vmcb {
     /// Reads a field.
     pub fn read(&self, field: Field) -> u64 {
         let start = usize::from(field.offset);
-        let mut le = [0u8; 8];
-        le[..usize::from(field.width)]
-            .copy_from_slice(&self.0[start..start + usize::from(field.width)]);
-        u64::from_le_bytes(le)
+        let width = usize::from(field.width);
+        let bytes = &self.0[start..start + width];
+        match width {
+            1 => u64::from(read_le::<u8>(bytes, 0)),
+            2 => u64::from(read_le::<u16>(bytes, 0)),
+            4 => u64::from(read_le::<u32>(bytes, 0)),
+            8 => read_le::<u64>(bytes, 0),
+            _ => unreachable!("VMCB fields are 1, 2, 4 or 8 bytes wide"),
+        }
     }
 
     /// Writes a field and clears its clean bit.
@@ -376,7 +499,14 @@ impl Vmcb {
             });
         }
         let start = usize::from(field.offset);
-        self.0[start..start + width].copy_from_slice(&value.to_le_bytes()[..width]);
+        let bytes = &mut self.0[start..start + width];
+        match width {
+            1 => write_le(bytes, value as u8),
+            2 => write_le(bytes, value as u16),
+            4 => write_le(bytes, value as u32),
+            8 => write_le(bytes, value),
+            _ => unreachable!("VMCB fields are 1, 2, 4 or 8 bytes wide"),
+        }
         if let Some(clean) = field.clean {
             self.dirty(clean);
         }
@@ -385,27 +515,34 @@ impl Vmcb {
 
     /// Reads a segment register.
     pub fn segment(&self, register: SegmentRegister) -> Segment {
-        let at =
-            |offset: u16, width: u8| self.read(Field::new(register.offset() + offset, width, None));
-        Segment {
-            selector: at(0, 2) as u16,
-            attributes: at(2, 2) as u16,
-            limit: at(4, 4) as u32,
-            base: at(8, 8),
-        }
+        let start = usize::from(register.offset());
+        let bytes = &self.0[start..start + size_of::<SegmentRecordWire>()];
+        let wire = SegmentRecordWire {
+            selector: read_wire(bytes, offset_of!(SegmentRecordWire, selector)),
+            attributes: read_wire(bytes, offset_of!(SegmentRecordWire, attributes)),
+            limit: read_wire(bytes, offset_of!(SegmentRecordWire, limit)),
+            base: read_wire(bytes, offset_of!(SegmentRecordWire, base)),
+        };
+        SegmentRecord::from(wire).into()
     }
 
     /// Writes a segment register and clears its clean bit.
     pub fn set_segment(&mut self, register: SegmentRegister, segment: Segment) {
-        let base = register.offset();
-        let mut put = |offset: u16, bytes: &[u8]| {
-            let start = usize::from(base + offset);
-            self.0[start..start + bytes.len()].copy_from_slice(bytes);
-        };
-        put(0, &segment.selector.to_le_bytes());
-        put(2, &segment.attributes.to_le_bytes());
-        put(4, &segment.limit.to_le_bytes());
-        put(8, &segment.base.to_le_bytes());
+        let wire = SegmentRecordWire::from(SegmentRecord::from(segment));
+        let start = usize::from(register.offset());
+        let bytes = &mut self.0[start..start + size_of::<SegmentRecordWire>()];
+        put_wire(
+            bytes,
+            offset_of!(SegmentRecordWire, selector),
+            wire.selector,
+        );
+        put_wire(
+            bytes,
+            offset_of!(SegmentRecordWire, attributes),
+            wire.attributes,
+        );
+        put_wire(bytes, offset_of!(SegmentRecordWire, limit), wire.limit);
+        put_wire(bytes, offset_of!(SegmentRecordWire, base), wire.base);
         if let Some(clean) = register.clean() {
             self.dirty(clean);
         }
@@ -454,22 +591,34 @@ impl Vmcb {
 
     /// The clean bits.
     pub fn clean_bits(&self) -> u32 {
-        self.read(CLEAN_BITS) as u32
+        let at = usize::from(CLEAN_BITS.offset);
+        let bytes = &self.0[at..at + size_of::<CleanBitsWire>()];
+        let wire = CleanBitsWire {
+            bits: read_wire(bytes, offset_of!(CleanBitsWire, bits)),
+        };
+        CleanBits::from(wire).bits
     }
 
     /// Marks everything clean, after a `VMRUN` on the CPU that will run this VMCB next.
     pub fn mark_all_clean(&mut self) {
-        self.0[0xc0..0xc4].copy_from_slice(&0x0fffu32.to_le_bytes());
+        self.set_clean_bits(0x0fff);
     }
 
     /// Marks everything dirty: the VMCB moved to another CPU, or this CPU ran another VMCB.
     pub fn mark_all_dirty(&mut self) {
-        self.0[0xc0..0xc4].copy_from_slice(&0u32.to_le_bytes());
+        self.set_clean_bits(0);
+    }
+
+    fn set_clean_bits(&mut self, bits: u32) {
+        let wire = CleanBitsWire::from(CleanBits { bits });
+        let at = usize::from(CLEAN_BITS.offset);
+        let bytes = &mut self.0[at..at + size_of::<CleanBitsWire>()];
+        put_wire(bytes, offset_of!(CleanBitsWire, bits), wire.bits);
     }
 
     fn dirty(&mut self, clean: Clean) {
         let bits = self.clean_bits() & !(1 << clean as u32);
-        self.0[0xc0..0xc4].copy_from_slice(&bits.to_le_bytes());
+        self.set_clean_bits(bits);
     }
 }
 
