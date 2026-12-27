@@ -1,15 +1,17 @@
+use simple_endian::{FromSlice, LittleEndian};
+
 use crate::{
-    acpi::srat::{to_usize, Srat, SratEntry},
+    acpi::srat::{Srat, SratEntry},
     cpu_set,
     numa::{self, NumaMemory, NumaNodeID},
 };
 
 #[inline(always)]
 fn to_single_int(high: &[u8; 3], low: u8) -> u32 {
-    let mut high_and_low = [0u8; 4];
-    high_and_low[0] = low;
-    (high_and_low[1], high_and_low[2], high_and_low[3]) = (high[0], high[1], high[2]);
-    u32::from_le_bytes(high_and_low)
+    let [high0, high1, high2] = *high;
+    LittleEndian::<u32>::read_from_slice(&[low, high0, high1, high2])
+        .expect("a proximity domain is a little-endian u32")
+        .to_native()
 }
 
 pub fn init_srat(
@@ -83,11 +85,8 @@ pub fn init_srat(
                     continue;
                 }
                 let dom = memory_affinity.proximity_domain;
-                let start = to_usize(
-                    memory_affinity.base_address_low,
-                    memory_affinity.base_address_high,
-                );
-                let length = to_usize(memory_affinity.length_low, memory_affinity.length_high);
+                let start = memory_affinity.base_address as usize;
+                let length = memory_affinity.length as usize;
                 if dom_node_map[dom as usize].is_none() {
                     dom_node_map[dom as usize] = Some(NumaNodeID::new(node_id).unwrap());
                     node_id += 1;
@@ -113,5 +112,50 @@ pub fn init_srat(
             }
             _ => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acpi::srat::test_srat_body;
+
+    fn fixture_srat() -> Srat {
+        let body: &'static [u8] = alloc::boxed::Box::leak(test_srat_body().into_boxed_slice());
+        Srat::from_entries(body)
+    }
+
+    #[test]
+    fn legacy_proximity_domain_uses_all_high_bytes() {
+        assert_eq!(to_single_int(&[0x00, 0x01, 0x02], 0x03), 0x0201_0003);
+        assert_eq!(to_single_int(&[0x00, 0x00, 0x00], 0x01), 1);
+    }
+
+    #[test]
+    fn init_srat_maps_literal_entries_to_nodes_cpus_and_memory() {
+        let srat = fixture_srat();
+        let mut dom_node_map: [Option<NumaNodeID>; numa::MAX_DOMAINS] = [None; numa::MAX_DOMAINS];
+        let mut cpus: [Option<NumaNodeID>; cpu_set::MAX_CPU_COUNT as usize] =
+            [None; cpu_set::MAX_CPU_COUNT as usize];
+        let mut memories: [Option<NumaMemory>; numa::MAX_MEM_REGIONS] =
+            core::array::from_fn(|_| None);
+
+        init_srat(&mut dom_node_map, &mut cpus, &mut memories, &srat);
+
+        assert_eq!(dom_node_map[1].map(|id| id.get()), Some(0));
+        assert_eq!(dom_node_map[3].map(|id| id.get()), Some(1));
+        assert!(dom_node_map[4].is_none());
+        assert!(dom_node_map[5].is_none());
+        assert!(dom_node_map[6].is_none());
+
+        assert_eq!(cpus[2].map(|id| id.get()), Some(0));
+        assert_eq!(cpus[4].map(|id| id.get()), Some(1));
+        assert!(cpus[6].is_none());
+
+        let memory = memories[0].as_ref().expect("one memory region");
+        assert_eq!(memory.start, 0x0000_0001_0000_1000u64 as usize);
+        assert_eq!(memory.length, 0x0000_0002_0000_2000u64 as usize);
+        assert_eq!(memory.node_id.get(), 0);
+        assert!(memories[1].is_none());
     }
 }

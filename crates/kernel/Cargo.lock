@@ -320,6 +320,7 @@ dependencies = [
  "rmm",
  "rustc-demangle",
  "sbi-rt",
+ "simple_endian",
  "slab",
  "smallvec",
  "spin",

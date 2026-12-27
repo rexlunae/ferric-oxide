@@ -1,10 +1,10 @@
 {
-  "clippy::arithmetic_side_effects": 338,
+  "clippy::arithmetic_side_effects": 337,
   "clippy::assertions_on_constants": 5,
   "clippy::indexing_slicing": 157,
   "clippy::missing_safety_doc": 11,
-  "clippy::undocumented_unsafe_blocks": 509,
+  "clippy::undocumented_unsafe_blocks": 502,
   "clippy::unwrap_used": 69,
   "dead_code": 10,
-  "unsafe keyword": 1151
+  "unsafe keyword": 1145
 }
