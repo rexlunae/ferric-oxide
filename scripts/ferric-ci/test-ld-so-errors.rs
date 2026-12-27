@@ -171,65 +171,10 @@ mod header {
         pub const F_OK: i32 = 0;
     }
     pub mod pthread {
-        use core::cell::Cell;
-        use core::ffi::c_void;
-
-        /// Mirrors relibc's `CleanupLinkedListEntry` from `pthread_cleanup_push`.
-        #[repr(C)]
-        pub(crate) struct CleanupLinkedListEntry {
-            routine: extern "C" fn(*mut c_void),
-            arg: *mut c_void,
-            prev: *const c_void,
-        }
-
-        impl CleanupLinkedListEntry {
-            pub(crate) const fn new(routine: extern "C" fn(*mut c_void), arg: *mut c_void) -> Self {
-                Self {
-                    routine,
-                    arg,
-                    prev: core::ptr::null(),
-                }
-            }
-        }
-
-        std::thread_local! {
-            static CLEANUP_LL_HEAD: Cell<*const CleanupLinkedListEntry> =
-                const { Cell::new(core::ptr::null()) };
-        }
-
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_push(new_entry: *mut c_void) {
-            let new_entry = unsafe { &mut *new_entry.cast::<CleanupLinkedListEntry>() };
-            CLEANUP_LL_HEAD.with(|head| {
-                new_entry.prev = head.get().cast();
-                head.set(new_entry);
-            });
-        }
-
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_pop(execute: i32) {
-            let prev_head = CLEANUP_LL_HEAD.with(|head| {
-                let entry = unsafe { head.get().read() };
-                head.set(entry.prev.cast());
-                entry
-            });
-            if execute != 0 {
-                (prev_head.routine)(prev_head.arg);
-            }
-        }
-
-        /// Mirrors relibc's `run_destructor_stack` from `exit_current_thread`:
-        /// invokes every registered cleanup handler from the head down. As in
-        /// relibc, entries stay linked.
-        pub(crate) unsafe fn run_destructor_stack() {
-            let mut ptr = CLEANUP_LL_HEAD.with(|head| head.get());
-            while !ptr.is_null() {
-                let entry = unsafe { ptr.read() };
-                ptr = entry.prev.cast();
-                (entry.routine)(entry.arg);
-            }
-        }
-
+        pub(crate) use crate::pthread_cleanup::{
+            __relibc_internal_pthread_cleanup_pop, __relibc_internal_pthread_cleanup_push,
+            CleanupLinkedListEntry, run_cleanup_handlers as run_destructor_stack,
+        };
         pub(crate) use crate::pthread_tls as tls;
     }
 }
@@ -293,6 +238,8 @@ mod io {
 pub type c_int = i32;
 pub type c_void = core::ffi::c_void;
 pub type pthread_key_t = usize;
+#[path = "../../crates/relibc/src/header/pthread/cleanup.rs"]
+mod pthread_cleanup;
 #[path = "../../crates/relibc/src/header/pthread/tls.rs"]
 mod pthread_tls;
 
@@ -1470,6 +1417,20 @@ mod linker_tests {
 
     unsafe extern "C" fn fini_plugin() {
         observe_fini("libplugin.so");
+    }
+
+    /// A plugin finalizer that exits the worker thread mid-unload.
+    unsafe extern "C" fn fini_plugin_exit() {
+        observe_fini("libplugin.so");
+        unsafe { exit_thread_without_unwinding() }
+    }
+
+    unsafe extern "C" fn fini_other() {
+        observe_fini("libother.so");
+    }
+
+    unsafe extern "C" fn fini_shared() {
+        observe_fini("libshared.so");
     }
 
     unsafe extern "C" fn fini_second() {
@@ -2915,5 +2876,329 @@ mod linker_tests {
             0,
             "thread exit did not balance the pending-drop bookkeeping"
         );
+    }
+
+    extern "C" fn count_cleanup_runs(arg: *mut c_void) {
+        let counter = unsafe { &*arg.cast::<core::sync::atomic::AtomicUsize>() };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    struct RecursiveCleanupExitContext {
+        linker: &'static super::sync::Mutex<Linker>,
+        cleanup_runs: core::sync::atomic::AtomicUsize,
+        plugin_base: core::sync::atomic::AtomicUsize,
+        helper_base: core::sync::atomic::AtomicUsize,
+    }
+
+    /// Pushes a pthread cleanup handler, registers a pthread key destructor
+    /// that closes `libplugin.so` (whose dependency `libhelper.so` calls
+    /// `pthread_exit` from its finalizer), and exits the thread.
+    unsafe extern "C" fn recursive_cleanup_exit_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<RecursiveCleanupExitContext>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let plugin = open_library(c"libplugin.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!plugin.is_null(), "worker must load libplugin.so");
+        let plugin_base = unsafe { (*plugin.cast::<DSO>()).base as usize };
+        let helper_symbol = unsafe { dlsym(plugin, c"helper_only".as_ptr()) };
+        assert!(
+            !helper_symbol.is_null(),
+            "plugin scope must resolve the helper's symbol"
+        );
+        let helper_base = helper_symbol as usize - 0x40;
+        ctx.plugin_base.store(plugin_base, Ordering::SeqCst);
+        ctx.helper_base.store(helper_base, Ordering::SeqCst);
+        set_fini_base("libplugin.so", plugin_base);
+        set_fini_base("libhelper.so", helper_base);
+        KEY_PLUGIN_BASE.store(plugin_base, Ordering::SeqCst);
+
+        let key = KEY_CLOSE_PLUGIN_KEY.load(Ordering::SeqCst);
+        let result =
+            unsafe { super::header::pthread::tls::pthread_setspecific(key, plugin.cast_const()) };
+        assert_eq!(result, 0, "pthread_setspecific failed for plugin handle");
+
+        let mut cleanup_entry = super::header::pthread::CleanupLinkedListEntry::new(
+            count_cleanup_runs,
+            core::ptr::from_ref(&ctx.cleanup_runs)
+                .cast_mut()
+                .cast::<c_void>(),
+        );
+        unsafe {
+            super::header::pthread::__relibc_internal_pthread_cleanup_push(
+                (&raw mut cleanup_entry).cast::<c_void>(),
+            );
+        }
+
+        clear_debug_events();
+        clear_unload_timeline();
+        unsafe { exit_thread_without_unwinding() }
+    }
+
+    /// When a thread exits with a registered `pthread_cleanup_push` handler and
+    /// a deferred dependency finalizer later calls `pthread_exit`, the
+    /// recursive thread-exit pass must not re-run the already-executed cleanup
+    /// handler.
+    #[test]
+    fn recursive_pthread_exit_does_not_rerun_earlier_cleanup_handlers() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "libhelper.so",
+                object_with_fini(
+                    "libhelper.so",
+                    &[],
+                    &[("helper_only", 0x40)],
+                    &[fini_helper_exit],
+                ),
+            ),
+            (
+                "libplugin.so",
+                object_with_fini(
+                    "libplugin.so",
+                    &["libhelper.so"],
+                    &[("plugin_only", 0x60)],
+                    &[fini_plugin],
+                ),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let mut key = 0usize;
+        let created = unsafe {
+            super::header::pthread::tls::pthread_key_create(
+                &mut key,
+                Some(key_destructor_closes_plugin),
+            )
+        };
+        assert_eq!(created, 0, "pthread_key_create failed");
+        KEY_CLOSE_PLUGIN_KEY.store(key, Ordering::SeqCst);
+        DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.store(usize::MAX, Ordering::SeqCst);
+
+        let ctx = Arc::new(RecursiveCleanupExitContext {
+            linker: _loader.linker,
+            cleanup_runs: core::sync::atomic::AtomicUsize::new(0),
+            plugin_base: core::sync::atomic::AtomicUsize::new(0),
+            helper_base: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created =
+            unsafe { pthread_create(&mut thread, ptr::null(), recursive_cleanup_exit_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        assert_eq!(
+            unsafe { super::header::pthread::tls::pthread_key_delete(key) },
+            0,
+            "pthread_key_delete failed"
+        );
+        KEY_CLOSE_PLUGIN_KEY.store(usize::MAX, Ordering::SeqCst);
+
+        assert_eq!(
+            ctx.cleanup_runs.load(Ordering::SeqCst),
+            1,
+            "earlier pthread cleanup handler ran more than once after recursive pthread_exit"
+        );
+        let plugin_base = ctx.plugin_base.load(Ordering::SeqCst);
+        let helper_base = ctx.helper_base.load(Ordering::SeqCst);
+        assert!(!_r_debug.lock().contains(plugin_base));
+        assert!(!_r_debug.lock().contains(helper_base));
+        assert!(_r_debug.lock().is_empty());
+        assert!(with_fs(|fs| !fs.is_mapped(plugin_base)).unwrap_or(false));
+        assert!(with_fs(|fs| !fs.is_mapped(helper_base)).unwrap_or(false));
+        assert!(global_scope_empty());
+        assert_eq!(_loader.linker.lock().pending_drop_depth(), 0);
+        assert_eq!(
+            DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    struct InterruptedDrainSync {
+        linker: &'static super::sync::Mutex<Linker>,
+        plugin_base: core::sync::atomic::AtomicUsize,
+        shared_base: core::sync::atomic::AtomicUsize,
+        worker_in_key_dtor: core::sync::atomic::AtomicBool,
+        main_closed_other: core::sync::atomic::AtomicBool,
+    }
+
+    extern "C" fn key_destructor_sync_with_main(value: *mut c_void) {
+        let sync = unsafe { &*value.cast::<InterruptedDrainSync>() };
+        sync.worker_in_key_dtor.store(true, Ordering::SeqCst);
+        while !sync.main_closed_other.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+    }
+
+    unsafe extern "C" fn interrupted_drain_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<InterruptedDrainSync>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let plugin = open_library(c"libplugin.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!plugin.is_null(), "worker must load libplugin.so");
+        let plugin_base = unsafe { (*plugin.cast::<DSO>()).base as usize };
+        let shared_sym = unsafe { dlsym(plugin, c"shared_only".as_ptr()) };
+        assert!(!shared_sym.is_null(), "plugin must resolve shared_only");
+        let shared_base = shared_sym as usize - 0x40;
+        ctx.plugin_base.store(plugin_base, Ordering::SeqCst);
+        ctx.shared_base.store(shared_base, Ordering::SeqCst);
+        set_fini_base("libplugin.so", plugin_base);
+        set_fini_base("libshared.so", shared_base);
+
+        let key = KEY_PLUGIN_KEY.load(Ordering::SeqCst);
+        let sync_ptr = Arc::as_ptr(&ctx).cast::<c_void>();
+        let result = unsafe { super::header::pthread::tls::pthread_setspecific(key, sync_ptr) };
+        assert_eq!(result, 0, "pthread_setspecific failed");
+
+        let _ = unsafe { dlclose(plugin) };
+        ptr::null_mut()
+    }
+
+    /// When a worker's `dlclose` finalizer exits via `pthread_exit` while a
+    /// peer thread normally closes another library sharing a dependency,
+    /// releasing the worker's deferred batch must still run the newly
+    /// unreferenced shared dependency's finalizer outside the loader lock
+    /// before detaching and unmapping it.
+    #[test]
+    fn interrupted_thread_exit_still_runs_drained_dependency_finalizers() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "libshared.so",
+                object_with_fini(
+                    "libshared.so",
+                    &[],
+                    &[("shared_only", 0x40)],
+                    &[fini_shared],
+                ),
+            ),
+            (
+                "libplugin.so",
+                object_with_fini(
+                    "libplugin.so",
+                    &["libshared.so"],
+                    &[("plugin_only", 0x60)],
+                    &[fini_plugin_exit],
+                ),
+            ),
+            (
+                "libother.so",
+                object_with_fini(
+                    "libother.so",
+                    &["libshared.so"],
+                    &[("other_only", 0x70)],
+                    &[fini_other],
+                ),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let other = open_library(c"libother.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!other.is_null(), "main thread must load libother.so");
+        let other_base = unsafe { (*other.cast::<DSO>()).base as usize };
+        set_fini_base("libother.so", other_base);
+
+        let mut key = 0usize;
+        let created = unsafe {
+            super::header::pthread::tls::pthread_key_create(
+                &mut key,
+                Some(key_destructor_sync_with_main),
+            )
+        };
+        assert_eq!(created, 0, "pthread_key_create failed");
+        KEY_PLUGIN_KEY.store(key, Ordering::SeqCst);
+
+        clear_debug_events();
+        clear_unload_timeline();
+
+        let ctx = Arc::new(InterruptedDrainSync {
+            linker: _loader.linker,
+            plugin_base: core::sync::atomic::AtomicUsize::new(0),
+            shared_base: core::sync::atomic::AtomicUsize::new(0),
+            worker_in_key_dtor: core::sync::atomic::AtomicBool::new(false),
+            main_closed_other: core::sync::atomic::AtomicBool::new(false),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created =
+            unsafe { pthread_create(&mut thread, ptr::null(), interrupted_drain_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+
+        while !ctx.worker_in_key_dtor.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert_eq!(unsafe { dlclose(other) }, 0, "main dlclose(libother.so)");
+        ctx.main_closed_other.store(true, Ordering::SeqCst);
+
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        assert_eq!(
+            unsafe { super::header::pthread::tls::pthread_key_delete(key) },
+            0,
+            "pthread_key_delete failed"
+        );
+        KEY_PLUGIN_KEY.store(usize::MAX, Ordering::SeqCst);
+
+        let plugin_base = ctx.plugin_base.load(Ordering::SeqCst);
+        let shared_base = ctx.shared_base.load(Ordering::SeqCst);
+        assert_ne!(plugin_base, 0);
+        assert_ne!(shared_base, 0);
+
+        let timeline = unload_timeline();
+        let shared_fini = timeline
+            .iter()
+            .find_map(|event| match *event {
+                UnloadEvent::Fini {
+                    tag,
+                    base,
+                    link_map_present,
+                    state,
+                    mapped,
+                    loader_lock_held,
+                    ..
+                } if tag == "libshared.so" && base == shared_base => {
+                    Some((link_map_present, state, mapped, loader_lock_held))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "shared dependency finalizer was skipped after peer thread closed normally: {timeline:?}"
+                )
+            });
+        assert!(
+            shared_fini.0,
+            "libshared.so must be in _r_debug during fini"
+        );
+        assert_eq!(shared_fini.1, RTLDState::RtConsistent);
+        assert!(shared_fini.2, "libshared.so must stay mapped during fini");
+        assert!(
+            !shared_fini.3,
+            "libshared.so finalizer must run outside the loader lock"
+        );
+
+        for (name, base) in [
+            ("libother.so", other_base),
+            ("libplugin.so", plugin_base),
+            ("libshared.so", shared_base),
+        ] {
+            assert!(
+                !_r_debug.lock().contains(base),
+                "{name} is still in _r_debug"
+            );
+            assert!(
+                with_fs(|fs| !fs.is_mapped(base)).unwrap_or(false),
+                "{name} is still mapped"
+            );
+        }
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        assert_eq!(_loader.linker.lock().pending_drop_depth(), 0);
     }
 }

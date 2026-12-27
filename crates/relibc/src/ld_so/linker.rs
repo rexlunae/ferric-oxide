@@ -1125,10 +1125,6 @@ impl Linker {
 struct DeferredExitUnload {
     linker: *const Mutex<Linker>,
     batch: Vec<Arc<DSO>>,
-    /// True when a finalizer exited the thread mid-batch, so the objects whose
-    /// finalizers never started, and any dependencies drained after them, must
-    /// not run finalizers after the destructor passes.
-    interrupted: bool,
 }
 
 /// True once the calling thread has started its exit destructor passes.
@@ -1163,15 +1159,13 @@ pub(crate) fn begin_thread_exit() {
 
 /// Queues a detached batch for release after the exiting thread's destructor
 /// passes.
-fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>, interrupted: bool) {
+fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>) {
     if batch.is_empty() {
         return;
     }
-    DEFERRED_EXIT_UNLOADS.borrow_mut().push(DeferredExitUnload {
-        linker,
-        batch,
-        interrupted,
-    });
+    DEFERRED_EXIT_UNLOADS
+        .borrow_mut()
+        .push(DeferredExitUnload { linker, batch });
 }
 
 /// Announces and unmaps every detached batch deferred on the calling thread.
@@ -1185,13 +1179,12 @@ fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>, interru
 /// balances the pending-drop bookkeeping for this batch and every dependency
 /// drained when it drops.
 ///
-/// A batch deferred after its finalizers returned normally may still pin
-/// dependencies in the local scopes that drop with it. Those newly unreferenced
-/// dependencies run their finalizers outside the loader lock before their
-/// link-map entries are removed and their mappings are unmapped. A batch
-/// deferred because a finalizer exited the thread mid-batch instead marks its
-/// drained dependencies as handled without running their finalizers, matching
-/// the objects whose finalizers never started.
+/// Dropping a deferred batch can release local-scope references and drain newly
+/// unreferenced libraries from `self.deferred_unloads` (including libraries
+/// closed normally by another thread). Those newly drained objects always run
+/// their finalizers outside the loader lock before their link-map entries are
+/// removed and their mappings are unmapped, even when the preceding batch was
+/// queued after a `pthread_exit` mid-finalizer.
 ///
 /// Batches are taken from [`DEFERRED_EXIT_UNLOADS`] one at a time. If a
 /// dependency finalizer calls `pthread_exit`, the cleanup handler requeues only
@@ -1222,27 +1215,17 @@ pub(crate) unsafe fn release_deferred_exit_unloads() {
         let DeferredExitUnload {
             linker: linker_ptr,
             mut batch,
-            interrupted,
         } = deferred;
         // SAFETY: the linker was live when the batch was detached and still
         // owns this thread's loader for the rest of the exit sequence.
         let linker = unsafe { &*linker_ptr };
         let mut pending_finalizers = false;
         loop {
-            if pending_finalizers && interrupted {
-                // Objects drained from a batch whose finalizers were
-                // interrupted by thread exit, like the unstarted objects
-                // in that batch, must not run finalizers after the
-                // destructor passes have completed. Mark them handled so
-                // `Drop` does not run them either.
-                for obj in &batch {
-                    obj.skip_fini();
-                }
-            } else if pending_finalizers {
-                // Dependencies released when a normally finalized batch
-                // drops still run their finalizers, outside the loader
-                // lock and while their link-map entries are still
-                // registered.
+            if pending_finalizers {
+                // Newly drained objects (dependencies released by this batch's
+                // local scopes or deferred closes from peer threads) still run
+                // their finalizers outside the loader lock while their link-map
+                // entries are still registered.
                 batch = run_batch_finalizers(linker_ptr, batch);
                 if batch.is_empty() {
                     break;
@@ -1299,7 +1282,7 @@ extern "C" fn thread_exit_unload_cleanup(arg: *mut c_void) {
         obj.skip_fini();
     }
     let batch = core::mem::take(&mut state.batch);
-    defer_exit_unload(state.linker, batch, true);
+    defer_exit_unload(state.linker, batch);
 }
 
 /// Runs every finalizer in `batch` outside the loader lock while a thread-exit
@@ -1376,7 +1359,7 @@ pub fn complete_unload_batch(linker: &Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Ve
     }
     let batch = run_batch_finalizers(core::ptr::from_ref(linker), batch);
     if THREAD_IS_EXITING.get() {
-        defer_exit_unload(core::ptr::from_ref(linker), batch, false);
+        defer_exit_unload(core::ptr::from_ref(linker), batch);
         return Vec::new();
     }
     let mut linker = linker.lock();

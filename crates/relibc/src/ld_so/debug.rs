@@ -4,7 +4,7 @@
 //! [`LinkMapHandle`] that unlinks and frees the entry when dropped. A committed
 //! unload runs the object's `DT_FINI` finalizers first, while the entry is still
 //! registered and the debugger state is consistent, then calls
-//! [`LinkMapHandle::detach`] while the loader lock is already held. Detach
+//! `LinkMapHandle::detach` while the loader lock is already held. Detach
 //! announces an `RtDelete`/`RtConsistent` rendezvous and removes the entry
 //! before the mapping is unmapped, so debuggers keep symbols and breakpoints
 //! for destructors that have yet to run and never keep a stale entry for an
@@ -150,7 +150,7 @@ impl RTLDDebug {
 
 /// Registration of an object in [`_r_debug`]'s link map.
 ///
-/// A committed unload calls [`Self::detach`] after the object's finalizers have
+/// A committed unload calls `Self::detach` after the object's finalizers have
 /// run, while the caller already holds the loader lock; that removes the entry
 /// and announces `RtDelete` and `RtConsistent` through the debugger hook before
 /// the mapping is unmapped. Dropping a handle that was not detached

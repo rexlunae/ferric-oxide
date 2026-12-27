@@ -838,20 +838,22 @@ releases it after the last key destructor pass, leaving the finalized objects
 detached from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. A
 pthread key destructor implemented in a `dlclose`d library therefore observes
 its library still mapped and registered while it runs, and the library is
-unmapped only after the destructor returns. When a key destructor closes a
-normally finalized library whose local scope kept a dependency alive, that
-newly unreferenced dependency also runs its finalizer outside the loader lock
-before its link-map entry is removed and its mapping is unmapped; only a batch
-whose finalizers were interrupted by thread exit skips finalizers for both its
-unstarted objects and dependencies drained from it. Deferred exit batches are
-released one at a time from the shared thread-exit queue: when a dependency
-finalizer exits the thread through `pthread_exit` while multiple batches are
-queued, later batches stay in that queue and the release pass `pthread_exit`
-runs before exiting still detaches and unmaps them instead of stranding them on
-the abandoned stack. Once the queue is empty, the release pass drops its heap
-allocation so a worker that deferred an unload retains no queue buffer at
-thread exit; the host test checks that the thread-local queue has zero retained
-capacity after release. It also checks that failed-load cleanup preserves the
+unmapped only after the destructor returns. When a deferred batch drops and releases local-scope references or drains
+newly unreferenced dependencies (including a library closed normally by a peer
+thread while this worker exited mid-finalizer), those newly drained libraries
+run their finalizers outside the loader lock before their link-map entries are
+removed and their mappings are unmapped; only unstarted objects inside the
+interrupted batch itself are marked handled without running finalizers.
+Deferred exit batches are released one at a time from the shared thread-exit
+queue: when a dependency finalizer exits the thread through `pthread_exit`
+while multiple batches are queued, later batches stay in that queue and the
+release pass `pthread_exit` runs before exiting still detaches and unmaps them
+instead of stranding them on the abandoned stack, and because the cleanup
+stack pops each entry before invoking it, recursive `pthread_exit` does not
+re-run earlier cleanup handlers. Once the queue is empty, the release pass
+drops its heap allocation so a worker that deferred an unload retains no queue
+buffer at thread exit; the host test checks that the thread-local queue has
+zero retained capacity after release. It also checks that failed-load cleanup preserves the
 enclosing `RtAdd` transaction, and that a failed
 `RTLD_GLOBAL` load rolls back dependencies it promoted so
 `dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while
