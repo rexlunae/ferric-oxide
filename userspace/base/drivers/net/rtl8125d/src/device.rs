@@ -32,7 +32,7 @@
 //! log must confirm that the MAC and PHY patch versions are accepted before the
 //! driver can be considered functional.
 
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::time::Duration;
 
 use common::dma::Dma;
@@ -40,6 +40,7 @@ use common::io::{Io, Mmio};
 use common::timeout::Timeout;
 use driver_network::NetworkAdapter;
 use ferric_rtl8125::{desc, firmware, ocp, regs, version};
+use simple_endian::{Endianize, FromSlice};
 use syscall::error::{EAGAIN, EIO, EMSGSIZE, ENODEV, Error, Result};
 
 const RX_RING_LEN: usize = 64;
@@ -67,6 +68,103 @@ struct Descriptor {
 }
 
 const _: [(); desc::DESCRIPTOR_SIZE] = [(); size_of::<Descriptor>()];
+
+/// The station-address register pair as six little-endian octets.
+///
+/// The controller stores the low four MAC octets in the 32-bit register at
+/// the station-address offset and the high two in the 16-bit register at
+/// offset 4. Both registers are little-endian, so the packed wire layout is
+/// the six octets in transmission order.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[wire_repr(C, packed)]
+#[repr(C)]
+struct StationAddress {
+    low: u32,
+    high: u16,
+}
+
+const _: () = {
+    assert!(size_of::<StationAddressWire>() == 6);
+    assert!(offset_of!(StationAddressWire, low) == 0);
+    assert!(offset_of!(StationAddressWire, high) == 4);
+};
+
+impl StationAddress {
+    /// Reads the station address from the controller registers at `offset`.
+    fn read<R: Regs>(regs: &R, offset: u16) -> Self {
+        Self {
+            low: regs.read32(offset),
+            high: regs.read16(offset + 4),
+        }
+    }
+
+    /// Writes the station address to the controller registers at `offset`.
+    fn write<R: Regs>(self, regs: &R, offset: u16) {
+        regs.write32(offset, self.low);
+        regs.write16(offset + 4, self.high);
+    }
+
+    /// Decodes the six MAC octets from their little-endian wire bytes.
+    fn from_octets(octets: [u8; 6]) -> Self {
+        Self::from(StationAddressWire {
+            low: read_field(&octets, offset_of!(StationAddressWire, low)),
+            high: read_field(&octets, offset_of!(StationAddressWire, high)),
+        })
+    }
+
+    /// Encodes the six MAC octets in wire order.
+    fn octets(self) -> [u8; 6] {
+        let wire = StationAddressWire::from(self);
+        let mut octets = [0; 6];
+        put_field(&mut octets, offset_of!(StationAddressWire, low), wire.low);
+        put_field(&mut octets, offset_of!(StationAddressWire, high), wire.high);
+        octets
+    }
+}
+
+/// Reads one endian-wrapped field at `offset` in `bytes`.
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(
+        bytes
+            .get(offset..)
+            .expect("a wire field starts inside its fixed-size record"),
+    )
+    .expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one endian-wrapped field at `offset` in `bytes`.
+fn put_field<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = SliceSink {
+        bytes: bytes
+            .get_mut(offset..)
+            .expect("a wire field starts inside its fixed-size record"),
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a wire field's bytes into a fixed record.
+struct SliceSink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for SliceSink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
 
 /// Access to the controller's register file.
 ///
@@ -285,30 +383,14 @@ impl<R: Regs> Controller<R> {
     }
 
     fn read_mac_from(&self, offset: u16) -> [u8; 6] {
-        let low = self.regs.read32(offset);
-        let high = self.regs.read16(offset + 4);
-        [
-            low as u8,
-            (low >> 8) as u8,
-            (low >> 16) as u8,
-            (low >> 24) as u8,
-            high as u8,
-            (high >> 8) as u8,
-        ]
+        StationAddress::read(&self.regs, offset).octets()
     }
 
     fn set_mac_address(&self) {
-        let low = u32::from_le_bytes([
-            self.mac_address[0],
-            self.mac_address[1],
-            self.mac_address[2],
-            self.mac_address[3],
-        ]);
-        let high = u16::from_le_bytes([self.mac_address[4], self.mac_address[5]]);
+        let address = StationAddress::from_octets(self.mac_address);
 
         self.cfg_unlock();
-        self.regs.write32(regs::MAC_ADDR, low);
-        self.regs.write16(regs::MAC_ADDR + 4, high);
+        address.write(&self.regs, regs::MAC_ADDR);
         self.cfg_lock();
     }
 
@@ -1072,6 +1154,8 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use simple_endian::LittleEndian;
+
     use super::*;
 
     /// Size of the modelled register file.
@@ -1100,31 +1184,27 @@ mod tests {
         }
 
         fn put16(&mut self, offset: u16, value: u16) {
-            let bytes = value.to_le_bytes();
-            self.bar[usize::from(offset)] = bytes[0];
-            self.bar[usize::from(offset) + 1] = bytes[1];
+            put_field(
+                &mut self.bar,
+                usize::from(offset),
+                LittleEndian::<u16>::from(value),
+            );
         }
 
         fn put32(&mut self, offset: u16, value: u32) {
-            let bytes = value.to_le_bytes();
-            for (index, byte) in bytes.iter().enumerate() {
-                self.bar[usize::from(offset) + index] = *byte;
-            }
+            put_field(
+                &mut self.bar,
+                usize::from(offset),
+                LittleEndian::<u32>::from(value),
+            );
         }
 
         fn get16(&self, offset: u16) -> u16 {
-            u16::from_le_bytes([
-                self.bar[usize::from(offset)],
-                self.bar[usize::from(offset) + 1],
-            ])
+            read_field::<LittleEndian<u16>>(&self.bar, usize::from(offset)).to_native()
         }
 
         fn get32(&self, offset: u16) -> u32 {
-            let mut bytes = [0u8; 4];
-            for (index, byte) in bytes.iter_mut().enumerate() {
-                *byte = self.bar[usize::from(offset) + index];
-            }
-            u32::from_le_bytes(bytes)
+            read_field::<LittleEndian<u32>>(&self.bar, usize::from(offset)).to_native()
         }
     }
 
@@ -1155,11 +1235,9 @@ mod tests {
                 regs::PHY_STATUS_LINK | regs::PHY_STATUS_FULL_DUP | regs::PHY_STATUS_2500M,
             );
             // The station address in the backup registers.
-            state.put32(
-                regs::BACKUP_MAC_ADDR,
-                u32::from_le_bytes([0x10, 0x7B, 0x44, 0x11]),
-            );
-            state.put16(regs::BACKUP_MAC_ADDR + 4, u16::from_le_bytes([0x22, 0x33]));
+            let address = StationAddress::from_octets([0x10, 0x7B, 0x44, 0x11, 0x22, 0x33]);
+            state.put32(regs::BACKUP_MAC_ADDR, address.low);
+            state.put16(regs::BACKUP_MAC_ADDR + 4, address.high);
             // The out-of-box handshakes the driver waits for.
             state.put16(0x00D2, 1 << 9);
             state.put8(regs::MCU_COMMAND, regs::MCU_COMMAND_FIFO_EMPTY);
@@ -1498,17 +1576,44 @@ mod tests {
         let (device, _) = initialised();
 
         device.with_state(|state| {
-            let low = state.get32(regs::MAC_ADDR);
-            let high = state.get16(regs::MAC_ADDR + 4);
-            let address = [
-                low as u8,
-                (low >> 8) as u8,
-                (low >> 16) as u8,
-                (low >> 24) as u8,
-                high as u8,
-                (high >> 8) as u8,
-            ];
-            assert_eq!(address, [0x10, 0x7B, 0x44, 0x11, 0x22, 0x33]);
+            let address = StationAddress {
+                low: state.get32(regs::MAC_ADDR),
+                high: state.get16(regs::MAC_ADDR + 4),
+            };
+            assert_eq!(address.octets(), [0x10, 0x7B, 0x44, 0x11, 0x22, 0x33]);
         });
+    }
+
+    #[test]
+    fn station_address_record_decodes_and_encodes_literal_bytes() {
+        let fixture = [
+            0x10, 0x7B, 0x44, 0x11, // low word, little-endian
+            0x22, 0x33, // high word, little-endian
+        ];
+        let address = StationAddress::from_octets(fixture);
+        assert_eq!(
+            address,
+            StationAddress {
+                low: 0x1144_7B10,
+                high: 0x3322,
+            }
+        );
+        assert_eq!(address.octets(), fixture);
+    }
+
+    #[test]
+    fn register_model_uses_little_endian_words() {
+        let mut state = FakeState {
+            bar: vec![0; 8],
+            ..FakeState::default()
+        };
+
+        state.put16(0, 0x1234);
+        assert_eq!(state.bar[..2], [0x34, 0x12]);
+        assert_eq!(state.get16(0), 0x1234);
+
+        state.put32(4, 0x1122_3344);
+        assert_eq!(state.bar[4..8], [0x44, 0x33, 0x22, 0x11]);
+        assert_eq!(state.get32(4), 0x1122_3344);
     }
 }
