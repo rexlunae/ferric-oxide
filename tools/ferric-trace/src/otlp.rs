@@ -227,9 +227,7 @@ impl Exporter<'_> {
                 value: AnyValue::Bool(true),
             });
         }
-        let mut trace_id = [0; 16];
-        trace_id[..8].copy_from_slice(&self.seed.to_be_bytes());
-        trace_id[8..].copy_from_slice(&trace.to_be_bytes());
+        let trace_id = trace_id_bytes(self.seed, trace);
         OtlpSpan {
             trace_id: encode_id(&trace_id),
             span_id: span_id(index),
@@ -262,9 +260,23 @@ fn encode_id(bytes: &[u8]) -> String {
     BASE64.encode(bytes)
 }
 
-/// Span ids are the span's index plus one, since an all-zero id is invalid.
+/// An OTLP trace id's 16 big-endian bytes: the capture's seed, then the trace's number.
+fn trace_id_bytes(seed: u64, trace: u64) -> [u8; 16] {
+    let mut trace_id = [0; 16];
+    trace_id[..8].copy_from_slice(&crate::wire::be_bytes(seed));
+    trace_id[8..].copy_from_slice(&crate::wire::be_bytes(trace));
+    trace_id
+}
+
+/// A span id's eight big-endian bytes.
+fn span_id_bytes(id: u64) -> [u8; 8] {
+    crate::wire::be_bytes(id)
+}
+
+/// Span ids are the span's index plus one as a big-endian word, since an all-zero id is
+/// invalid.
 fn span_id(index: usize) -> String {
-    encode_id(&(index as u64 + 1).to_be_bytes())
+    encode_id(&span_id_bytes(index as u64 + 1))
 }
 
 fn context_attributes(context: Context) -> Vec<KeyValue> {
@@ -339,7 +351,7 @@ fn seed(entries: &[Entry], start_unix_ns: u64) -> u64 {
 fn fnv1a(words: &[u64]) -> u64 {
     words
         .iter()
-        .flat_map(|w| w.to_le_bytes())
+        .flat_map(|&w| crate::wire::le_bytes(w))
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
         })
@@ -354,12 +366,17 @@ fn fnv1a(words: &[u64]) -> u64 {
 /// use ferric_trace_cli::capture::{Capture, CpuCapture};
 /// use ferric_trace_cli::otlp::{Options, to_json};
 /// use ferric_trace_cli::perfetto::TickRate;
+/// use simple_endian::{FromSlice, LittleEndian};
 ///
 /// let mut bytes = Vec::new();
 /// for (event, ts, args) in [(&SYSCALL_ENTER, 10, &[3u64, 0, 0, 0, 0][..]), (&SYSCALL_EXIT, 20, &[3, 0])] {
 ///     let mut words = [0u64; ferric_trace::record::MAX_RECORD_WORDS];
 ///     let n = ferric_trace::record::encode(&mut words, event.id(), ts, args).expect("fits");
-///     bytes.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+///     for word in &words[..n] {
+///         LittleEndian::<u64>::from(*word)
+///             .write_to_extend(&mut bytes)
+///             .expect("a word fits its eight bytes");
+///     }
 /// }
 /// let capture = Capture::from_cpus(vec![CpuCapture::decode(0, &bytes).expect("valid")]);
 /// let rate = TickRate::new(1000.0).expect("a valid rate");
@@ -559,6 +576,33 @@ mod tests {
             attribute(&spans[1]["attributes"], "ferric.unfinished"),
             Some(&serde_json::json!({ "boolValue": true }))
         );
+    }
+
+    #[test]
+    fn otlp_ids_have_literal_big_endian_bytes() {
+        let trace_id = trace_id_bytes(0x1122_3344_5566_7788, 0x0102_0304_0506_0708);
+        let fixture = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // seed, big-endian
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // trace number, big-endian
+        ];
+        assert_eq!(trace_id, fixture);
+        assert_eq!(crate::wire::be_word(&fixture[..8]), 0x1122_3344_5566_7788);
+        assert_eq!(crate::wire::be_word(&fixture[8..]), 0x0102_0304_0506_0708);
+        assert_eq!(encode_id(&trace_id), "ESIzRFVmd4gBAgMEBQYHCA==");
+        assert_eq!(
+            BASE64.decode(encode_id(&trace_id)).expect("base64"),
+            fixture
+        );
+
+        let span_fixture = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        assert_eq!(span_id_bytes(0x0102_0304_0506_0708), span_fixture);
+        assert_eq!(crate::wire::be_word(&span_fixture), 0x0102_0304_0506_0708);
+        assert_eq!(span_id(0), "AAAAAAAAAAE=");
+        assert_eq!(
+            BASE64.decode(span_id(0)).expect("base64"),
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        );
+        assert_eq!(span_id(1), "AAAAAAAAAAI=");
     }
 
     #[test]

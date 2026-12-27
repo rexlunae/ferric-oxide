@@ -29,6 +29,8 @@ serde.workspace = true
 # For the scheme opcode names (`schemev2::Opcode`); no system calls are made.
 redox_syscall = { version = "0.9.4", default-features = false }
 serde_json.workspace = true
+# Little- and big-endian word layouts at the trace, profile and OTLP byte boundaries.
+simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls", "io-core"] }
 thiserror = { workspace = true, features = ["std"] }
 
 # On a Linux host, `ferric-trace follow` maps the guest's RAM file, reads the monotonic

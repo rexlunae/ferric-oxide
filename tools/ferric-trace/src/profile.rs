@@ -766,7 +766,7 @@ fn load_words(path: &Path) -> Result<Vec<u64>, ProfileError> {
     }
     Ok(bytes
         .chunks_exact(WORD_BYTES)
-        .map(|w| u64::from_le_bytes(w.try_into().expect("chunks_exact gives whole words")))
+        .map(crate::wire::le_word)
         .collect())
 }
 
@@ -1029,7 +1029,24 @@ mod tests {
     use super::*;
 
     fn bytes(words: &[u64]) -> Vec<u8> {
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        words
+            .iter()
+            .flat_map(|&w| crate::wire::le_bytes(w))
+            .collect()
+    }
+
+    #[test]
+    fn sample_words_have_literal_little_endian_bytes() {
+        let words = [0x1122_3344_5566_7788, 0x0102_0304_0506_0708];
+        let fixture = [
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // 0x1122_3344_5566_7788
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 0x0102_0304_0506_0708
+        ];
+        assert_eq!(bytes(&words), fixture);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("samples0");
+        fs::write(&path, fixture).unwrap();
+        assert_eq!(load_words(&path).unwrap(), words);
     }
 
     fn save(dir: &Path, cpus: &[&[u64]], names: &str) {

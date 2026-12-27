@@ -433,7 +433,7 @@ pub(crate) mod tests {
         for (event, ts, args) in records {
             let mut words = [0u64; MAX_RECORD_WORDS];
             let n = encode(&mut words, event.id(), *ts, args).expect("valid record");
-            out.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+            out.extend(words[..n].iter().flat_map(|&w| crate::wire::le_bytes(w)));
         }
         out
     }
@@ -487,7 +487,10 @@ pub(crate) mod tests {
         ));
         let mut words = [0u64; MAX_RECORD_WORDS];
         let n = encode(&mut words, EventId::new(250), 1, &[]).expect("valid");
-        let unknown: Vec<u8> = words[..n].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let unknown: Vec<u8> = words[..n]
+            .iter()
+            .flat_map(|&w| crate::wire::le_bytes(w))
+            .collect();
         assert!(matches!(
             CpuCapture::decode(0, &unknown),
             Err(CaptureError::UnknownEvent { index: 0, .. })
@@ -498,7 +501,30 @@ pub(crate) mod tests {
     fn raw(event: &Event, args: &[u64]) -> Vec<u8> {
         let mut words = [0u64; MAX_RECORD_WORDS];
         let n = encode(&mut words, event.id(), 1, args).expect("valid record");
-        words[..n].iter().flat_map(|w| w.to_le_bytes()).collect()
+        words[..n]
+            .iter()
+            .flat_map(|&w| crate::wire::le_bytes(w))
+            .collect()
+    }
+
+    #[test]
+    fn record_words_have_literal_little_endian_bytes() {
+        // syscall.exit is event 1; two arguments make a four-word record.
+        let fixture = [
+            0x04, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // 4 words, 2 arguments, event 1
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // timestamp 1
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // argument 1
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // argument 2
+        ];
+        assert_eq!(bytes(&[(&SYSCALL_EXIT, 1, &[1, 2])]), fixture);
+        let capture = CpuCapture::decode(0, &fixture).expect("literal bytes decode");
+        let [entry] = capture.entries() else {
+            panic!("one record");
+        };
+        assert_eq!(entry.cpu, 0);
+        assert_eq!(entry.timestamp, 1);
+        assert_eq!(entry.event.name(), "syscall.exit");
+        assert_eq!(entry.args, [1, 2]);
     }
 
     #[test]

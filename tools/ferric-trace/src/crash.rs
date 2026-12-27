@@ -241,9 +241,20 @@ mod tests {
         let len = Dump::len_in(&words).expect("complete");
         words
             .iter()
-            .flat_map(|w| w.load(Ordering::Relaxed).to_le_bytes())
+            .flat_map(|w| crate::wire::le_bytes(w.load(Ordering::Relaxed)))
             .take(len)
             .collect()
+    }
+
+    #[test]
+    fn dump_words_have_literal_little_endian_bytes() {
+        let bytes = dump_bytes(b"x");
+        assert_eq!(&bytes[..8], b"FOCRASH1");
+        assert_eq!(
+            &bytes[8..16],
+            [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert!(CrashReport::parse(&bytes).is_ok());
     }
 
     #[test]
