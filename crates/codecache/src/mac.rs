@@ -19,6 +19,13 @@ use crate::key::CacheKey;
 /// The domain string the MAC input starts with.
 pub const DOMAIN: &[u8] = b"ferric-codecache/1\0";
 
+/// The little-endian `u64` length prefix of a section in the MAC input.
+fn length_prefix(len: usize) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    crate::wire::write_le(len as u64, &mut bytes);
+    bytes
+}
+
 /// The MAC key. Its [`Debug`](fmt::Debug) output never shows the bytes.
 pub struct MacKey([u8; 32]);
 
@@ -61,7 +68,7 @@ impl Mac {
         hasher.update(&key.encode());
         for section in sections {
             // usize is at most 64 bits on every supported target.
-            hasher.update(&(section.len() as u64).to_le_bytes());
+            hasher.update(&length_prefix(section.len()));
             hasher.update(section);
         }
         Self(*hasher.finalize().as_bytes())
@@ -115,8 +122,13 @@ mod tests {
         let mut input = std::vec::Vec::new();
         input.extend_from_slice(DOMAIN);
         input.extend_from_slice(&key.encode());
-        for section in [&b"text"[..], b"", b"meta", b""] {
-            input.extend_from_slice(&(section.len() as u64).to_le_bytes());
+        for (section, length) in [
+            (&b"text"[..], [0x04, 0, 0, 0, 0, 0, 0, 0]),
+            (&b""[..], [0; 8]),
+            (&b"meta"[..], [0x04, 0, 0, 0, 0, 0, 0, 0]),
+            (&b""[..], [0; 8]),
+        ] {
+            input.extend_from_slice(&length);
             input.extend_from_slice(section);
         }
         let expected = blake3::keyed_hash(&secret, &input);
@@ -126,5 +138,15 @@ mod tests {
             [b"text", b"", b"meta", b""],
         );
         assert_eq!(mac.as_bytes(), expected.as_bytes());
+    }
+
+    #[test]
+    fn section_lengths_are_little_endian_u64() {
+        assert_eq!(length_prefix(0), [0; 8]);
+        assert_eq!(length_prefix(4), [0x04, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            length_prefix(0x0102_0304_0506_0708),
+            [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
     }
 }

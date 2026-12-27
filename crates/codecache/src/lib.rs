@@ -59,6 +59,8 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod wire;
+
 pub mod entry;
 pub mod key;
 pub mod mac;

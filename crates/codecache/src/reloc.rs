@@ -18,7 +18,10 @@
 //! Records are sorted by offset and do not overlap, and each lies inside the text, so one
 //! list has one encoding and applying it never writes outside the text.
 
-use crate::{array, put};
+use core::mem::{offset_of, size_of};
+
+use crate::array;
+use crate::wire::{read_le, record, write_le};
 
 /// Why a relocation list is refused or cannot be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -138,19 +141,44 @@ pub struct Reloc {
     pub addend: i32,
 }
 
+// The addend is stored as its two's-complement `u32` bit pattern.
+record!(
+    /// One 16-byte relocation record.
+    RelocRecord,
+    RelocRecordWire,
+    Reloc::SIZE,
+    {
+        offset: u32,
+        kind: u8,
+        reserved: [u8; 3],
+        target: u32,
+        addend: u32,
+    }
+);
+
+const _: () = {
+    assert!(size_of::<RelocRecordWire>() == Reloc::SIZE);
+    assert!(offset_of!(RelocRecordWire, offset) == 0);
+    assert!(offset_of!(RelocRecordWire, kind) == 4);
+    assert!(offset_of!(RelocRecordWire, reserved) == 5);
+    assert!(offset_of!(RelocRecordWire, target) == 8);
+    assert!(offset_of!(RelocRecordWire, addend) == 12);
+};
+
 impl Reloc {
     /// The encoded size.
     pub const SIZE: usize = 16;
 
     /// The encoding (see the module documentation).
     pub fn encode(&self) -> [u8; Self::SIZE] {
-        let mut out = [0; Self::SIZE];
-        let at = &mut 0;
-        put(&mut out, at, &self.offset.to_le_bytes());
-        put(&mut out, at, &[self.kind.to_u8(), 0, 0, 0]);
-        put(&mut out, at, &self.target.to_le_bytes());
-        put(&mut out, at, &self.addend.to_le_bytes());
-        out
+        RelocRecord {
+            offset: self.offset,
+            kind: self.kind.to_u8(),
+            reserved: [0; 3],
+            target: self.target,
+            addend: self.addend.cast_unsigned(),
+        }
+        .bytes()
     }
 
     /// Decodes one record.
@@ -160,14 +188,15 @@ impl Reloc {
     /// [`RelocError::Kind`] for an unknown kind and [`RelocError::Padding`] for non-zero
     /// padding.
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, RelocError> {
-        if bytes[5..8] != [0; 3] {
+        let record = RelocRecord::read(bytes).expect("a 16-byte record holds its fields");
+        if record.reserved != [0; 3] {
             return Err(RelocError::Padding);
         }
         Ok(Self {
-            offset: u32::from_le_bytes(array(bytes, 0)),
-            kind: RelocKind::from_u8(bytes[4])?,
-            target: u32::from_le_bytes(array(bytes, 8)),
-            addend: i32::from_le_bytes(array(bytes, 12)),
+            offset: record.offset,
+            kind: RelocKind::from_u8(record.kind)?,
+            target: record.target,
+            addend: record.addend.cast_signed(),
         })
     }
 
@@ -185,10 +214,10 @@ impl Reloc {
         let place = text_base.wrapping_add(u64::from(offset));
         let distance = value.wrapping_sub(place) as i64;
         match self.kind {
-            RelocKind::Abs8 => text[span].copy_from_slice(&value.to_le_bytes()),
+            RelocKind::Abs8 => write_le(value, &mut text[span]),
             RelocKind::X86PcRel4 => {
                 let distance = i32::try_from(distance).map_err(|_| RelocError::Range { offset })?;
-                text[span].copy_from_slice(&distance.to_le_bytes());
+                write_le(distance.cast_unsigned(), &mut text[span]);
             }
             RelocKind::Aarch64Call26 => {
                 if distance % 4 != 0 {
@@ -198,9 +227,10 @@ impl Reloc {
                 if !(-(1 << 25)..(1 << 25)).contains(&words) {
                     return Err(RelocError::Range { offset });
                 }
-                let insn = u32::from_le_bytes(array(text, span.start));
+                let insn = read_le::<u32>(&text[span.start..])
+                    .expect("the relocation span lies inside the text");
                 let insn = (insn & 0xfc00_0000) | (words as u32 & 0x03ff_ffff);
-                text[span].copy_from_slice(&insn.to_le_bytes());
+                write_le(insn, &mut text[span]);
             }
         }
         Ok(())
@@ -318,12 +348,18 @@ mod tests {
     #[test]
     fn records_have_a_fixed_encoding() {
         let record = reloc(0x10, RelocKind::X86PcRel4, 3, -4);
-        assert_eq!(
-            record.encode(),
-            [
-                0x10, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff
-            ]
-        );
+        let fixture = [
+            0x10, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff,
+        ];
+        let wire = RelocRecord {
+            offset: 0x10,
+            kind: 2,
+            reserved: [0; 3],
+            target: 3,
+            addend: (-4i32).cast_unsigned(),
+        };
+        assert_eq!(wire.bytes(), fixture);
+        assert_eq!(record.encode(), fixture);
         assert_eq!(Reloc::decode(&record.encode()), Ok(record));
         let mut padded = record.encode();
         padded[6] = 1;
@@ -380,7 +416,7 @@ mod tests {
         let relocs = Relocations::parse(&bytes, 16).unwrap();
         let mut text = [0; 16];
         // A BL with a stale immediate: the opcode bits must survive.
-        text[12..].copy_from_slice(&0x97ff_ffffu32.to_le_bytes());
+        text[12..].copy_from_slice(&[0xff, 0xff, 0xff, 0x97]);
         let resolve = |target| {
             [Some(0x1000), Some(0x2000_0000)]
                 .get(target as usize)
@@ -389,11 +425,11 @@ mod tests {
         relocs
             .apply(&mut text, 0x2000_0000 - 0x100, resolve)
             .unwrap();
-        assert_eq!(&text[..8], &0x1008u64.to_le_bytes());
+        assert_eq!(&text[..8], &[0x08, 0x10, 0, 0, 0, 0, 0, 0]);
         // 0x2000_0000 - 4 - (base + 8) = 0xf4.
-        assert_eq!(&text[8..12], &0xf4i32.to_le_bytes());
+        assert_eq!(&text[8..12], &[0xf4, 0, 0, 0]);
         // (0x2000_0000 - (base + 12)) / 4 = 0x3d.
-        assert_eq!(&text[12..], &(0x9400_0000u32 | 0x3d).to_le_bytes());
+        assert_eq!(&text[12..], &[0x3d, 0, 0, 0x94]);
 
         assert_eq!(
             relocs.apply(&mut text, 0, |_| None),

@@ -21,11 +21,13 @@
 //! kernel [`seal`]s it, and before mapping code it copies the entry into its own memory,
 //! parses it and calls [`Entry::verify`].
 
+use core::mem::offset_of;
 use core::ops::Range;
 
 use crate::key::{CacheKey, KeyError};
 use crate::mac::{Mac, MacKey};
 use crate::reloc::{Reloc, RelocError, Relocations};
+use crate::wire::record;
 use crate::{array, put};
 
 /// The magic bytes.
@@ -43,6 +45,38 @@ pub const ALIGN: usize = 16;
 const KEY_AT: usize = 8;
 const MAC_AT: usize = KEY_AT + CacheKey::SIZE;
 const TABLE_AT: usize = MAC_AT + Mac::SIZE;
+
+record!(
+    /// The fixed 184-byte entry header.
+    EntryHeader,
+    EntryHeaderWire,
+    HEADER_SIZE,
+    {
+        magic: [u8; 4],
+        version: u16,
+        flags: u16,
+        key: [u8; CacheKey::SIZE],
+        mac: [u8; Mac::SIZE],
+        text_offset: u32,
+        text_len: u32,
+        rodata_offset: u32,
+        rodata_len: u32,
+        metadata_offset: u32,
+        metadata_len: u32,
+        relocations_offset: u32,
+        relocations_len: u32,
+    }
+);
+
+const _: () = {
+    assert!(offset_of!(EntryHeaderWire, magic) == 0);
+    assert!(offset_of!(EntryHeaderWire, version) == 4);
+    assert!(offset_of!(EntryHeaderWire, flags) == 6);
+    assert!(offset_of!(EntryHeaderWire, key) == KEY_AT);
+    assert!(offset_of!(EntryHeaderWire, mac) == MAC_AT);
+    assert!(offset_of!(EntryHeaderWire, text_offset) == TABLE_AT);
+    assert!(offset_of!(EntryHeaderWire, relocations_len) + 4 == HEADER_SIZE);
+};
 
 /// One of an entry's sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,20 +192,35 @@ impl<'a> Entry<'a> {
         if bytes.len() < HEADER_SIZE {
             return Err(EntryError::Truncated);
         }
-        if bytes[..4] != MAGIC {
+        let Some(header) = EntryHeader::read(bytes) else {
+            return Err(EntryError::Truncated);
+        };
+        if header.magic != MAGIC {
             return Err(EntryError::Magic);
         }
-        let half = |at: usize| u16::from_le_bytes(array(bytes, at));
-        let word = |at: usize| u32::from_le_bytes(array(bytes, at)) as usize;
-        if half(4) != VERSION {
-            return Err(EntryError::Version { found: half(4) });
+        if header.version != VERSION {
+            return Err(EntryError::Version {
+                found: header.version,
+            });
         }
-        if half(6) != 0 {
-            return Err(EntryError::Flags { found: half(6) });
+        if header.flags != 0 {
+            return Err(EntryError::Flags {
+                found: header.flags,
+            });
         }
-        let key = CacheKey::decode(&array(bytes, KEY_AT))?;
-        let table: [(usize, usize); 4] =
-            core::array::from_fn(|i| (word(TABLE_AT + 8 * i), word(TABLE_AT + 8 * i + 4)));
+        let key = CacheKey::decode(&header.key)?;
+        let table = [
+            (header.text_offset as usize, header.text_len as usize),
+            (header.rodata_offset as usize, header.rodata_len as usize),
+            (
+                header.metadata_offset as usize,
+                header.metadata_len as usize,
+            ),
+            (
+                header.relocations_offset as usize,
+                header.relocations_len as usize,
+            ),
+        ];
         let lens = table.map(|(_, len)| len);
         let (starts, end) = layout(lens)?;
         for (section, ((found, _), start)) in
@@ -359,17 +408,23 @@ impl<'a> EntryBuilder<'a> {
             .get_mut(..end)
             .ok_or(EntryError::BufferSize { needed: end })?;
         out.fill(0);
-        let at = &mut 0;
-        put(out, at, &MAGIC);
-        put(out, at, &VERSION.to_le_bytes());
-        put(out, at, &[0; 2]);
-        put(out, at, &self.key.encode());
-        *at += Mac::SIZE;
-        for (start, len) in starts.into_iter().zip(lens) {
-            // layout() checked that every end fits in u32.
-            put(out, at, &(start as u32).to_le_bytes());
-            put(out, at, &(len as u32).to_le_bytes());
-        }
+        let header = EntryHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            key: self.key.encode(),
+            mac: [0; Mac::SIZE],
+            // layout() checked that every start and end fits in u32.
+            text_offset: starts[0] as u32,
+            text_len: lens[0] as u32,
+            rodata_offset: starts[1] as u32,
+            rodata_len: lens[1] as u32,
+            metadata_offset: starts[2] as u32,
+            metadata_len: lens[2] as u32,
+            relocations_offset: starts[3] as u32,
+            relocations_len: lens[3] as u32,
+        };
+        out[..HEADER_SIZE].copy_from_slice(&header.bytes());
         for (section, start) in self.sections.iter().zip(starts) {
             put(out, &mut { start }, section);
         }
@@ -425,11 +480,18 @@ mod tests {
         // relocations at 240 (16): 256 bytes.
         assert_eq!(bytes.len(), 256);
         assert_eq!(&bytes[..8], b"FXCC\x01\0\0\0");
-        let table: Vec<u32> = bytes[TABLE_AT..HEADER_SIZE]
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        assert_eq!(table, [192, 6, 208, 2, 224, 4, 240, 16]);
+        let header = EntryHeader::read(&bytes).expect("the sample starts with a header");
+        assert_eq!(header.magic, MAGIC);
+        assert_eq!((header.version, header.flags), (VERSION, 0));
+        assert_eq!(
+            [
+                (header.text_offset, header.text_len),
+                (header.rodata_offset, header.rodata_len),
+                (header.metadata_offset, header.metadata_len),
+                (header.relocations_offset, header.relocations_len),
+            ],
+            [(192, 6), (208, 2), (224, 4), (240, 16)]
+        );
         let entry = Entry::parse(&bytes).unwrap();
         assert_eq!(entry.text(), &[0xe8, 0, 0, 0, 0, 0xc3]);
         assert_eq!(entry.rodata(), b"ro");
@@ -440,6 +502,43 @@ mod tests {
             entry.verify(&MacKey::from_bytes([8; 32])),
             Err(EntryError::BadMac)
         );
+    }
+
+    #[test]
+    fn entry_header_has_exact_little_endian_bytes() {
+        let header = EntryHeader {
+            magic: MAGIC,
+            version: 0x0102,
+            flags: 0x0304,
+            key: [0x55; CacheKey::SIZE],
+            mac: [0x66; Mac::SIZE],
+            text_offset: 0x1122_3344,
+            text_len: 0x5566_7788,
+            rodata_offset: 0x99aa_bbcc,
+            rodata_len: 0xddee_ff00,
+            metadata_offset: 0x0102_0304,
+            metadata_len: 0x0506_0708,
+            relocations_offset: 0x090a_0b0c,
+            relocations_len: 0x0d0e_0f10,
+        };
+        let fixture = [
+            0x46, 0x58, 0x43, 0x43, 0x02, 0x01, 0x04, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x44, 0x33,
+            0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0xcc, 0xbb, 0xaa, 0x99, 0x00, 0xff, 0xee, 0xdd,
+            0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0c, 0x0b, 0x0a, 0x09, 0x10, 0x0f,
+            0x0e, 0x0d,
+        ];
+        assert_eq!(header.bytes(), fixture);
+        assert_eq!(EntryHeader::read(&fixture), Some(header));
     }
 
     #[test]
