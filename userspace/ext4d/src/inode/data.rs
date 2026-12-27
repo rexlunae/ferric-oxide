@@ -2,7 +2,9 @@
 //! Unmodified fields stay opaque so rewriting the size preserves every other byte,
 //! including the creator-specific fields and any extra inode bytes after this prefix.
 
-use simple_endian::{Endianize, read_native, write_native};
+use simple_endian::Endianize;
+
+use crate::wire::{read_field, write_field};
 
 #[derive(Endianize)]
 #[endian(le)]
@@ -17,10 +19,37 @@ pub(crate) struct Data {
     after_size: [u8; 16],
 }
 
+/// An inode shorter than the 128-byte original prefix.
+fn short() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "an inode prefix is 128 bytes",
+    )
+}
+
 impl Data {
     /// Decode the inode's original prefix, leaving its extra fields untouched.
     pub(crate) fn read(inode: &[u8]) -> std::io::Result<Self> {
-        read_native::<_, DataWire, Self>(&mut &*inode)
+        if inode.len() < core::mem::size_of::<DataWire>() {
+            return Err(short());
+        }
+        let wire = DataWire {
+            before_size: read_field(inode, core::mem::offset_of!(DataWire, before_size))
+                .expect("the length was checked and every field fits the prefix"),
+            size_lo: read_field(inode, core::mem::offset_of!(DataWire, size_lo))
+                .expect("the length was checked and every field fits the prefix"),
+            before_flags: read_field(inode, core::mem::offset_of!(DataWire, before_flags))
+                .expect("the length was checked and every field fits the prefix"),
+            flags: read_field(inode, core::mem::offset_of!(DataWire, flags))
+                .expect("the length was checked and every field fits the prefix"),
+            before_size_high: read_field(inode, core::mem::offset_of!(DataWire, before_size_high))
+                .expect("the length was checked and every field fits the prefix"),
+            size_high: read_field(inode, core::mem::offset_of!(DataWire, size_high))
+                .expect("the length was checked and every field fits the prefix"),
+            after_size: read_field(inode, core::mem::offset_of!(DataWire, after_size))
+                .expect("the length was checked and every field fits the prefix"),
+        };
+        Ok(wire.into())
     }
 
     /// The size of a regular file, from both halves of `i_size`.
@@ -30,15 +59,34 @@ impl Data {
 
     /// Store both halves of a regular file's size and preserve every other field.
     pub(crate) fn put_size(mut self, inode: &mut [u8], size: u64) -> std::io::Result<()> {
+        if inode.len() < core::mem::size_of::<DataWire>() {
+            return Err(short());
+        }
         self.size_lo = size as u32;
         self.size_high = (size >> 32) as u32;
-        write_native::<_, DataWire, Self>(&mut &mut *inode, self)
+        let wire: DataWire = self.into();
+        write_field(
+            inode,
+            core::mem::offset_of!(DataWire, size_lo),
+            &wire.size_lo,
+        );
+        write_field(
+            inode,
+            core::mem::offset_of!(DataWire, size_high),
+            &wire.size_high,
+        );
+        Ok(())
     }
 
     /// Store `flags` in `i_flags` and preserve every other field.
     pub(crate) fn put_flags(mut self, inode: &mut [u8], flags: u32) -> std::io::Result<()> {
+        if inode.len() < core::mem::size_of::<DataWire>() {
+            return Err(short());
+        }
         self.flags = flags;
-        write_native::<_, DataWire, Self>(&mut &mut *inode, self)
+        let wire: DataWire = self.into();
+        write_field(inode, core::mem::offset_of!(DataWire, flags), &wire.flags);
+        Ok(())
     }
 }
 

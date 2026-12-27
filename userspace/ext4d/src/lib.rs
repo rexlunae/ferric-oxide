@@ -68,6 +68,7 @@ pub mod lookup;
 #[cfg(target_os = "redox")]
 pub mod scheme;
 pub mod superblock;
+pub(crate) mod wire;
 #[cfg(feature = "write")]
 pub mod write;
 

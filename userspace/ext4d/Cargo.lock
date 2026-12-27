@@ -104,6 +104,7 @@ name = "ferric-jbd2"
 version = "0.1.0"
 dependencies = [
  "crc",
+ "simple_endian",
  "thiserror",
 ]
 

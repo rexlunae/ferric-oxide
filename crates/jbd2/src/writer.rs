@@ -51,15 +51,11 @@ use thiserror::Error;
 
 use crate::checksum::crc32c_without;
 use crate::log::{
-    self, COMMIT, COMMIT_CHECKSUM_AT, DESCRIPTOR, FLAG_LAST_TAG, FLAG_SAME_UUID, TAGS_AT, Tag,
-    UUID_LEN, put32,
+    self, BlockHeader, COMMIT, COMMIT_CHECKSUM_AT, CommitBlock, DESCRIPTOR, FLAG_LAST_TAG,
+    FLAG_SAME_UUID, TAGS_AT, Tag, UUID_LEN,
 };
+use crate::wire::{read_u32, write_u32};
 use crate::{ChecksumKind, JournalRead, MAGIC, Superblock, SuperblockError};
-
-/// Where a commit block keeps `h_commit_sec`.
-const COMMIT_SEC_AT: usize = 0x30;
-/// Where a commit block keeps `h_commit_nsec`.
-const COMMIT_NSEC_AT: usize = 0x38;
 
 /// Writes blocks of a journal and of the file system it protects.
 ///
@@ -299,6 +295,7 @@ impl Committed {
 /// ```
 /// use core::convert::Infallible;
 /// use ferric_jbd2::{CommitTime, JournalRead, JournalWrite, Recovery, Superblock, Writer};
+/// use simple_endian::{BigEndian, FromSlice};
 ///
 /// /// A 64-block journal of 1 KiB blocks and a 64-block file system, in memory.
 /// struct Memory {
@@ -336,7 +333,11 @@ impl Committed {
 /// // sequence 1, start 0.
 /// let mut journal = vec![0u8; 64 * 1024];
 /// for (at, value) in [(0, 0xc03b_3998u32), (4, 4), (12, 1024), (16, 64), (20, 1), (24, 1)] {
-///     journal[at..at + 4].copy_from_slice(&value.to_be_bytes());
+///     let mut bytes = Vec::new();
+///     BigEndian::<u32>::from(value)
+///         .write_to_extend(&mut bytes)
+///         .expect("a big-endian u32");
+///     journal[at..at + 4].copy_from_slice(&bytes);
 /// }
 /// let mut memory = Memory { journal, home: vec![0; 64 * 1024] };
 /// let mut writer = Writer::new(&memory.journal[..1024])?;
@@ -577,7 +578,7 @@ impl Writer {
         let mut tag_at = TAGS_AT;
         for (i, &(target, data)) in run.iter().enumerate() {
             let mut copy = data.to_vec();
-            let escaped = copy[..4] == MAGIC.to_be_bytes();
+            let escaped = read_u32(&copy[..4]) == Some(MAGIC);
             if escaped {
                 copy[..4].fill(0);
             }
@@ -606,7 +607,7 @@ impl Writer {
         if self.sb.checksum().is_crc32c() {
             let tail = descriptor.len() - 4;
             let crc = crc32c_without(&[self.sb.uuid()], &descriptor, tail);
-            put32(&mut descriptor, tail, crc);
+            write_u32(&mut descriptor[tail..], crc);
         }
         write(journal, at, &descriptor)?;
         for copy in copies {
@@ -618,12 +619,24 @@ impl Writer {
 
     /// A commit block for transaction `sequence`.
     fn commit_block(&self, sequence: u32, time: CommitTime) -> Vec<u8> {
-        let mut block = self.header(COMMIT, sequence);
-        block[COMMIT_SEC_AT..COMMIT_SEC_AT + 8].copy_from_slice(&time.seconds.to_be_bytes());
-        put32(&mut block, COMMIT_NSEC_AT, time.nanoseconds);
+        let mut block = vec![0; self.sb.block_size() as usize];
+        let mut record = CommitBlock {
+            magic: MAGIC,
+            block_type: COMMIT,
+            sequence,
+            checksum_type: 0,
+            checksum_size: 0,
+            padding: [0; 2],
+            checksum: [0; 8],
+            commit_sec: time.seconds,
+            commit_nsec: time.nanoseconds,
+            reserved: [0; 4],
+        };
+        block[..CommitBlock::LEN].copy_from_slice(&record.bytes());
         if self.sb.checksum().is_crc32c() {
             let crc = crc32c_without(&[self.sb.uuid()], &block, COMMIT_CHECKSUM_AT);
-            put32(&mut block, COMMIT_CHECKSUM_AT, crc);
+            record.checksum[0] = crc;
+            block[..CommitBlock::LEN].copy_from_slice(&record.bytes());
         }
         block
     }
@@ -631,9 +644,12 @@ impl Writer {
     /// A zeroed journal block with the block header.
     fn header(&self, kind: u32, sequence: u32) -> Vec<u8> {
         let mut block = vec![0; self.sb.block_size() as usize];
-        put32(&mut block, 0, MAGIC);
-        put32(&mut block, 4, kind);
-        put32(&mut block, 8, sequence);
+        let header = BlockHeader {
+            magic: MAGIC,
+            block_type: kind,
+            sequence,
+        };
+        block[..BlockHeader::LEN].copy_from_slice(&header.bytes());
         block
     }
 

@@ -17,7 +17,7 @@ use ext4d::device::Window;
 use ext4d::fs::{Fs, OpenMode};
 use ext4d::journal::{self, JournalError, Outcome};
 use ext4d::write::{self, Times, Timestamp, WriteError};
-use simple_endian::{LittleEndian, read_native, write_native};
+use simple_endian::{FromSlice, LittleEndian};
 
 /// The clean volumes with a journal and `hello.txt`.
 const NAMES: [&str; 5] = [
@@ -156,22 +156,31 @@ fn keeps_the_times_it_is_not_given() {
     assert_eq!(times_of(after, "hello.txt"), (accessed, (0x7000_0001, 5)));
 }
 
+/// Writes `value` little-endian at the start of `out`.
+fn put_le32(out: &mut [u8], value: u32) {
+    let mut encoded = Vec::with_capacity(4);
+    LittleEndian::from(value)
+        .write_to_extend(&mut encoded)
+        .expect("a little-endian u32");
+    out[..4].copy_from_slice(&encoded);
+}
+
 /// `journal-v3` as `tune2fs -O metadata_csum_seed -U` would leave it: the old UUID's
 /// checksum seed kept in `s_checksum_seed`, and a new UUID that no checksum uses.
 fn with_checksum_seed(mut image: Vec<u8>) -> Vec<u8> {
     let sb = &mut image[1024..2048];
-    let incompat: u32 = read_native::<_, LittleEndian<u32>, _>(&mut &sb[0x60..])
-        .expect("the fixture's incompat flags");
+    let incompat: u32 = LittleEndian::<u32>::read_from_slice(&sb[0x60..0x64])
+        .expect("the fixture's incompat flags")
+        .to_native();
     let seed = if incompat & 0x2000 != 0 {
-        read_native::<_, LittleEndian<u32>, u32>(&mut &sb[0x270..])
+        LittleEndian::<u32>::read_from_slice(&sb[0x270..0x274])
             .expect("the fixture's existing checksum seed")
+            .to_native()
     } else {
         ferric_jbd2::crc32c(&[&sb[0x68..0x78]])
     };
-    write_native::<_, LittleEndian<u32>, _>(&mut &mut sb[0x270..], seed)
-        .expect("the fixture's checksum seed fits");
-    write_native::<_, LittleEndian<u32>, _>(&mut &mut sb[0x60..], incompat | 0x2000)
-        .expect("the fixture's incompat flags fit");
+    put_le32(&mut sb[0x270..], seed);
+    put_le32(&mut sb[0x60..], incompat | 0x2000);
     sb[0x68..0x78].fill(0x42);
     reseal(&mut image);
     image
