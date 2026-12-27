@@ -14,9 +14,10 @@ use syscall::schemev2::NewFdFlags;
 use syscall::Error;
 
 use super::scheme::{MsgFlags, UdsScheme};
+use super::wire::{SocketToken, SockoptValue};
 use super::{
-    path_buf_to_str, read_msghdr_info, read_num, AncillaryData, Credential, DataPacket, MsgWriter,
-    MIN_RECV_MSG_LEN,
+    path_buf_to_str, read_i32_word, read_msghdr_info, read_token_word, AncillaryData, Credential,
+    DataPacket, MsgWriter, MIN_RECV_MSG_LEN,
 };
 
 pub type UdsStreamScheme<'sock> = UdsScheme<'sock, Socket>;
@@ -529,7 +530,7 @@ impl super::scheme::Socket for Socket {
     }
 
     fn handle_connect(scheme: &mut UdsScheme<Self>, id: usize, token_buf: &[u8]) -> Result<usize> {
-        let token = read_num::<u64>(token_buf)?;
+        let token = read_token_word(token_buf)?;
         let (listener_id, connecting_res) = {
             let listener_rc = scheme
                 .socket_tokens
@@ -595,7 +596,7 @@ impl super::scheme::Socket for Socket {
 
         match option {
             libc::SO_PASSCRED => {
-                let value = read_num::<i32>(value_slice)?;
+                let value = read_i32_word(value_slice)?;
                 if value != 0 {
                     socket.options.insert(libc::SO_PASSCRED);
                 } else {
@@ -639,7 +640,7 @@ impl super::scheme::Socket for Socket {
             Ok(value.len())
         };
         match option {
-            libc::SO_DOMAIN => write_value(&AF_UNIX.to_le_bytes()),
+            libc::SO_DOMAIN => write_value(&SockoptValue::new(AF_UNIX).to_bytes()),
             libc::SO_PEERCRED => {
                 let (_, remote_rc) = Socket::get_connected_peer(scheme, id)?;
                 let remote = remote_rc.borrow();
@@ -653,7 +654,7 @@ impl super::scheme::Socket for Socket {
             libc::SO_SNDBUF => {
                 //TODO: default value on Linux, should we use something else?
                 let value: libc::c_int = 212992;
-                write_value(&value.to_le_bytes())
+                write_value(&SockoptValue::new(value).to_bytes())
             }
             _ => {
                 eprintln!(
@@ -759,7 +760,7 @@ impl super::scheme::Socket for Socket {
         let Some(token) = socket_rc.borrow().issued_token else {
             return Err(Error::new(EINVAL));
         };
-        let token_bytes = token.to_le_bytes();
+        let token_bytes = SocketToken::new(token).to_bytes();
         let token_bytes_len = token_bytes.len();
         if payload.len() < token_bytes_len {
             eprintln!(

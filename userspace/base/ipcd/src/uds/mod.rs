@@ -1,6 +1,4 @@
 use std::cmp;
-use std::convert::TryInto;
-use std::fmt::Debug;
 
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -10,19 +8,18 @@ use syscall::Error;
 pub mod dgram;
 mod scheme;
 pub mod stream;
+mod wire;
+
+use self::wire::{
+    CmsgHeader, Credentials, MsghdrHeader, SocketToken, SockoptValue, UsizeWord, CMSG_HEADER_BYTES,
+    I32_WIRE_BYTES, MSGHDR_HEADER_BYTES, SOCKET_TOKEN_BYTES, USIZE_WIRE_BYTES,
+};
 
 // TODO: Remove this when Rust libc crate is updated to include SCM_CREDENTIALS
 const SCM_CREDENTIALS: i32 = 2;
 
 const MAX_DGRAM_MSG_LEN: usize = 65536;
-const MIN_RECV_MSG_LEN: usize = size_of::<usize>() * 2; // name_len, payload_len,
-const CMSG_HEADER_LEN_IN_STREAM: usize = CMSG_LEVEL_SIZE + CMSG_TYPE_SIZE + CMSG_DATA_LEN_SIZE;
-const CMSG_LEVEL_SIZE: usize = size_of::<i32>();
-const CMSG_TYPE_SIZE: usize = size_of::<i32>();
-const CMSG_DATA_LEN_SIZE: usize = size_of::<usize>();
-const PID_SIZE: usize = size_of::<i32>();
-const UID_SIZE: usize = size_of::<i32>();
-const GID_SIZE: usize = size_of::<i32>();
+const MIN_RECV_MSG_LEN: usize = USIZE_WIRE_BYTES * 2; // name_len, payload_len,
 
 // The man7 pages say that the default is doubled and equal to 2048,
 // but the Linux kernel defines it this way plus alignments.
@@ -68,35 +65,6 @@ impl AncillaryData {
     }
 }
 
-struct AncillaryDataHeader {
-    level: i32,
-    c_type: i32,
-    data_len: usize,
-}
-impl AncillaryDataHeader {
-    fn from_stream(stream: &[u8]) -> Result<Option<Self>> {
-        let mut cursor = 0;
-        if cursor + CMSG_HEADER_LEN_IN_STREAM > stream.len() {
-            return Ok(None);
-        }
-
-        // cmsg entry format: [level(i32)][type(i32)][data_len(usize)][data]
-        let cmsg_level = read_num::<i32>(&stream[cursor..])?;
-        cursor += size_of::<i32>();
-
-        let cmsg_type = read_num::<i32>(&stream[cursor..])?;
-        cursor += size_of::<i32>();
-
-        let cmsg_data_len = read_num::<usize>(&stream[cursor..])?;
-
-        Ok(Some(Self {
-            level: cmsg_level,
-            c_type: cmsg_type,
-            data_len: cmsg_data_len,
-        }))
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct DataPacket {
     payload: Vec<u8>,
@@ -122,8 +90,8 @@ impl DataPacket {
 
     fn from_stream(stream: &[u8], name: Option<String>, cred: Credential) -> Result<Self> {
         let mut cursor: usize = 0;
-        let payload_len = read_num::<usize>(&stream[cursor..])?;
-        cursor += size_of::<usize>();
+        let payload_len = read_usize_word(&stream[cursor..])?;
+        cursor += USIZE_WIRE_BYTES;
         let payload = stream
             .get(cursor..cursor + payload_len)
             .ok_or_else(|| {
@@ -135,94 +103,77 @@ impl DataPacket {
         // Create a new message with the payload and credentials
         let mut message = Self::new(payload.to_vec(), AncillaryData::new(cred, name));
 
-        while let Some(cmsg_header) = AncillaryDataHeader::from_stream(&stream[cursor..])? {
-            cursor += CMSG_HEADER_LEN_IN_STREAM;
+        while let Some(cmsg_header) = CmsgHeader::read(&stream[cursor..]) {
+            cursor += CMSG_HEADER_BYTES;
+            let data_len = cmsg_header.data_len();
             let data_stream = stream
-                .get(cursor..cursor + cmsg_header.data_len)
+                .get(cursor..cursor + data_len)
                 .ok_or_else(|| {
-                    eprintln!("Message::from_stream: Stream too short for ancillary data. Expected len {}, actual remaining len {}", cmsg_header.data_len, stream.len() - cursor);
+                    eprintln!("Message::from_stream: Stream too short for ancillary data. Expected len {}, actual remaining len {}", data_len, stream.len() - cursor);
                     Error::new(EINVAL)
                 })?;
 
-            match (cmsg_header.level, cmsg_header.c_type) {
+            match (cmsg_header.level(), cmsg_header.c_type()) {
                 (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
                     // Handle file descriptor passing
-                    let num_fds = read_num::<usize>(data_stream)?;
+                    let num_fds = read_usize_word(data_stream)?;
                     message.ancillary_data.num_fds += num_fds;
                 }
                 (libc::SOL_SOCKET, SCM_CREDENTIALS) => {}
                 _ => {
                     eprintln!(
                         "Message::from_stream: Unsupported cmsg type received. level: {}, type: {}",
-                        cmsg_header.level, cmsg_header.c_type
+                        cmsg_header.level(),
+                        cmsg_header.c_type()
                     );
                     return Err(Error::new(EOPNOTSUPP));
                 }
             }
-            cursor += cmsg_header.data_len;
+            cursor += data_len;
         }
         Ok(message)
     }
 }
 
-trait NumFromBytes: Sized + Debug {
-    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self, Error>;
+fn read_usize_word(buffer: &[u8]) -> Result<usize, Error> {
+    UsizeWord::read(buffer)
+        .map(UsizeWord::value)
+        .ok_or_else(|| short_read_error(USIZE_WIRE_BYTES, buffer.len()))
 }
 
-macro_rules! num_from_bytes_impl {
-    ($($t:ty),*) => {
-        $(
-            impl NumFromBytes for $t {
-                fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self, Error> {
-                    let size = size_of::<Self>();
-                    let buffer_slice = buffer.get(..size).and_then(|s| s.try_into().ok());
-
-                    if let Some(slice) = buffer_slice {
-                        Ok(Self::from_le_bytes(slice))
-                    } else {
-                        eprintln!(
-                            "read_num: buffer is too short to read num of size {} (buffer len: {})",
-                            size, buffer.len()
-                        );
-                        Err(Error::new(EINVAL))
-                    }
-                }
-            }
-        )*
-    };
+fn read_i32_word(buffer: &[u8]) -> Result<i32, Error> {
+    SockoptValue::read(buffer)
+        .map(SockoptValue::value)
+        .ok_or_else(|| short_read_error(I32_WIRE_BYTES, buffer.len()))
 }
 
-num_from_bytes_impl!(i32, u32, u64, usize);
+fn read_token_word(buffer: &[u8]) -> Result<u64, Error> {
+    SocketToken::read(buffer)
+        .map(SocketToken::value)
+        .ok_or_else(|| short_read_error(SOCKET_TOKEN_BYTES, buffer.len()))
+}
 
-fn read_num<T>(buffer: &[u8]) -> Result<T, Error>
-where
-    T: NumFromBytes,
-{
-    T::from_le_bytes_slice(buffer)
+fn short_read_error(size: usize, len: usize) -> Error {
+    eprintln!(
+        "read_num: buffer is too short to read num of size {} (buffer len: {})",
+        size, len
+    );
+    Error::new(EINVAL)
 }
 
 fn read_msghdr_info(stream: &mut [u8]) -> Result<(usize, usize, usize)> {
-    if stream.len() < size_of::<usize>() * 3 {
+    if stream.len() < MSGHDR_HEADER_BYTES {
         eprintln!(
             "get_msghdr_info: stream buffer is too small to read headers. len: {}",
             stream.len()
         );
         return Err(Error::new(EINVAL));
     }
-    let mut cursor: usize = 0;
-    let prepared_name_len = read_num::<usize>(&stream[cursor..])?;
-    cursor += size_of::<usize>();
-    let prepared_whole_iov_size = read_num::<usize>(&stream[cursor..])?;
-    cursor += size_of::<usize>();
-    let prepared_msg_controllen = read_num::<usize>(&stream[cursor..])?;
-    cursor += size_of::<usize>();
+    let header = MsghdrHeader::read(stream)
+        .ok_or_else(|| short_read_error(MSGHDR_HEADER_BYTES, stream.len()))?;
     // Clear the stream buffer
-    stream[..cursor].fill(0u8);
-    Ok((
-        prepared_name_len,
-        prepared_whole_iov_size,
-        prepared_msg_controllen,
-    ))
+    stream[..MSGHDR_HEADER_BYTES].fill(0u8);
+    Ok((header.name_len, header.iov_size, header.controllen))
 }
 
 struct MsgWriter<'a> {
@@ -247,7 +198,7 @@ impl<'a> MsgWriter<'a> {
         name_buf_size: usize,
         name_write_fn: impl FnOnce(&String, &mut [u8]) -> Result<usize>,
     ) -> Result<()> {
-        if self.buffer.len() < self.written_len + size_of::<usize>() {
+        if self.buffer.len() < self.written_len + USIZE_WIRE_BYTES {
             eprintln!("MsgWriter::write_name: Buffer too small to write name length. written_len: {}, buffer_len: {}", self.written_len, self.buffer.len());
             self.written_len = self.buffer.len();
             return Ok(());
@@ -255,22 +206,22 @@ impl<'a> MsgWriter<'a> {
         if let Some(name) = name {
             let copy_len = cmp::min(
                 name_buf_size,
-                self.buffer.len() - self.written_len - size_of::<usize>(),
+                self.buffer.len() - self.written_len - USIZE_WIRE_BYTES,
             );
             if name_buf_size > 0 && copy_len < name.len() {
                 eprintln!("MsgWriter::write_name: Name will be truncated. Full length: {}, buffer available: {}", name.len(), copy_len);
             }
             let name_len = name_write_fn(
                 &name,
-                &mut self.buffer[self.written_len + size_of::<usize>()
-                    ..self.written_len + size_of::<usize>() + copy_len],
+                &mut self.buffer[self.written_len + USIZE_WIRE_BYTES
+                    ..self.written_len + USIZE_WIRE_BYTES + copy_len],
             )?;
-            self.buffer[self.written_len..self.written_len + size_of::<usize>()]
-                .copy_from_slice(&name_len.to_le_bytes());
-            self.written_len += size_of::<usize>() + name_len;
+            UsizeWord::new(name_len)
+                .write(&mut self.buffer[self.written_len..self.written_len + USIZE_WIRE_BYTES]);
+            self.written_len += USIZE_WIRE_BYTES + name_len;
             Ok(())
         } else {
-            self.written_len += size_of::<usize>();
+            self.written_len += USIZE_WIRE_BYTES;
             Ok(())
         }
     }
@@ -278,14 +229,14 @@ impl<'a> MsgWriter<'a> {
     fn write_payload(&mut self, payload: &[u8], full_len: usize, iov_size: usize) -> Result<usize> {
         let Some(payload_len_buffer) = self
             .buffer
-            .get_mut(self.written_len..self.written_len + size_of::<usize>())
+            .get_mut(self.written_len..self.written_len + USIZE_WIRE_BYTES)
         else {
             eprintln!("MsgWriter::write_payload: Buffer too small to write payload length. written_len: {}, buffer_len: {}", self.written_len, self.buffer.len());
             self.written_len = self.buffer.len();
             return Ok(0);
         };
-        payload_len_buffer.copy_from_slice(&full_len.to_le_bytes());
-        self.written_len += size_of::<usize>();
+        UsizeWord::new(full_len).write(payload_len_buffer);
+        self.written_len += USIZE_WIRE_BYTES;
 
         let copy_len = cmp::min(iov_size, full_len);
         if copy_len < full_len {
@@ -311,20 +262,15 @@ impl<'a> MsgWriter<'a> {
             eprintln!("CmsgWriter::write_cmsg: No remaining buffer space at all.");
             return false;
         };
-        if remaining_buf.len() < CMSG_HEADER_LEN_IN_STREAM {
-            eprintln!("CmsgWriter::write_cmsg: Not enough space for cmsg header. remaining: {}, needed: {}", remaining_buf.len(), CMSG_HEADER_LEN_IN_STREAM);
+        if remaining_buf.len() < CMSG_HEADER_BYTES {
+            eprintln!("CmsgWriter::write_cmsg: Not enough space for cmsg header. remaining: {}, needed: {}", remaining_buf.len(), CMSG_HEADER_BYTES);
             // Fill the remaining buffer with 1s to indicate Imcomplete CMSG header
             remaining_buf.fill(1);
             self.written_len += remaining_buf.len();
             return false;
         }
-        let mut cursor = 0;
-        remaining_buf[cursor..cursor + CMSG_LEVEL_SIZE].copy_from_slice(&level.to_le_bytes());
-        cursor += CMSG_LEVEL_SIZE;
-        remaining_buf[cursor..cursor + CMSG_TYPE_SIZE].copy_from_slice(&c_type.to_le_bytes());
-        cursor += CMSG_TYPE_SIZE;
-        remaining_buf[cursor..cursor + CMSG_DATA_LEN_SIZE].copy_from_slice(&data_len.to_le_bytes());
-        cursor += CMSG_DATA_LEN_SIZE;
+        CmsgHeader::new(level, c_type, data_len).write(remaining_buf);
+        let cursor = CMSG_HEADER_BYTES;
 
         if remaining_buf.len() < cursor + data_len {
             eprintln!(
@@ -344,7 +290,7 @@ impl<'a> MsgWriter<'a> {
     }
 
     fn write_rights(&mut self, num_fds: usize) -> bool {
-        let data = num_fds.to_le_bytes();
+        let data = UsizeWord::new(num_fds).to_bytes();
         if num_fds == 0 {
             return true;
         }
@@ -352,11 +298,7 @@ impl<'a> MsgWriter<'a> {
     }
 
     fn write_credentials(&mut self, credential: &Credential) -> bool {
-        let mut data = [0u8; PID_SIZE + UID_SIZE + GID_SIZE];
-        data[..PID_SIZE].copy_from_slice(&credential.pid.to_le_bytes());
-        data[PID_SIZE..PID_SIZE + UID_SIZE].copy_from_slice(&credential.uid.to_le_bytes());
-        data[PID_SIZE + UID_SIZE..PID_SIZE + UID_SIZE + GID_SIZE]
-            .copy_from_slice(&credential.gid.to_le_bytes());
+        let data = Credentials::new(credential.pid, credential.uid, credential.gid).to_bytes();
         self.write_cmsg(libc::SOL_SOCKET, SCM_CREDENTIALS, &data)
     }
 }

@@ -14,6 +14,7 @@ redox_event.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 rand = "0.10"
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 
 [lints]
 workspace = true

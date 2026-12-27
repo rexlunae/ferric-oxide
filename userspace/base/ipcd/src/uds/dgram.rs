@@ -15,9 +15,10 @@ use syscall::schemev2::NewFdFlags;
 use syscall::{Error, FobtainFdFlags};
 
 use super::scheme::{MsgFlags, UdsScheme};
+use super::wire::{SocketToken, SockoptValue, I32_WIRE_BYTES};
 use super::{
-    path_buf_to_str, read_msghdr_info, read_num, AncillaryData, Credential, DataPacket, MsgWriter,
-    MAX_DGRAM_MSG_LEN, SOCK_MIN_SNDBUF,
+    path_buf_to_str, read_i32_word, read_msghdr_info, read_token_word, AncillaryData, Credential,
+    DataPacket, MsgWriter, MAX_DGRAM_MSG_LEN, SOCK_MIN_SNDBUF,
 };
 
 pub type UdsDgramScheme<'sock> = UdsScheme<'sock, Socket>;
@@ -250,7 +251,7 @@ impl super::scheme::Socket for Socket {
     }
 
     fn handle_connect(scheme: &mut UdsScheme<Self>, id: usize, token_buf: &[u8]) -> Result<usize> {
-        let token = read_num::<u64>(token_buf)?;
+        let token = read_token_word(token_buf)?;
         {
             let target_rc = scheme
                 .socket_tokens
@@ -284,7 +285,7 @@ impl super::scheme::Socket for Socket {
 
         match option {
             SO_PASSCRED => {
-                let value = read_num::<i32>(value_slice)?;
+                let value = read_i32_word(value_slice)?;
                 if value != 0 {
                     socket.options.insert(SO_PASSCRED);
                 } else {
@@ -293,7 +294,7 @@ impl super::scheme::Socket for Socket {
                 Ok(value_slice.len())
             }
             libc::SO_SNDBUF => {
-                let value = read_num::<i32>(value_slice)?;
+                let value = read_i32_word(value_slice)?;
                 let value = value.try_into().unwrap_or(usize::MAX);
                 // TODO: Select min between the value and wmem_max when it's there.
                 let value = cmp::min(value, SOCK_MIN_SNDBUF);
@@ -319,7 +320,7 @@ impl super::scheme::Socket for Socket {
         match option {
             SO_DOMAIN => {
                 payload.fill(0);
-                if payload.len() < size_of::<i32>() {
+                if payload.len() < I32_WIRE_BYTES {
                     eprintln!(
                         "handle_getsockopt(id: {}): SO_DOMAIN payload buffer is too small. len: {}",
                         id,
@@ -327,13 +328,12 @@ impl super::scheme::Socket for Socket {
                     );
                     return Err(Error::new(ENOBUFS));
                 }
-                let domain = AF_UNIX.to_le_bytes();
-                payload[..domain.len()].copy_from_slice(&domain);
-                Ok(domain.len())
+                SockoptValue::new(AF_UNIX).write(payload);
+                Ok(I32_WIRE_BYTES)
             }
             libc::SO_SNDBUF => {
                 payload.fill(0);
-                if payload.len() < size_of::<i32>() {
+                if payload.len() < I32_WIRE_BYTES {
                     eprintln!(
                         "handle_getsockopt(id: {}): SO_SNDBUF payload buffer is too small. len: {}",
                         id,
@@ -351,8 +351,7 @@ impl super::scheme::Socket for Socket {
                     );
                     return i32::MAX;
                 });
-                let sndbuf = sndbuf.to_le_bytes();
-                payload[..sndbuf.len()].copy_from_slice(&sndbuf);
+                SockoptValue::new(sndbuf).write(payload);
                 Ok(0)
             }
             _ => {
@@ -437,7 +436,7 @@ impl super::scheme::Socket for Socket {
         let Some(token) = socket_rc.borrow().issued_token else {
             return Err(Error::new(EINVAL));
         };
-        let token_bytes = token.to_le_bytes();
+        let token_bytes = SocketToken::new(token).to_bytes();
         let token_bytes_len = token_bytes.len();
         if payload.len() < token_bytes_len {
             eprintln!(

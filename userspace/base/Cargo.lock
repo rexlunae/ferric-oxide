@@ -1343,6 +1343,7 @@ dependencies = [
  "redox_event",
  "redox_syscall 0.9.4",
  "scheme-utils",
+ "simple_endian",
 ]
 
 [[package]]
