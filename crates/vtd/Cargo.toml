@@ -7,6 +7,10 @@ description = "Intel VT-d: DMAR table parsing, register layouts and translation-
 
 [dependencies]
 ferric-iommu = { path = "../iommu" }
+# Shared across the kernel, host and standalone test builds, which build through path
+# dependencies outside the host workspace, so inheritance cannot be used here. Keep this
+# version aligned with workspace.dependencies.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 
 [features]
 default = ["alloc"]
