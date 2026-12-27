@@ -7,6 +7,7 @@ use raw_cpuid::CpuId;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use scheme_utils::{Blocking, FpathWriter, HandleMap};
+use simple_endian::LittleEndian;
 use syscall::data::Stat;
 use syscall::flag::{EventFlags, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_WRONLY};
 use syscall::schemev2::NewFdFlags;
@@ -25,6 +26,17 @@ use sha2::{Digest, Sha256};
 // Rand crate recommends at least 256 bits of entropy to seed the RNG
 const SEED_BYTES: usize = 32;
 
+/// Encodes one 64-bit hardware entropy word as little-endian bytes.
+fn entropy_word_bytes(word: u64) -> [u8; 8] {
+    LittleEndian::<u64>::from(word).to_bits().to_ne_bytes()
+}
+
+/// Decodes one 64-bit hardware entropy word from little-endian bytes.
+#[cfg(test)]
+fn entropy_word_from_bytes(bytes: [u8; 8]) -> u64 {
+    LittleEndian::<u64>::from_bits(u64::from_ne_bytes(bytes)).to_native()
+}
+
 /// Create a true random seed for the RNG if hardware support is present.
 /// On Intel x64 from rdrand instruction.
 /// On AArch64 from RNDRRS system register.
@@ -42,7 +54,7 @@ fn create_rdrand_seed() -> [u8; SEED_BYTES] {
                     asm!("rdrand rax", out("rax") rand);
                 }
 
-                rng[i * 8..(i * 8 + 8)].copy_from_slice(&rand.to_le_bytes());
+                rng[i * 8..(i * 8 + 8)].copy_from_slice(&entropy_word_bytes(rand));
             }
             have_seeded = true;
         }
@@ -69,7 +81,7 @@ fn create_rdrand_seed() -> [u8; SEED_BYTES] {
                     asm!("mrs {}, s3_3_c2_c4_1", out(reg) rand); // rndrrs
                 }
                 failure |= rand == 0;
-                rng[i * 8..(i * 8 + 8)].copy_from_slice(&rand.to_le_bytes());
+                rng[i * 8..(i * 8 + 8)].copy_from_slice(&entropy_word_bytes(rand));
             }
             have_seeded = !failure;
         }
@@ -307,4 +319,68 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
 
 fn main() {
     daemon::SchemeDaemon::new(daemon);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{offset_of, size_of};
+
+    use super::*;
+
+    #[repr(C)]
+    struct EntropyWordRecord {
+        bits: LittleEndian<u64>,
+    }
+
+    #[test]
+    fn entropy_word_layout_is_eight_bytes_at_offset_zero() {
+        assert_eq!(size_of::<LittleEndian<u64>>(), 8);
+        assert_eq!(size_of::<EntropyWordRecord>(), 8);
+        assert_eq!(offset_of!(EntropyWordRecord, bits), 0);
+        assert_eq!(size_of::<[LittleEndian<u64>; SEED_BYTES / 8]>(), SEED_BYTES);
+    }
+
+    #[test]
+    fn entropy_word_encodes_little_endian_bytes() {
+        assert_eq!(
+            entropy_word_bytes(0x0123_4567_89AB_CDEF),
+            [0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01]
+        );
+    }
+
+    #[test]
+    fn entropy_word_decodes_and_reencodes_little_endian_bytes() {
+        let fixture = [0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01];
+        let word = entropy_word_from_bytes(fixture);
+        assert_eq!(word, 0x0123_4567_89AB_CDEF);
+        assert_eq!(entropy_word_bytes(word), fixture);
+    }
+
+    #[test]
+    fn entropy_word_distinguishes_byte_order() {
+        let fixture = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+        assert_eq!(entropy_word_from_bytes(fixture), 0x8000_0000_0000_0000);
+        assert_eq!(entropy_word_bytes(0x8000_0000_0000_0000), fixture);
+    }
+
+    #[test]
+    fn seed_words_land_at_eight_byte_offsets() {
+        let mut seed = [0u8; SEED_BYTES];
+        for i in 0..SEED_BYTES / 8 {
+            let word = 0x0102_0304_0506_0708u64 + i as u64;
+            seed[i * 8..(i * 8 + 8)].copy_from_slice(&entropy_word_bytes(word));
+        }
+        assert_eq!(
+            &seed[0..8],
+            &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
+        assert_eq!(
+            &seed[8..16],
+            &[0x09, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
+        assert_eq!(
+            &seed[24..32],
+            &[0x0B, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
+    }
 }
