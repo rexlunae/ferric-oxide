@@ -30,6 +30,7 @@ dependencies = [
  "bitflags",
  "etherparse",
  "ferric-ring",
+ "simple_endian",
  "thiserror",
 ]
 

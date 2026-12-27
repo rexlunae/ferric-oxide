@@ -7,15 +7,19 @@
 //! | TX | application → driver | [`PACKET_ENTRY_BYTES`]: offset, length, flags | [`Packet`] |
 //! | Completion | driver → application | [`FRAME_ENTRY_BYTES`]: frame offset | [`Frame`] |
 //!
-//! A frame entry is the frame's byte offset as a little-endian `u64`. A packet descriptor is
-//! the offset (`u64`), the packet's length in bytes (`u32`) and flags (`u32`, all reserved and
-//! zero in this version), little-endian.
+//! A frame entry is the wire form of a `simple_endian` record with one little-endian `u64`
+//! field. A packet descriptor is the wire form of a `simple_endian` record with a little-endian
+//! offset (`u64`), packet length in bytes (`u32`) and flags (`u32`, all reserved and zero in
+//! this version).
 //!
 //! The consumer copies a whole entry out of shared memory first and decodes the copy, so the
 //! producer cannot change it between the check and the use. Decoding checks the entry against
 //! the consumer's own [`Umem`]: a driver drops and counts an entry that fails, so a hostile
 //! application can never make the device reach outside its UMEM.
 
+use core::mem::{offset_of, size_of};
+
+use simple_endian::{Endianize, FromSlice};
 use thiserror::Error;
 
 use crate::umem::{Frame, FrameError, Umem};
@@ -26,9 +30,126 @@ pub const FRAME_ENTRY_BYTES: usize = 8;
 /// The size of an RX or TX ring entry.
 pub const PACKET_ENTRY_BYTES: usize = 16;
 
+/// A Fill or Completion ring entry: one little-endian frame offset.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct FrameEntry {
+    offset: u64,
+}
+
+/// An RX or TX ring entry: little-endian offset, length and flags.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct PacketDescriptor {
+    offset: u64,
+    length: u32,
+    flags: u32,
+}
+
+const _: () = {
+    assert!(size_of::<FrameEntryWire>() == FRAME_ENTRY_BYTES);
+    assert!(size_of::<PacketDescriptorWire>() == PACKET_ENTRY_BYTES);
+    assert!(
+        size_of::<PacketDescriptorWire>() == size_of::<u64>() + size_of::<u32>() + size_of::<u32>()
+    );
+};
+
+impl FrameEntry {
+    /// Reads the entry from its fixed wire bytes.
+    fn read(entry: [u8; FRAME_ENTRY_BYTES]) -> Self {
+        let wire = FrameEntryWire {
+            offset: field(&entry, offset_of!(FrameEntryWire, offset)),
+        };
+        Self::from(wire)
+    }
+
+    /// The entry's fixed little-endian wire bytes.
+    fn write(self) -> [u8; FRAME_ENTRY_BYTES] {
+        let wire = FrameEntryWire::from(self);
+        let mut entry = [0; FRAME_ENTRY_BYTES];
+        put(&mut entry, offset_of!(FrameEntryWire, offset), wire.offset);
+        entry
+    }
+}
+
+impl PacketDescriptor {
+    /// Reads the descriptor from its fixed wire bytes.
+    fn read(entry: [u8; PACKET_ENTRY_BYTES]) -> Self {
+        let wire = PacketDescriptorWire {
+            offset: field(&entry, offset_of!(PacketDescriptorWire, offset)),
+            length: field(&entry, offset_of!(PacketDescriptorWire, length)),
+            flags: field(&entry, offset_of!(PacketDescriptorWire, flags)),
+        };
+        Self::from(wire)
+    }
+
+    /// The descriptor's fixed little-endian wire bytes.
+    fn write(self) -> [u8; PACKET_ENTRY_BYTES] {
+        let wire = PacketDescriptorWire::from(self);
+        let mut entry = [0; PACKET_ENTRY_BYTES];
+        put(
+            &mut entry,
+            offset_of!(PacketDescriptorWire, offset),
+            wire.offset,
+        );
+        put(
+            &mut entry,
+            offset_of!(PacketDescriptorWire, length),
+            wire.length,
+        );
+        put(
+            &mut entry,
+            offset_of!(PacketDescriptorWire, flags),
+            wire.flags,
+        );
+        entry
+    }
+}
+
+/// Reads one endian-wrapped field from its offset in a fixed record.
+fn field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one endian-wrapped field at its offset in a fixed record.
+fn put<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = Sink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a field's little-endian bytes into a fixed record.
+struct Sink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for Sink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
 /// A Fill or Completion entry for `frame`.
-pub const fn encode_frame(frame: Frame) -> [u8; FRAME_ENTRY_BYTES] {
-    frame.offset().to_le_bytes()
+pub fn encode_frame(frame: Frame) -> [u8; FRAME_ENTRY_BYTES] {
+    FrameEntry {
+        offset: frame.offset(),
+    }
+    .write()
 }
 
 /// The frame a Fill or Completion entry names.
@@ -36,11 +157,8 @@ pub const fn encode_frame(frame: Frame) -> [u8; FRAME_ENTRY_BYTES] {
 /// # Errors
 ///
 /// [`FrameError`] when the offset is not one of `umem`'s frames.
-pub const fn decode_frame(
-    entry: [u8; FRAME_ENTRY_BYTES],
-    umem: &Umem,
-) -> Result<Frame, FrameError> {
-    umem.frame_at(u64::from_le_bytes(entry))
+pub fn decode_frame(entry: [u8; FRAME_ENTRY_BYTES], umem: &Umem) -> Result<Frame, FrameError> {
+    umem.frame_at(FrameEntry::read(entry).offset)
 }
 
 /// A packet in one frame: an RX or TX entry.
@@ -84,10 +202,12 @@ impl Packet {
 
     /// The ring entry.
     pub fn to_bytes(&self) -> [u8; PACKET_ENTRY_BYTES] {
-        let mut entry = [0; PACKET_ENTRY_BYTES];
-        entry[..8].copy_from_slice(&self.frame.offset().to_le_bytes());
-        entry[8..12].copy_from_slice(&self.len.to_le_bytes());
-        entry
+        PacketDescriptor {
+            offset: self.frame.offset(),
+            length: self.len,
+            flags: 0,
+        }
+        .write()
     }
 
     /// The packet a ring entry describes.
@@ -98,30 +218,14 @@ impl Packet {
     /// [`DescError::Length`] when the length is 0 or larger than a frame, and
     /// [`DescError::Flags`] when a reserved flag is set.
     pub fn from_bytes(entry: [u8; PACKET_ENTRY_BYTES], umem: &Umem) -> Result<Self, DescError> {
-        let [
-            o0,
-            o1,
-            o2,
-            o3,
-            o4,
-            o5,
-            o6,
-            o7,
-            l0,
-            l1,
-            l2,
-            l3,
-            f0,
-            f1,
-            f2,
-            f3,
-        ] = entry;
-        let flags = u32::from_le_bytes([f0, f1, f2, f3]);
-        if flags != 0 {
-            return Err(DescError::Flags { flags });
+        let descriptor = PacketDescriptor::read(entry);
+        if descriptor.flags != 0 {
+            return Err(DescError::Flags {
+                flags: descriptor.flags,
+            });
         }
-        let frame = umem.frame_at(u64::from_le_bytes([o0, o1, o2, o3, o4, o5, o6, o7]))?;
-        Self::new(umem, frame, u32::from_le_bytes([l0, l1, l2, l3]))
+        let frame = umem.frame_at(descriptor.offset)?;
+        Self::new(umem, frame, descriptor.length)
     }
 }
 
@@ -162,12 +266,12 @@ mod tests {
             assert_eq!(decode_frame(encode_frame(frame), &umem), Ok(frame));
         }
         assert_eq!(
-            decode_frame(100u64.to_le_bytes(), &umem),
+            decode_frame(FrameEntry { offset: 100 }.write(), &umem),
             Err(FrameError::Unaligned { offset: 100 })
         );
         let past = 16 * 2048u64;
         assert_eq!(
-            decode_frame(past.to_le_bytes(), &umem),
+            decode_frame(FrameEntry { offset: past }.write(), &umem),
             Err(FrameError::OutOfRange { offset: past })
         );
     }
@@ -189,14 +293,22 @@ mod tests {
             Err(DescError::Length { len: 2049 })
         );
 
-        let mut flagged = packet.to_bytes();
-        flagged[15] = 0x80;
+        let flagged = PacketDescriptor {
+            offset: frame.offset(),
+            length: packet.len(),
+            flags: 0x8000_0000,
+        }
+        .write();
         assert_eq!(
             Packet::from_bytes(flagged, &umem),
             Err(DescError::Flags { flags: 0x8000_0000 })
         );
-        let mut outside = packet.to_bytes();
-        outside[..8].copy_from_slice(&(64 * 2048u64).to_le_bytes());
+        let outside = PacketDescriptor {
+            offset: 64 * 2048,
+            length: packet.len(),
+            flags: 0,
+        }
+        .write();
         assert!(matches!(
             Packet::from_bytes(outside, &umem),
             Err(DescError::Frame(FrameError::OutOfRange { .. }))
@@ -224,13 +336,17 @@ mod tests {
         };
         for round in 0..100_000u64 {
             let mut entry = [0u8; PACKET_ENTRY_BYTES];
-            entry[..8].copy_from_slice(&next().to_le_bytes());
-            entry[8..].copy_from_slice(&next().to_le_bytes());
+            for byte in &mut entry {
+                *byte = next() as u8;
+            }
             // Bias some entries towards plausible values so the accepting path runs too.
             if round % 2 == 0 {
-                entry[..8].copy_from_slice(&((next() % 20) * 2048).to_le_bytes());
-                entry[8..12].copy_from_slice(&((next() % 2100) as u32).to_le_bytes());
-                entry[12..].fill(0);
+                entry = PacketDescriptor {
+                    offset: (next() % 20) * 2048,
+                    length: (next() % 2100) as u32,
+                    flags: 0,
+                }
+                .write();
             }
             if let Ok(packet) = Packet::from_bytes(entry, &umem) {
                 assert!(packet.frame().offset() + u64::from(packet.len()) <= umem.bytes());

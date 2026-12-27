@@ -11,4 +11,5 @@ description = "The kernel-bypass network queue ABI: UMEM frames, ring descriptor
 bitflags = { version = "2", default-features = false }
 etherparse = { version = "0.21", default-features = false }
 ferric-ring = { path = "../ring" }
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 thiserror = { version = "2", default-features = false }

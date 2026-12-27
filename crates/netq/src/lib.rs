@@ -31,9 +31,11 @@
 //! through atomic accesses.
 //!
 //! All multi-byte integers in shared memory and call payloads are little-endian; addresses and
-//! MAC addresses are octets in network order. Frame formats follow IEEE 802.3 (Ethernet II),
-//! IEEE 802.1Q (VLAN tags), RFC 791 (IPv4), RFC 8200 (IPv6), RFC 768 (UDP) and RFC 9293 (TCP),
-//! parsed with the `etherparse` crate.
+//! MAC addresses are octets in network order. The ring entries and descriptors in [`desc`] are
+//! defined once as `simple_endian` `Endianize` record types with `LittleEndian` fields, so their
+//! wire layout is the generated wire type's layout. Frame formats follow IEEE 802.3 (Ethernet
+//! II), IEEE 802.1Q (VLAN tags), RFC 791 (IPv4), RFC 8200 (IPv6), RFC 768 (UDP) and RFC 9293
+//! (TCP), parsed with the `etherparse` crate.
 //!
 //! # Examples
 //!

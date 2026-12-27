@@ -1487,6 +1487,7 @@ dependencies = [
  "bitflags 2.13.2",
  "etherparse",
  "ferric-ring",
+ "simple_endian",
  "thiserror 2.0.17",
 ]
 
