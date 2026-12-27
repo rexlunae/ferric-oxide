@@ -27,6 +27,8 @@ libredox.workspace = true
 redox-scheme.workspace = true
 redox_event.workspace = true
 redox_syscall.workspace = true
+# AUX and GMBUS register dwords use both endian orders and the slice codec.
+simple_endian = { workspace = true, features = ["both_endian", "io-core"] }
 
 [lints]
 workspace = true

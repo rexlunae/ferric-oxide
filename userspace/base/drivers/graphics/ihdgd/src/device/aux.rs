@@ -1,8 +1,40 @@
+use std::mem::{offset_of, size_of};
+
 use common::io::Io;
 use common::timeout::Timeout;
 use embedded_hal::blocking::i2c::{self, Operation, SevenBitAddress, Transactional};
+use simple_endian::{BigEndian, Endianize, FromSlice};
 
 use super::ddi::*;
+
+/// One 32-bit AUX data register word, transferred in big-endian byte order.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(be)]
+#[repr(C)]
+struct AuxDataWord {
+    /// The register word in host-native order.
+    value: u32,
+}
+
+const _: () = {
+    assert!(size_of::<AuxDataWordWire>() == 4);
+    assert!(offset_of!(AuxDataWordWire, value) == 0);
+};
+
+impl AuxDataWord {
+    /// Decodes one AUX data register word from its big-endian bytes.
+    fn from_bytes(bytes: [u8; 4]) -> Self {
+        Self::from(AuxDataWordWire {
+            value: BigEndian::<u32>::read_from_slice(&bytes)
+                .expect("four bytes hold a big-endian dword"),
+        })
+    }
+
+    /// Encodes the register word as big-endian bytes.
+    fn bytes(self) -> [u8; 4] {
+        AuxDataWordWire::from(self).value.to_bits().to_ne_bytes()
+    }
+}
 
 pub struct Aux<'a> {
     ddi: &'a mut Ddi,
@@ -79,8 +111,8 @@ impl<'a> Transactional for Aux<'a> {
             // Write data to registers (big endian, dword access only)
             for (i, chunk) in aux_datas.chunks(4).enumerate() {
                 let mut bytes = [0; 4];
-                bytes[..chunk.len()].copy_from_slice(&chunk);
-                self.ddi.aux_datas[i].write(u32::from_be_bytes(bytes));
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                self.ddi.aux_datas[i].write(AuxDataWord::from_bytes(bytes).value);
             }
 
             self.ddi.aux_ctl.modify(|v| {
@@ -124,7 +156,10 @@ impl<'a> Transactional for Aux<'a> {
 
             // Read data from registers (big endian, dword access only)
             for (i, chunk) in aux_datas.chunks_mut(4).enumerate() {
-                let bytes = self.ddi.aux_datas[i].read().to_be_bytes();
+                let bytes = AuxDataWord {
+                    value: self.ddi.aux_datas[i].read(),
+                }
+                .bytes();
                 chunk.copy_from_slice(&bytes[..chunk.len()]);
             }
 
@@ -164,5 +199,29 @@ impl<'a> i2c::WriteRead for Aux<'a> {
             addr7,
             &mut [Operation::Write(bytes), Operation::Read(buffer)],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aux_data_word_has_literal_big_endian_bytes() {
+        assert_eq!(size_of::<AuxDataWordWire>(), 4);
+        assert_eq!(offset_of!(AuxDataWordWire, value), 0);
+
+        let fixture = [0x12, 0x34, 0x56, 0x78];
+        let word = AuxDataWord::from_bytes(fixture);
+        assert_eq!(word.value, 0x1234_5678);
+        assert_eq!(word.bytes(), fixture);
+    }
+
+    #[test]
+    fn aux_data_word_distinguishes_byte_order() {
+        let fixture = [0x80, 0x00, 0x00, 0x01];
+        let word = AuxDataWord::from_bytes(fixture);
+        assert_eq!(word.value, 0x8000_0001);
+        assert_eq!(word.bytes(), fixture);
     }
 }

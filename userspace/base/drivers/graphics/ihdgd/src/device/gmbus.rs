@@ -1,6 +1,11 @@
+use std::mem::{offset_of, size_of};
+
 use common::io::{Io, MmioPtr};
 use common::timeout::Timeout;
 use embedded_hal::blocking::i2c::{self, Operation, SevenBitAddress, Transactional};
+use simple_endian::Endianize;
+#[cfg(test)]
+use simple_endian::{FromSlice, LittleEndian};
 
 use super::MmioRegion;
 
@@ -13,6 +18,36 @@ const GMBUS1_INDEX_SHIFT: u32 = 8;
 
 const GMBUS2_HW_RDY: u32 = 1 << 11;
 const GMBUS2_ACTIVE: u32 = 1 << 9;
+
+/// One 32-bit GMBUS data register word, which holds four little-endian data bytes.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct GmbusDataWord {
+    /// The register word in host-native order.
+    value: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GmbusDataWordWire>() == 4);
+    assert!(offset_of!(GmbusDataWordWire, value) == 0);
+};
+
+impl GmbusDataWord {
+    /// Decodes one GMBUS data register word from its little-endian bytes.
+    #[cfg(test)]
+    fn from_bytes(bytes: [u8; 4]) -> Self {
+        Self::from(GmbusDataWordWire {
+            value: LittleEndian::<u32>::read_from_slice(&bytes)
+                .expect("four bytes hold a little-endian dword"),
+        })
+    }
+
+    /// Encodes the register word as little-endian bytes.
+    fn bytes(self) -> [u8; 4] {
+        GmbusDataWordWire::from(self).value.to_bits().to_ne_bytes()
+    }
+}
 
 pub struct Gmbus {
     regs: [MmioPtr<u32>; 6],
@@ -102,7 +137,10 @@ impl<'a> Transactional for GmbusPinPair<'a> {
                             }
                         }
 
-                        let bytes = self.regs[3].read().to_le_bytes();
+                        let bytes = GmbusDataWord {
+                            value: self.regs[3].read(),
+                        }
+                        .bytes();
                         chunk.copy_from_slice(&bytes[..chunk.len()]);
                     }
                 }
@@ -144,5 +182,29 @@ impl<'a> i2c::WriteRead for GmbusPinPair<'a> {
             addr7,
             &mut [Operation::Write(bytes), Operation::Read(buffer)],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gmbus_data_word_has_literal_little_endian_bytes() {
+        assert_eq!(size_of::<GmbusDataWordWire>(), 4);
+        assert_eq!(offset_of!(GmbusDataWordWire, value), 0);
+
+        let fixture = [0x78, 0x56, 0x34, 0x12];
+        let word = GmbusDataWord::from_bytes(fixture);
+        assert_eq!(word.value, 0x1234_5678);
+        assert_eq!(word.bytes(), fixture);
+    }
+
+    #[test]
+    fn gmbus_data_word_distinguishes_byte_order() {
+        let fixture = [0x00, 0x00, 0x00, 0x80];
+        let word = GmbusDataWord::from_bytes(fixture);
+        assert_eq!(word.value, 0x8000_0000);
+        assert_eq!(word.bytes(), fixture);
     }
 }

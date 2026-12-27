@@ -167,7 +167,7 @@ impl GraphicsAdapter for Device {
         // FIXME set gamma lut:
         // CSC_MODE: CSC before gamma
         // GAMMA_MODE: 8bit palette
-        // PAL_LGC[0..256]: u32::from_be_bytes([0, red >> 8, green >> 8, blue >> 8])
+        // PAL_LGC[0..256]: big-endian dword `[0, red >> 8, green >> 8, blue >> 8]`
 
         *crtc.state.lock().unwrap() = state;
         Ok(())
