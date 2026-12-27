@@ -1531,6 +1531,9 @@ version = "0.1.0"
 [[package]]
 name = "ferric-regbuf"
 version = "0.1.0"
+dependencies = [
+ "simple_endian",
+]
 
 [[package]]
 name = "ferric-ring"

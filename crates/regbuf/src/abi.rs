@@ -37,7 +37,8 @@
 //! mappings down too, with the IOTLB invalidated before `Revoke` returns.
 //!
 //! [`Request::encode`] and [`Request::decode`] are the one place the metadata layout is written
-//! down. The kernel reads at most three metadata words.
+//! down. The kernel reads at most three metadata words. The [`GrantInfo`] and [`Usage`] payloads
+//! are little-endian `simple_endian` wire records.
 //!
 //! Errors the kernel returns: `EINVAL` for a bad range or alignment, `EEXIST` when a region is
 //! already registered, `EPERM` for memory that is not anonymous read-write memory (private or
@@ -49,6 +50,9 @@
 //! caller's limit.
 
 use core::fmt;
+use core::mem::{offset_of, size_of};
+
+use simple_endian::{Endianize, FromSlice};
 
 /// The scheme's number among the kernel's global schemes (`GlobalSchemes` in the kernel's
 /// `redox_syscall`), which bootstrap uses to find it among the kernel scheme capabilities it is
@@ -529,23 +533,96 @@ impl fmt::Display for BytesError {
 
 impl core::error::Error for BytesError {}
 
-/// Reads little-endian word `index` of `bytes`, which has the right length.
-fn word(bytes: &[u8], index: usize) -> u64 {
-    let start = index.saturating_mul(8);
-    let mut le = [0; 8];
-    if let Some(src) = bytes.get(start..start.saturating_add(8)) {
-        le.copy_from_slice(src);
-    }
-    u64::from_le_bytes(le)
+/// Reads one little-endian wire field at its offset in a fixed record.
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
 }
 
-/// Packs little-endian words.
-fn words_to_bytes<const N: usize, const B: usize>(words: [u64; N]) -> [u8; B] {
-    let mut out = [0; B];
-    for (chunk, w) in out.chunks_exact_mut(8).zip(words) {
-        chunk.copy_from_slice(&w.to_le_bytes());
+/// Writes one little-endian wire field at its offset in a fixed record.
+fn put_field<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = Sink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a field's little-endian bytes into a fixed record.
+struct Sink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for Sink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
     }
-    out
+}
+
+/// The little-endian wire layout of [`GrantInfo`]: five `u64` words (ID, access, offset,
+/// length, revoked).
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct GrantInfoLayout {
+    id: u64,
+    access: u64,
+    offset: u64,
+    len: u64,
+    revoked: u64,
+}
+
+const _: () = {
+    assert!(size_of::<GrantInfoLayoutWire>() == GrantInfo::BYTES);
+    assert!(size_of::<GrantInfoLayoutWire>() == 5 * size_of::<u64>());
+};
+
+impl GrantInfoLayout {
+    /// Reads the wire layout from its fixed-size bytes.
+    fn read(bytes: &[u8; GrantInfo::BYTES]) -> Self {
+        let wire = GrantInfoLayoutWire {
+            id: read_field(bytes, offset_of!(GrantInfoLayoutWire, id)),
+            access: read_field(bytes, offset_of!(GrantInfoLayoutWire, access)),
+            offset: read_field(bytes, offset_of!(GrantInfoLayoutWire, offset)),
+            len: read_field(bytes, offset_of!(GrantInfoLayoutWire, len)),
+            revoked: read_field(bytes, offset_of!(GrantInfoLayoutWire, revoked)),
+        };
+        wire.into()
+    }
+
+    /// Writes the wire layout into its fixed-size bytes.
+    fn bytes(self) -> [u8; GrantInfo::BYTES] {
+        let wire = GrantInfoLayoutWire::from(self);
+        let mut out = [0; GrantInfo::BYTES];
+        put_field(&mut out, offset_of!(GrantInfoLayoutWire, id), wire.id);
+        put_field(
+            &mut out,
+            offset_of!(GrantInfoLayoutWire, access),
+            wire.access,
+        );
+        put_field(
+            &mut out,
+            offset_of!(GrantInfoLayoutWire, offset),
+            wire.offset,
+        );
+        put_field(&mut out, offset_of!(GrantInfoLayoutWire, len), wire.len);
+        put_field(
+            &mut out,
+            offset_of!(GrantInfoLayoutWire, revoked),
+            wire.revoked,
+        );
+        out
+    }
 }
 
 /// What [`Request::Info`] reports about a grant.
@@ -566,13 +643,14 @@ impl GrantInfo {
 
     /// The payload bytes.
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
-        words_to_bytes([
-            self.id.0,
-            self.spec.access.to_word(),
-            self.spec.offset,
-            self.spec.len,
-            u64::from(self.revoked),
-        ])
+        GrantInfoLayout {
+            id: self.id.0,
+            access: self.spec.access.to_word(),
+            offset: self.spec.offset,
+            len: self.spec.len,
+            revoked: u64::from(self.revoked),
+        }
+        .bytes()
     }
 
     /// Reads a payload written by [`GrantInfo::to_bytes`].
@@ -583,22 +661,68 @@ impl GrantInfo {
     /// [`BytesError::Value`] for an unknown access, an invalid range or a revoked flag other
     /// than 0 or 1.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BytesError> {
-        if bytes.len() != Self::BYTES {
+        let Ok(bytes): Result<&[u8; Self::BYTES], _> = bytes.try_into() else {
             return Err(BytesError::Length);
-        }
-        let access = Access::from_word(word(bytes, 1)).ok_or(BytesError::Value)?;
-        let spec = GrantSpec::new(access, word(bytes, 2), word(bytes, 3))
-            .map_err(|_| BytesError::Value)?;
-        let revoked = match word(bytes, 4) {
+        };
+        let layout = GrantInfoLayout::read(bytes);
+        let access = Access::from_word(layout.access).ok_or(BytesError::Value)?;
+        let spec =
+            GrantSpec::new(access, layout.offset, layout.len).map_err(|_| BytesError::Value)?;
+        let revoked = match layout.revoked {
             0 => false,
             1 => true,
             _ => return Err(BytesError::Value),
         };
         Ok(Self {
-            id: GrantId(word(bytes, 0)),
+            id: GrantId(layout.id),
             spec,
             revoked,
         })
+    }
+}
+
+/// The little-endian wire layout of [`Usage`]: four `u64` words (pinned, limit or `u64::MAX`,
+/// total, total limit).
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C)]
+struct UsageLayout {
+    pinned: u64,
+    limit: u64,
+    total: u64,
+    total_limit: u64,
+}
+
+const _: () = {
+    assert!(size_of::<UsageLayoutWire>() == Usage::BYTES);
+    assert!(size_of::<UsageLayoutWire>() == 4 * size_of::<u64>());
+};
+
+impl UsageLayout {
+    /// Reads the wire layout from its fixed-size bytes.
+    fn read(bytes: &[u8; Usage::BYTES]) -> Self {
+        let wire = UsageLayoutWire {
+            pinned: read_field(bytes, offset_of!(UsageLayoutWire, pinned)),
+            limit: read_field(bytes, offset_of!(UsageLayoutWire, limit)),
+            total: read_field(bytes, offset_of!(UsageLayoutWire, total)),
+            total_limit: read_field(bytes, offset_of!(UsageLayoutWire, total_limit)),
+        };
+        wire.into()
+    }
+
+    /// Writes the wire layout into its fixed-size bytes.
+    fn bytes(self) -> [u8; Usage::BYTES] {
+        let wire = UsageLayoutWire::from(self);
+        let mut out = [0; Usage::BYTES];
+        put_field(&mut out, offset_of!(UsageLayoutWire, pinned), wire.pinned);
+        put_field(&mut out, offset_of!(UsageLayoutWire, limit), wire.limit);
+        put_field(&mut out, offset_of!(UsageLayoutWire, total), wire.total);
+        put_field(
+            &mut out,
+            offset_of!(UsageLayoutWire, total_limit),
+            wire.total_limit,
+        );
+        out
     }
 }
 
@@ -622,12 +746,13 @@ impl Usage {
 
     /// The payload bytes.
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
-        words_to_bytes([
-            self.pinned,
-            self.limit.unwrap_or(u64::MAX),
-            self.total,
-            self.total_limit,
-        ])
+        UsageLayout {
+            pinned: self.pinned,
+            limit: self.limit.unwrap_or(u64::MAX),
+            total: self.total,
+            total_limit: self.total_limit,
+        }
+        .bytes()
     }
 
     /// Reads a payload written by [`Usage::to_bytes`].
@@ -636,15 +761,15 @@ impl Usage {
     ///
     /// [`BytesError::Length`] when `bytes` is not [`Usage::BYTES`] long.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BytesError> {
-        if bytes.len() != Self::BYTES {
+        let Ok(bytes): Result<&[u8; Self::BYTES], _> = bytes.try_into() else {
             return Err(BytesError::Length);
-        }
-        let limit = word(bytes, 1);
+        };
+        let layout = UsageLayout::read(bytes);
         Ok(Self {
-            pinned: word(bytes, 0),
-            limit: (limit != u64::MAX).then_some(limit),
-            total: word(bytes, 2),
-            total_limit: word(bytes, 3),
+            pinned: layout.pinned,
+            limit: (layout.limit != u64::MAX).then_some(layout.limit),
+            total: layout.total,
+            total_limit: layout.total_limit,
         })
     }
 }
