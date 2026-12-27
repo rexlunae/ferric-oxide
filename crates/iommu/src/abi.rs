@@ -51,6 +51,9 @@
 //! no grant is mapped or reserved at the IOVA.
 
 use core::fmt;
+use core::mem::{offset_of, size_of};
+
+use simple_endian::{Endianize, FromSlice};
 
 /// The scheme's number among the kernel's global schemes (`GlobalSchemes` in the kernel's
 /// `redox_syscall`), which bootstrap uses to find it among the kernel scheme capabilities it
@@ -267,26 +270,101 @@ pub struct MsiMessage {
     pub data: u32,
 }
 
+/// Reads one little-endian wire field at its offset in a fixed record.
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one little-endian wire field at its offset in a fixed record.
+fn put_field<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = Sink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a field's little-endian bytes into a fixed record.
+struct Sink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for Sink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
+/// The little-endian wire layout of [`MsiMessage`]: the 64-bit address then the 32-bit
+/// data, packed into 12 bytes with no padding.
+#[derive(Endianize)]
+#[endian(le)]
+#[repr(C, packed)]
+struct MsiMessageLayout {
+    address: u64,
+    data: u32,
+}
+
+const _: () = {
+    assert!(size_of::<MsiMessageLayoutWire>() == MsiMessage::BYTES);
+    assert!(size_of::<MsiMessageLayoutWire>() == size_of::<u64>() + size_of::<u32>());
+};
+
+impl MsiMessageLayout {
+    /// Reads the wire layout from its fixed-size bytes.
+    fn read(bytes: &[u8; MsiMessage::BYTES]) -> Self {
+        let wire = MsiMessageLayoutWire {
+            address: read_field(bytes, offset_of!(MsiMessageLayoutWire, address)),
+            data: read_field(bytes, offset_of!(MsiMessageLayoutWire, data)),
+        };
+        wire.into()
+    }
+
+    /// Writes the wire layout into its fixed-size bytes.
+    fn bytes(self) -> [u8; MsiMessage::BYTES] {
+        let wire = MsiMessageLayoutWire::from(self);
+        let mut out = [0; MsiMessage::BYTES];
+        put_field(
+            &mut out,
+            offset_of!(MsiMessageLayoutWire, address),
+            wire.address,
+        );
+        put_field(&mut out, offset_of!(MsiMessageLayoutWire, data), wire.data);
+        out
+    }
+}
+
 impl MsiMessage {
     /// The payload size: the address then the data, little-endian.
     pub const BYTES: usize = 12;
 
     /// The payload bytes.
     pub fn to_bytes(self) -> [u8; Self::BYTES] {
-        let mut bytes = [0; Self::BYTES];
-        let (address, data) = bytes.split_at_mut(8);
-        address.copy_from_slice(&self.address.to_le_bytes());
-        data.copy_from_slice(&self.data.to_le_bytes());
-        bytes
+        MsiMessageLayout {
+            address: self.address,
+            data: self.data,
+        }
+        .bytes()
     }
 
     /// The message in a payload, or `None` when `bytes` is not [`MsiMessage::BYTES`] long.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; Self::BYTES] = bytes.try_into().ok()?;
-        let (address, data) = bytes.split_at(8);
+        let layout = MsiMessageLayout::read(bytes);
         Some(Self {
-            address: u64::from_le_bytes(address.try_into().ok()?),
-            data: u32::from_le_bytes(data.try_into().ok()?),
+            address: layout.address,
+            data: layout.data,
         })
     }
 }

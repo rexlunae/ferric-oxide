@@ -1432,6 +1432,7 @@ name = "ferric-iommu"
 version = "0.1.0"
 dependencies = [
  "ferric-regbuf",
+ "simple_endian",
 ]
 
 [[package]]
