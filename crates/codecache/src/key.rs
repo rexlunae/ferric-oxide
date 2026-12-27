@@ -18,8 +18,9 @@
 //! | 104..112 | verifier version (`u32`), 4 zero bytes |
 
 use core::fmt;
+use core::mem::{offset_of, size_of};
 
-use crate::{array, put};
+use crate::wire::record;
 
 /// Why a key could not be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -245,6 +246,48 @@ pub struct CacheKey {
     pub verifier: u32,
 }
 
+record!(
+    /// The canonical 112-byte cache-key encoding.
+    CacheKeyRecord,
+    CacheKeyRecordWire,
+    CacheKey::SIZE,
+    {
+        module: [u8; 32],
+        wasmc: [u16; 3],
+        reserved_wasmc: [u8; 2],
+        engine: [u8; 32],
+        arch: u8,
+        reserved_arch: [u8; 7],
+        features: u64,
+        bounds: u8,
+        spectre: u8,
+        tier: u8,
+        opt: u8,
+        reserved_options: [u8; 4],
+        ferric_sys: u32,
+        wasi_p1: u32,
+        verifier: u32,
+        reserved_verifier: [u8; 4],
+    }
+);
+
+const _: () = {
+    assert!(size_of::<CacheKeyRecordWire>() == CacheKey::SIZE);
+    assert!(offset_of!(CacheKeyRecordWire, module) == 0);
+    assert!(offset_of!(CacheKeyRecordWire, wasmc) == 32);
+    assert!(offset_of!(CacheKeyRecordWire, reserved_wasmc) == 38);
+    assert!(offset_of!(CacheKeyRecordWire, engine) == 40);
+    assert!(offset_of!(CacheKeyRecordWire, arch) == 72);
+    assert!(offset_of!(CacheKeyRecordWire, reserved_arch) == 73);
+    assert!(offset_of!(CacheKeyRecordWire, features) == 80);
+    assert!(offset_of!(CacheKeyRecordWire, bounds) == 88);
+    assert!(offset_of!(CacheKeyRecordWire, reserved_options) == 92);
+    assert!(offset_of!(CacheKeyRecordWire, ferric_sys) == 96);
+    assert!(offset_of!(CacheKeyRecordWire, wasi_p1) == 100);
+    assert!(offset_of!(CacheKeyRecordWire, verifier) == 104);
+    assert!(offset_of!(CacheKeyRecordWire, reserved_verifier) == 108);
+};
+
 impl CacheKey {
     /// The encoded size.
     pub const SIZE: usize = 112;
@@ -272,35 +315,25 @@ impl CacheKey {
 
     /// The canonical encoding (see the module documentation).
     pub fn encode(&self) -> [u8; Self::SIZE] {
-        let mut out = [0; Self::SIZE];
-        let at = &mut 0;
-        put(&mut out, at, &self.module);
-        for part in self.compiler.wasmc {
-            put(&mut out, at, &part.to_le_bytes());
+        CacheKeyRecord {
+            module: self.module,
+            wasmc: self.compiler.wasmc,
+            reserved_wasmc: [0; 2],
+            engine: self.compiler.engine,
+            arch: self.cpu.arch.to_u8(),
+            reserved_arch: [0; 7],
+            features: self.cpu.features,
+            bounds: self.options.bounds.to_u8(),
+            spectre: self.options.spectre.to_u8(),
+            tier: self.options.tier.to_u8(),
+            opt: self.options.opt.to_u8(),
+            reserved_options: [0; 4],
+            ferric_sys: self.ferric_sys,
+            wasi_p1: self.wasi_p1,
+            verifier: self.verifier,
+            reserved_verifier: [0; 4],
         }
-        put(&mut out, at, &[0; 2]);
-        put(&mut out, at, &self.compiler.engine);
-        put(&mut out, at, &[self.cpu.arch.to_u8(), 0, 0, 0, 0, 0, 0, 0]);
-        put(&mut out, at, &self.cpu.features.to_le_bytes());
-        let options = &self.options;
-        put(
-            &mut out,
-            at,
-            &[
-                options.bounds.to_u8(),
-                options.spectre.to_u8(),
-                options.tier.to_u8(),
-                options.opt.to_u8(),
-                0,
-                0,
-                0,
-                0,
-            ],
-        );
-        put(&mut out, at, &self.ferric_sys.to_le_bytes());
-        put(&mut out, at, &self.wasi_p1.to_le_bytes());
-        put(&mut out, at, &self.verifier.to_le_bytes());
-        out
+        .bytes()
     }
 
     /// Decodes a key.
@@ -310,31 +343,31 @@ impl CacheKey {
     /// [`KeyError::Unknown`] for an enumerated field this version does not define, and
     /// [`KeyError::Padding`] if any padding byte is not zero.
     pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, KeyError> {
-        let zero = |range: core::ops::Range<usize>| bytes[range].iter().all(|byte| *byte == 0);
-        if !zero(38..40) || !zero(73..80) || !zero(92..96) || !zero(108..112) {
+        let record = CacheKeyRecord::read(bytes).expect("a 112-byte key holds its record");
+        let zero = |padding: &[u8]| padding.iter().all(|byte| *byte == 0);
+        if !zero(&record.reserved_wasmc)
+            || !zero(&record.reserved_arch)
+            || !zero(&record.reserved_options)
+            || !zero(&record.reserved_verifier)
+        {
             return Err(KeyError::Padding);
         }
-        let half = |at: usize| u16::from_le_bytes(array(bytes, at));
-        let word = |at: usize| u32::from_le_bytes(array(bytes, at));
         Ok(Self {
-            module: array(bytes, 0),
+            module: record.module,
             compiler: CompilerId {
-                wasmc: [half(32), half(34), half(36)],
-                engine: array(bytes, 40),
+                wasmc: record.wasmc,
+                engine: record.engine,
             },
-            cpu: CpuFeatures::new(
-                Arch::from_u8(bytes[72])?,
-                u64::from_le_bytes(array(bytes, 80)),
-            ),
+            cpu: CpuFeatures::new(Arch::from_u8(record.arch)?, record.features),
             options: CodegenOptions {
-                bounds: BoundsStrategy::from_u8(bytes[88])?,
-                spectre: SpectreLevel::from_u8(bytes[89])?,
-                tier: Tier::from_u8(bytes[90])?,
-                opt: OptLevel::from_u8(bytes[91])?,
+                bounds: BoundsStrategy::from_u8(record.bounds)?,
+                spectre: SpectreLevel::from_u8(record.spectre)?,
+                tier: Tier::from_u8(record.tier)?,
+                opt: OptLevel::from_u8(record.opt)?,
             },
-            ferric_sys: word(96),
-            wasi_p1: word(100),
-            verifier: word(104),
+            ferric_sys: record.ferric_sys,
+            wasi_p1: record.wasi_p1,
+            verifier: record.verifier,
         })
     }
 
@@ -384,7 +417,7 @@ mod tests {
         assert_eq!(CacheKey::decode(&bytes), Ok(key));
         assert_eq!(&bytes[32..38], &[0, 0, 1, 0, 0, 0]);
         assert_eq!(bytes[72], 1);
-        assert_eq!(&bytes[80..88], &x86::V3.to_le_bytes());
+        assert_eq!(&bytes[80..88], &[0xff, 0x07, 0x01, 0, 0, 0, 0, 0]);
         assert_eq!(&bytes[88..92], &[1, 1, 2, 1]);
 
         for at in [38, 79, 95, 111] {
@@ -422,6 +455,39 @@ mod tests {
             base.digest().to_string(),
             "3480ae0cd99a56892afc121825bafcf8ceb3890b3e3e694f16a2b8723c874f19"
         );
+    }
+
+    #[test]
+    fn cache_key_record_has_exact_little_endian_bytes() {
+        let key = CacheKey {
+            module: [0x11; 32],
+            compiler: CompilerId {
+                wasmc: [0x0102, 0x0304, 0x0506],
+                engine: [0x22; 32],
+            },
+            cpu: CpuFeatures::new(Arch::Aarch64, 0x1122_3344_5566_7788),
+            options: CodegenOptions {
+                bounds: BoundsStrategy::Masked,
+                spectre: SpectreLevel::Swivel,
+                tier: Tier::Optimized,
+                opt: OptLevel::SpeedAndSize,
+            },
+            ferric_sys: 0x99aa_bbcc,
+            wasi_p1: 0xddee_ff00,
+            verifier: 0x1234_5678,
+        };
+        let fixture = [
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x00, 0x00, 0x22, 0x22,
+            0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+            0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+            0x22, 0x22, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55,
+            0x44, 0x33, 0x22, 0x11, 0x03, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xcc, 0xbb,
+            0xaa, 0x99, 0x00, 0xff, 0xee, 0xdd, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(key.encode(), fixture);
+        assert_eq!(CacheKey::decode(&fixture), Ok(key));
     }
 
     #[test]

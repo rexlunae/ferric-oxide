@@ -1321,6 +1321,7 @@ name = "ferric-codecache"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "simple_endian",
  "thiserror 2.0.17",
 ]
 
