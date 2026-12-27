@@ -414,7 +414,7 @@ const TEST_UNKNOWN_ENTRY: [u8; 8] = [0x04, 0x08, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0
 
 #[cfg(test)]
 fn test_srat_body() -> alloc::vec::Vec<u8> {
-    let mut body = alloc::vec![0x5A; SRAT_RESERVED_LEN];
+    let mut body = TEST_SRAT_RESERVED.to_vec();
     body.extend_from_slice(&TEST_LEGACY_PROCESSOR_ENTRY);
     body.extend_from_slice(&TEST_MEMORY_ENTRY);
     body.extend_from_slice(&TEST_X2APIC_ENTRY);
