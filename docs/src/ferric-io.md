@@ -1592,8 +1592,9 @@ remains available to other mounts of the same daemon binary.
   gives `ENOSPC` before anything is written; the reserved blocks
   (`s_r_blocks_count`) are not held back from other users yet. The group
   descriptor, extent and directory records are each declared once, with
-  `simple_endian`'s `#[derive(Endianize)]` (`userspace/ext4d/src/write/ondisk.rs`),
-  rather than assembled from bytes by hand.
+  `simple_endian`'s `#[derive(Endianize)]` (`userspace/ext4d/src/ondisk.rs`),
+  shared by lookup, journal mapping and the write path rather than assembled
+  from bytes by hand.
 - **The extent tree** (`userspace/ext4d/src/write/extents.rs`) maps a new block
   by lengthening the extent before it when the block follows on, and otherwise
   by inserting an extent in the root or in the leaf under it, fixing the index

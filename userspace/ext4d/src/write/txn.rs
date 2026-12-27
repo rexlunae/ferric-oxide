@@ -35,11 +35,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crc::{CRC_16_MODBUS, Crc};
 
-use super::ondisk::{GroupDescHi, GroupDescLo, Record};
 use super::{Target, WriteError};
 use crate::device::{ReadAt, Window};
-use crate::journal::map::{BlockMap, le32};
-use crate::superblock::{self, INCOMPAT_64BIT, INCOMPAT_RECOVER};
+use crate::journal::map::BlockMap;
+use crate::ondisk::{GroupDescHi, GroupDescLo, Record};
+use crate::superblock::{self, INCOMPAT_64BIT, INCOMPAT_RECOVER, Superblock};
+use crate::wire::u32_bytes;
 
 /// The CRC16 `gdt_csum` uses: the reflected 0x8005 polynomial from `0xFFFF`, not inverted at
 /// the end.
@@ -53,14 +54,6 @@ const BG_CHECKSUM: usize = 0x1E;
 /// The descriptor size from which the high halves exist.
 const WIDE_DESC: u32 = 64;
 
-/// Superblock fields.
-const S_FREE_BLOCKS_LO: usize = 0x0C;
-const S_FREE_INODES: usize = 0x10;
-const S_REV_LEVEL: usize = 0x4C;
-const S_FIRST_INO: usize = 0x54;
-const S_INCOMPAT: usize = 0x60;
-const S_FREE_BLOCKS_HI: usize = 0x158;
-const S_CHECKSUM: usize = 0x3FC;
 /// The first inode a revision 0 volume leaves to files.
 const GOOD_OLD_FIRST_INO: u32 = 11;
 
@@ -344,7 +337,7 @@ impl<'a, R: ReadAt> Txn<'a, R> {
     /// checksums.
     fn desc_checksum(&self, group: u32, desc: &Descriptor) -> Option<u16> {
         // The group number is checksummed as the little-endian 32 bits the format names.
-        let number = group.to_le_bytes();
+        let number = u32_bytes(group);
         if let Some(seed) = self.target.checksum_seed {
             let mut zeroed = desc.clone();
             zeroed.lo.checksum = 0;
@@ -556,10 +549,11 @@ impl<'a, R: ReadAt> Txn<'a, R> {
     /// `s_first_ino`: the first inode a file may have.
     fn first_ino(&mut self) -> Result<u32, WriteError> {
         let sb = self.superblock()?;
-        Ok(if le32(&sb, S_REV_LEVEL) == 0 {
+        let record = Superblock::read(&sb).expect("the superblock is 1024 bytes");
+        Ok(if record.rev_level == 0 {
             GOOD_OLD_FIRST_INO
         } else {
-            le32(&sb, S_FIRST_INO)
+            record.first_ino
         })
     }
 
@@ -626,26 +620,27 @@ impl<'a, R: ReadAt> Txn<'a, R> {
 
     fn put_superblock_counts(&mut self) -> Result<(), WriteError> {
         let mut sb = self.superblock()?;
-        let wide = le32(&sb, S_INCOMPAT) & INCOMPAT_64BIT != 0;
-        let high = if wide {
-            u64::from(le32(&sb, S_FREE_BLOCKS_HI))
+        let mut record = Superblock::read(&sb).expect("the superblock is 1024 bytes");
+        let wide = record.feature_incompat & INCOMPAT_64BIT != 0;
+        let blocks = if wide {
+            u64::from(record.free_blocks_count_hi) << 32 | u64::from(record.free_blocks_count_lo)
         } else {
-            0
+            u64::from(record.free_blocks_count_lo)
         };
-        let blocks = high << 32 | u64::from(le32(&sb, S_FREE_BLOCKS_LO));
         let blocks = blocks.saturating_add_signed(self.free_blocks);
-        sb[S_FREE_BLOCKS_LO..S_FREE_BLOCKS_LO + 4].copy_from_slice(&(blocks as u32).to_le_bytes());
+        record.free_blocks_count_lo = blocks as u32;
         if wide {
-            let high = (blocks >> 32) as u32;
-            sb[S_FREE_BLOCKS_HI..S_FREE_BLOCKS_HI + 4].copy_from_slice(&high.to_le_bytes());
+            record.free_blocks_count_hi = (blocks >> 32) as u32;
         }
-        let inodes = u64::from(le32(&sb, S_FREE_INODES)).saturating_add_signed(self.free_inodes);
-        sb[S_FREE_INODES..S_FREE_INODES + 4].copy_from_slice(&(inodes as u32).to_le_bytes());
-        let incompat = le32(&sb, S_INCOMPAT) | INCOMPAT_RECOVER;
-        sb[S_INCOMPAT..S_INCOMPAT + 4].copy_from_slice(&incompat.to_le_bytes());
+        let inodes = u64::from(record.free_inodes_count).saturating_add_signed(self.free_inodes);
+        record.free_inodes_count = inodes as u32;
+        record.feature_incompat |= INCOMPAT_RECOVER;
+        record.write(&mut sb).expect("the superblock is 1024 bytes");
         if self.target.checksum_seed.is_some() {
-            let crc = ferric_jbd2::crc32c(&[&sb[..S_CHECKSUM]]);
-            sb[S_CHECKSUM..].copy_from_slice(&crc.to_le_bytes());
+            let checksum_at = core::mem::offset_of!(crate::superblock::SuperblockWire, checksum);
+            let crc = ferric_jbd2::crc32c(&[&sb[..checksum_at]]);
+            record.checksum = crc;
+            record.write(&mut sb).expect("the superblock is 1024 bytes");
         }
         let (home, within) = self.superblock_home();
         self.block_mut(home)?[within..within + superblock::SIZE].copy_from_slice(&sb);

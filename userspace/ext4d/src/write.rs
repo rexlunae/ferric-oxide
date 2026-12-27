@@ -37,7 +37,7 @@
 //! tree (lengthening an extent, inserting one in a root or leaf with room, cutting the tree
 //! back); and `dir` adds an entry to a linear directory, growing it by a block when no block
 //! has room. The group descriptor, extent and directory records they read and write are
-//! declared in `ondisk`, with `simple_endian`'s `#[derive(Endianize)]`. Not done yet: growing an extent tree by a level or splitting a leaf, converting
+//! declared in the crate's `ondisk` module, with `simple_endian`'s `#[derive(Endianize)]`. Not done yet: growing an extent tree by a level or splitting a leaf, converting
 //! unwritten extents, block-mapped (ext3) files, hashed directories, holding the reserved
 //! blocks back, and quota updates (so allocation and creation on a `quota` volume are
 //! refused). [`check_writable`] tells, at mount time, whether a
@@ -71,23 +71,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ferric_abi::id::{Caller, mode_after_chown};
 
 use ferric_jbd2::{CommitTime, LogError, OpenError, Writer};
+use simple_endian::LittleEndian;
 use thiserror::Error;
 
 use crate::device::{ReadAt, Window, WindowError, WriteAt};
-use crate::inode::data::Data;
 use crate::inode::{
     GOOD_OLD_INODE_SIZE, I_ATIME, I_ATIME_EXTRA, I_CTIME, I_CTIME_EXTRA, I_EXTRA_ISIZE, I_MTIME,
-    I_MTIME_EXTRA, has_extra, le16,
+    I_MTIME_EXTRA, Inode, has_extra,
 };
-use crate::journal::map::{BlockMap, RO_COMPAT_METADATA_CSUM, Volume, le32};
+use crate::journal::map::{BlockMap, RO_COMPAT_METADATA_CSUM, Volume};
 use crate::journal::{
     self, BlockError, Journal, JournalError, open_journal, read_volume_superblock,
 };
-use crate::superblock::COMPAT_HAS_JOURNAL;
+use crate::superblock::{COMPAT_HAS_JOURNAL, Superblock};
+use crate::wire::{read_field, u32_bytes, write_field};
 
 mod dir;
 mod extents;
-mod ondisk;
 mod txn;
 
 use txn::Txn;
@@ -109,13 +109,8 @@ const RO_COMPAT_WRITABLE: u32 =
 
 /// `s_feature_incompat`: metadata checksums start from `s_checksum_seed`, not the UUID.
 const INCOMPAT_CSUM_SEED: u32 = 0x2000;
-/// Where the superblock keeps `s_uuid`.
-const S_UUID: usize = 0x68;
-/// Where the superblock keeps `s_checksum_seed`.
-const S_CHECKSUM_SEED: usize = 0x270;
-/// Where the superblock keeps `s_creator_os`, and the values whose inodes keep the high
-/// halves of the owner and group at `0x78` and `0x7A`.
-const S_CREATOR_OS: usize = 0x48;
+/// Values of `s_creator_os` whose inodes keep the high halves of the owner and group at
+/// `0x78` and `0x7A`.
 const CREATOR_LINUX: u32 = 0;
 const CREATOR_HURD: u32 = 1;
 /// `s_feature_ro_compat`: quota files count each owner's and group's blocks and inodes.
@@ -150,8 +145,6 @@ const RO_COMPAT_BIGALLOC: u32 = 0x200;
 const RO_COMPAT_PROJECT: u32 = 0x2000;
 /// `s_feature_incompat`: files may have extent trees, as every file this module makes does.
 const INCOMPAT_EXTENTS: u32 = 0x40;
-/// Where the superblock keeps `s_min_extra_isize`.
-const S_MIN_EXTRA_ISIZE: usize = 0x15C;
 /// `i_flags`: `i_block` holds an extent tree.
 const EXTENTS_FL: u32 = 0x8_0000;
 /// `i_flags`: `i_blocks` counts file-system blocks, not 512-byte sectors.
@@ -625,7 +618,8 @@ fn seal(target: &Target, number: u32, inode: &mut [u8]) {
 /// Checks that inode `number`, whose bytes are `inode`, is in use and passes its checksum,
 /// before anything is written for it.
 fn check_inode(target: &Target, number: u32, inode: &[u8]) -> Result<(), WriteError> {
-    if le16(inode, I_MODE) == 0 {
+    let record = Inode::decode(inode)?;
+    if record.mode == 0 {
         return Err(WriteError::FreeInode { number });
     }
     if let Some(seed) = target.checksum_seed {
@@ -697,23 +691,27 @@ fn put_permissions(inode: &mut [u8], permissions: u16) -> Result<(), WriteError>
     if permissions & !PERMISSION_BITS != 0 {
         return Err(WriteError::InvalidPermissions { bits: permissions });
     }
-    let mode = le16(inode, I_MODE) & !PERMISSION_BITS | permissions;
-    inode[I_MODE..I_MODE + 2].copy_from_slice(&mode.to_le_bytes());
+    let mode = Inode::decode(inode)?.mode & !PERMISSION_BITS | permissions;
+    write_field(inode, I_MODE, &LittleEndian::from(mode));
     Ok(())
 }
 
 /// The owner and group stored in the inode: the low halves, with the high halves when the
 /// volume's inodes have them.
 fn owner_of(target: &Target, inode: &[u8]) -> (u32, u32) {
-    let id = |low, high| {
-        let low = u32::from(le16(inode, low));
+    let record = Inode::read(inode).expect("an inode is at least its 128-byte prefix");
+    let id = |low: u16, high: u16| {
+        let low = u32::from(low);
         if target.high_ids {
-            u32::from(le16(inode, high)) << 16 | low
+            u32::from(high) << 16 | low
         } else {
             low
         }
     };
-    (id(I_UID, I_UID_HIGH), id(I_GID, I_GID_HIGH))
+    (
+        id(record.uid, record.uid_high),
+        id(record.gid, record.gid_high),
+    )
 }
 
 /// Stores `owner`'s owner and group in the inode, and drops its set-ID bits if it asks.
@@ -729,10 +727,12 @@ fn put_owner(
         return Err(WriteError::QuotaTracked { number });
     }
     put_ids(target, number, inode, new)?;
-    let mode = le16(inode, I_MODE);
+    let mode = Inode::read(inode)
+        .expect("an inode is at least its 128-byte prefix")
+        .mode;
     let kept = mode_after_chown(mode, mode & S_IFMT == S_IFREG, owner.caller);
     if kept != mode {
-        inode[I_MODE..I_MODE + 2].copy_from_slice(&kept.to_le_bytes());
+        write_field(inode, I_MODE, &LittleEndian::from(kept));
     }
     Ok(())
 }
@@ -747,11 +747,11 @@ fn put_ids(
 ) -> Result<(), WriteError> {
     for (id, low, high) in [(ids.0, I_UID, I_UID_HIGH), (ids.1, I_GID, I_GID_HIGH)] {
         if target.high_ids {
-            inode[high..high + 2].copy_from_slice(&((id >> 16) as u16).to_le_bytes());
+            write_field(inode, high, &LittleEndian::from((id >> 16) as u16));
         } else if id > 0xFFFF {
             return Err(WriteError::IdOutOfRange { number, id });
         }
-        inode[low..low + 2].copy_from_slice(&(id as u16).to_le_bytes());
+        write_field(inode, low, &LittleEndian::from(id as u16));
     }
     Ok(())
 }
@@ -1420,7 +1420,7 @@ pub fn create<R: WriteAt>(
     }
     let dir = volume.read_inode(window, parent)?;
     check_inode(&target, parent, &dir)?;
-    if le16(&dir, I_MODE) & S_IFMT != S_IFDIR {
+    if Inode::decode(&dir)?.mode & S_IFMT != S_IFDIR {
         return Err(WriteError::NotADirectory { number: parent });
     }
     let filetype = volume.incompat & crate::lookup::INCOMPAT_FILETYPE != 0;
@@ -1466,10 +1466,10 @@ fn new_inode(
     if size > GOOD_OLD_INODE_SIZE {
         let room = (size - GOOD_OLD_INODE_SIZE) as u16;
         let extra = NEW_EXTRA_ISIZE.max(target.min_extra_isize).min(room);
-        inode[I_EXTRA_ISIZE..I_EXTRA_ISIZE + 2].copy_from_slice(&extra.to_le_bytes());
+        write_field(&mut inode, I_EXTRA_ISIZE, &LittleEndian::from(extra));
     }
     let mode = S_IFREG | file.permissions;
-    inode[I_MODE..I_MODE + 2].copy_from_slice(&mode.to_le_bytes());
+    write_field(&mut inode, I_MODE, &LittleEndian::from(mode));
     put_ids(target, number, &mut inode, (file.uid, file.gid))?;
     for (field, extra) in [
         (I_ATIME, I_ATIME_EXTRA),
@@ -1482,38 +1482,44 @@ fn new_inode(
         }
         put_time_of(&mut inode, number, field, extra, Some(file.created))?;
     }
-    inode[I_LINKS_COUNT..I_LINKS_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
-    Data::read(&inode)?.put_flags(&mut inode, EXTENTS_FL)?;
+    write_field(&mut inode, I_LINKS_COUNT, &LittleEndian::from(1u16));
+    Inode::decode(&inode)?.put_flags(&mut inode, EXTENTS_FL)?;
     extents::init_root(&mut inode);
     let generation =
         (file.created.nanoseconds ^ (file.created.seconds as u32)).rotate_left(7) ^ number;
-    inode[I_GENERATION..I_GENERATION + 4].copy_from_slice(&generation.to_le_bytes());
+    write_field(&mut inode, I_GENERATION, &LittleEndian::from(generation));
     let projects = target.volume.ro_compat & RO_COMPAT_PROJECT != 0;
     if projects && has_extra(&inode, I_PROJID + 4) && has_extra(dir, I_PROJID + 4) {
-        inode[I_PROJID..I_PROJID + 4].copy_from_slice(&dir[I_PROJID..I_PROJID + 4]);
+        let projid = read_field::<LittleEndian<u32>>(dir, I_PROJID)
+            .expect("has_extra checked i_projid fits the parent inode");
+        write_field(&mut inode, I_PROJID, &projid);
     }
     Ok(inode)
 }
 
 /// The size in `i_size_lo` and `i_size_high`.
 fn size_of(inode: &[u8]) -> Result<u64, WriteError> {
-    Ok(Data::read(inode)?.size())
+    Ok(Inode::decode(inode)?.size())
 }
 
 /// The flags in `i_flags`.
 fn flags_of(inode: &[u8]) -> Result<u32, WriteError> {
-    Ok(Data::read(inode)?.flags)
+    Ok(Inode::decode(inode)?.flags)
 }
 
 /// The blocks counted in `i_blocks_lo` and `l_i_blocks_high`, in 512-byte units.
 fn blocks_of(inode: &[u8]) -> u64 {
-    u64::from(le16(inode, I_BLOCKS_HIGH)) << 32 | u64::from(le32(inode, I_BLOCKS_LO))
+    let record = Inode::read(inode).expect("an inode is at least its 128-byte prefix");
+    u64::from(record.blocks_high) << 32 | u64::from(record.blocks_lo)
 }
 
 fn put_blocks(inode: &mut [u8], blocks: u64) {
-    inode[I_BLOCKS_LO..I_BLOCKS_LO + 4].copy_from_slice(&(blocks as u32).to_le_bytes());
-    let high = (blocks >> 32) as u16;
-    inode[I_BLOCKS_HIGH..I_BLOCKS_HIGH + 2].copy_from_slice(&high.to_le_bytes());
+    write_field(inode, I_BLOCKS_LO, &LittleEndian::from(blocks as u32));
+    write_field(
+        inode,
+        I_BLOCKS_HIGH,
+        &LittleEndian::from((blocks >> 32) as u16),
+    );
 }
 
 /// Counts `count` more volume blocks of `block_size` bytes in the inode's `i_blocks`.
@@ -1531,10 +1537,11 @@ fn remove_blocks(inode: &mut [u8], block_size: u64, count: u64) {
 
 /// Checks that the data of inode `number` (`inode`) is one this module can write in place.
 fn check_data_writable(number: u32, inode: &[u8]) -> Result<(), WriteError> {
-    if le16(inode, I_MODE) & S_IFMT != S_IFREG {
+    let record = Inode::decode(inode)?;
+    if record.mode & S_IFMT != S_IFREG {
         return Err(WriteError::NotAFile { number });
     }
-    let flags = Data::read(inode)?.flags;
+    let flags = record.flags;
     let forbidden = flags & (IMMUTABLE_FL | APPEND_FL);
     if forbidden != 0 {
         return Err(WriteError::FileFlags {
@@ -1563,7 +1570,7 @@ fn put_size(target: &Target, number: u32, inode: &mut [u8], size: u64) -> Result
 /// Stores `size` in `i_size_lo` and `i_size_high`, unchecked: a directory's, which may use
 /// both halves without `large_file`.
 fn store_size(inode: &mut [u8], size: u64) -> Result<(), WriteError> {
-    Data::read(inode)?.put_size(inode, size)?;
+    Inode::decode(inode)?.put_size(inode, size)?;
     Ok(())
 }
 
@@ -1626,24 +1633,23 @@ fn writable_volume<R: ReadAt>(window: &Window<R>) -> Result<Target, WriteError> 
             });
         }
     }
+    let record = Superblock::read(&sb).expect("the superblock is 1024 bytes");
     let seed = (volume.ro_compat & RO_COMPAT_METADATA_CSUM != 0).then(|| {
         if volume.incompat & INCOMPAT_CSUM_SEED != 0 {
-            le32(&sb, S_CHECKSUM_SEED)
+            record.checksum_seed
         } else {
-            ferric_jbd2::crc32c(&[&sb[S_UUID..S_UUID + 16]])
+            ferric_jbd2::crc32c(&[&record.uuid[..]])
         }
     });
-    let high_ids = matches!(le32(&sb, S_CREATOR_OS), CREATOR_LINUX | CREATOR_HURD);
+    let high_ids = matches!(record.creator_os, CREATOR_LINUX | CREATOR_HURD);
     let gdt_csum = seed.is_none() && volume.ro_compat & RO_COMPAT_GDT_CSUM != 0;
-    let mut uuid = [0; 16];
-    uuid.copy_from_slice(&sb[S_UUID..S_UUID + 16]);
     Ok(Target {
         volume,
         checksum_seed: seed,
         high_ids,
         gdt_csum,
-        uuid,
-        min_extra_isize: le16(&sb, S_MIN_EXTRA_ISIZE),
+        uuid: record.uuid,
+        min_extra_isize: record.min_extra_isize,
     })
 }
 
@@ -1676,19 +1682,28 @@ fn put_time(inode: &mut [u8], field: usize, extra: usize, time: Timestamp) -> Op
             return None;
         }
         let encoded = time.nanoseconds << 2 | epoch as u32;
-        inode[extra..extra + 4].copy_from_slice(&encoded.to_le_bytes());
+        write_field(inode, extra, &LittleEndian::from(encoded));
     } else if epoch != 0 {
         return None;
     }
-    inode[field..field + 4].copy_from_slice(&low.to_le_bytes());
+    write_field(inode, field, &LittleEndian::from(low as u32));
     Some(())
 }
 
 /// The checksum stored in the inode: both halves, or the low one without `i_checksum_hi`.
 fn stored_checksum(inode: &[u8]) -> u32 {
-    let low = u32::from(le16(inode, I_CHECKSUM_LO));
+    let low = u32::from(
+        read_field::<LittleEndian<u16>>(inode, I_CHECKSUM_LO)
+            .expect("an inode holds l_i_checksum_lo")
+            .to_native(),
+    );
     if has_extra(inode, I_CHECKSUM_HI + 2) {
-        u32::from(le16(inode, I_CHECKSUM_HI)) << 16 | low
+        u32::from(
+            read_field::<LittleEndian<u16>>(inode, I_CHECKSUM_HI)
+                .expect("has_extra checked i_checksum_hi fits the inode")
+                .to_native(),
+        ) << 16
+            | low
     } else {
         low
     }
@@ -1703,23 +1718,23 @@ fn inode_checksum(seed: u32, number: u32, inode: &[u8]) -> u32 {
     if hi {
         copy[I_CHECKSUM_HI..I_CHECKSUM_HI + 2].fill(0);
     }
+    let number = u32_bytes(number);
     let crc = ferric_jbd2::crc32c_seeded(
         seed,
-        &[
-            &number.to_le_bytes(),
-            &inode[I_GENERATION..I_GENERATION + 4],
-            &copy,
-        ],
+        &[&number, &inode[I_GENERATION..I_GENERATION + 4], &copy],
     );
     if hi { crc } else { crc & 0xFFFF }
 }
 
 /// Stores `checksum` (from [`inode_checksum`]) in the inode.
 fn put_checksum(inode: &mut [u8], checksum: u32) {
-    inode[I_CHECKSUM_LO..I_CHECKSUM_LO + 2].copy_from_slice(&(checksum as u16).to_le_bytes());
+    write_field(inode, I_CHECKSUM_LO, &LittleEndian::from(checksum as u16));
     if has_extra(inode, I_CHECKSUM_HI + 2) {
-        let high = (checksum >> 16) as u16;
-        inode[I_CHECKSUM_HI..I_CHECKSUM_HI + 2].copy_from_slice(&high.to_le_bytes());
+        write_field(
+            inode,
+            I_CHECKSUM_HI,
+            &LittleEndian::from((checksum >> 16) as u16),
+        );
     }
 }
 
@@ -1732,8 +1747,20 @@ mod tests {
 
     fn inode(extra_isize: u16) -> Vec<u8> {
         let mut inode = vec![0; 256];
-        inode[I_EXTRA_ISIZE..I_EXTRA_ISIZE + 2].copy_from_slice(&extra_isize.to_le_bytes());
+        write_field(&mut inode, I_EXTRA_ISIZE, &LittleEndian::from(extra_isize));
         inode
+    }
+
+    fn read_u16(inode: &[u8], at: usize) -> u16 {
+        read_field::<LittleEndian<u16>>(inode, at)
+            .expect("the inode holds the field")
+            .to_native()
+    }
+
+    fn read_u32(inode: &[u8], at: usize) -> u32 {
+        read_field::<LittleEndian<u32>>(inode, at)
+            .expect("the inode holds the field")
+            .to_native()
     }
 
     fn time(seconds: i64, nanoseconds: u32) -> Timestamp {
@@ -1746,7 +1773,7 @@ mod tests {
     #[test]
     fn only_plain_regular_files_take_data() {
         let mut inode = vec![0; 256];
-        inode[I_MODE..I_MODE + 2].copy_from_slice(&(S_IFREG | 0o644).to_le_bytes());
+        write_field(&mut inode, I_MODE, &LittleEndian::from(S_IFREG | 0o644u16));
         check_data_writable(12, &inode).expect("a regular file");
         for (flags, refused) in [
             (IMMUTABLE_FL, true),
@@ -1756,7 +1783,7 @@ mod tests {
             (VERITY_FL, false),
             (INLINE_DATA_FL, false),
         ] {
-            inode[I_FLAGS..I_FLAGS + 4].copy_from_slice(&(0x8_0000 | flags).to_le_bytes());
+            write_field(&mut inode, I_FLAGS, &LittleEndian::from(0x8_0000 | flags));
             let err = check_data_writable(12, &inode).expect_err("refused");
             if refused {
                 assert!(matches!(err, WriteError::FileFlags { flags: f, .. } if f == flags));
@@ -1764,8 +1791,8 @@ mod tests {
                 assert!(matches!(err, WriteError::UnsupportedFile { flags: f, .. } if f == flags));
             }
         }
-        inode[I_FLAGS..I_FLAGS + 4].fill(0);
-        inode[I_MODE..I_MODE + 2].copy_from_slice(&0o40_755u16.to_le_bytes());
+        write_field(&mut inode, I_FLAGS, &LittleEndian::from(0u32));
+        write_field(&mut inode, I_MODE, &LittleEndian::from(0o40_755u16));
         assert!(matches!(
             check_data_writable(2, &inode),
             Err(WriteError::NotAFile { number: 2 })
@@ -1775,15 +1802,15 @@ mod tests {
     #[test]
     fn put_permissions_keeps_the_file_type() {
         let mut inode = vec![0; 256];
-        inode[I_MODE..I_MODE + 2].copy_from_slice(&(S_IFREG | 0o644).to_le_bytes());
+        write_field(&mut inode, I_MODE, &LittleEndian::from(S_IFREG | 0o644u16));
         put_permissions(&mut inode, 0o4750).expect("permission bits");
-        assert_eq!(le16(&inode, I_MODE), S_IFREG | 0o4750);
+        assert_eq!(read_u16(&inode, I_MODE), S_IFREG | 0o4750);
         assert!(matches!(
             put_permissions(&mut inode, S_IFREG | 0o644),
             Err(WriteError::InvalidPermissions { bits }) if bits == S_IFREG | 0o644
         ));
         assert_eq!(
-            le16(&inode, I_MODE),
+            read_u16(&inode, I_MODE),
             S_IFREG | 0o4750,
             "a refused mode writes nothing"
         );
@@ -1808,8 +1835,8 @@ mod tests {
                 time(seconds, 999_999_999),
             )
             .expect("fits");
-            assert_eq!(le32(&inode, I_MTIME) as i32, low, "{seconds}");
-            let extra = le32(&inode, I_MTIME_EXTRA);
+            assert_eq!(read_u32(&inode, I_MTIME) as i32, low, "{seconds}");
+            let extra = read_u32(&inode, I_MTIME_EXTRA);
             assert_eq!((extra & 3, extra >> 2), (epoch, 999_999_999), "{seconds}");
             let decoded = i64::from(low) + (i64::from(extra & 3) << 32);
             assert_eq!(decoded, seconds);
@@ -1836,7 +1863,7 @@ mod tests {
     fn without_the_extra_fields_times_are_32_bit_seconds() {
         for mut inode in [vec![0; 128], inode(4)] {
             put_time(&mut inode, I_ATIME, I_ATIME_EXTRA, time(-5, 7)).expect("fits");
-            assert_eq!(le32(&inode, I_ATIME) as i32, -5);
+            assert_eq!(read_u32(&inode, I_ATIME) as i32, -5);
             assert!(inode[128..].iter().skip(4).all(|&b| b == 0));
             assert!(put_time(&mut inode, I_ATIME, I_ATIME_EXTRA, time(1 << 31, 0)).is_none());
         }

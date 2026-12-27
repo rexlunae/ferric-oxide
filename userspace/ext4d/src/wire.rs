@@ -81,7 +81,81 @@ pub(crate) fn read_field<T: Field>(bytes: &[u8], at: usize) -> Option<T> {
 /// # Panics
 ///
 /// Panics if `bytes` is too short to hold the field.
+#[cfg(any(feature = "write", test))]
 pub(crate) fn write_field<T: Field>(bytes: &mut [u8], at: usize, field: &T) {
     let mut sink = Sink { bytes, at };
     field.write(&mut sink);
+}
+
+/// The little-endian bytes of `value`, for checksums over on-disk integers.
+#[cfg(any(feature = "write", test))]
+pub(crate) fn u32_bytes(value: u32) -> [u8; 4] {
+    let mut out = [0; 4];
+    write_field(&mut out, 0, &LittleEndian::from(value));
+    out
+}
+
+/// Defines a fixed-size little-endian record: its native layout, the generated wire type, and
+/// conversions between the record's bytes and its native fields.
+///
+/// The bracketed attribute list is applied to the byte-encoding methods; records whose
+/// encoding is only needed with `write` pass `#[cfg(any(feature = "write", test))]` there so
+/// other builds do not carry an unused method.
+macro_rules! wire_record {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident, $wire:ident, $size:expr,
+        [$(#[$write:meta])*],
+        { $($field:ident: $ty:tt),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(simple_endian::Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+        #[endian(le)]
+        #[repr(C)]
+        $vis struct $name {
+            $(pub(crate) $field: $ty,)*
+        }
+
+        impl $name {
+            /// Reads the record from the start of `bytes`, or `None` when `bytes` is shorter
+            /// than the record.
+            pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
+                let bytes = bytes.get(..$size)?;
+                Some(
+                    $wire {
+                        $($field: $crate::wire::Field::read(
+                            &bytes[core::mem::offset_of!($wire, $field)..],
+                        )?,)*
+                    }
+                    .into(),
+                )
+            }
+
+            $(#[$write])*
+            /// Writes the record to the start of `bytes`, or `None` when `bytes` is shorter
+            /// than the record.
+            pub(crate) fn write(self, bytes: &mut [u8]) -> Option<()> {
+                let bytes = bytes.get_mut(..$size)?;
+                let wire: $wire = self.into();
+                let mut sink = $crate::wire::Sink { bytes, at: 0 };
+                $($crate::wire::Field::write(&wire.$field, &mut sink);)*
+                debug_assert_eq!(sink.at, $size);
+                Some(())
+            }
+        }
+
+        const _: () = assert!(core::mem::size_of::<$wire>() == $size);
+    };
+}
+
+pub(crate) use wire_record;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_u32_checksum_input_is_little_endian() {
+        assert_eq!(u32_bytes(0x0102_0304), [4, 3, 2, 1]);
+    }
 }

@@ -24,10 +24,11 @@
 //! node's checksum tail was checked against volumes made by e2fsprogs 1.47's `mke2fs`. No
 //! code here comes from the Linux kernel or from e2fsprogs.
 
-use super::ondisk::{ExtentHeader, ExtentIndex, ExtentLeaf, ExtentTail, Record};
 use super::txn::Txn;
 use super::{I_GENERATION, WriteError};
 use crate::device::ReadAt;
+use crate::ondisk::{ExtentHeader, ExtentIndex, ExtentLeaf, ExtentTail, Record};
+use crate::wire::u32_bytes;
 
 /// Where an inode keeps `i_block`, and its length.
 pub(super) const I_BLOCK: usize = 0x28;
@@ -471,13 +472,10 @@ fn write_node<R: ReadAt>(
 /// A node block's checksum: CRC32C from the seed over the inode number, `i_generation` and
 /// the node up to its tail.
 fn node_checksum(seed: u32, number: u32, inode: &[u8], node: &[u8]) -> u32 {
+    let number = u32_bytes(number);
     ferric_jbd2::crc32c_seeded(
         seed,
-        &[
-            &number.to_le_bytes(),
-            &inode[I_GENERATION..I_GENERATION + 4],
-            node,
-        ],
+        &[&number, &inode[I_GENERATION..I_GENERATION + 4], node],
     )
 }
 
