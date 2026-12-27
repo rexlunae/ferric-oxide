@@ -13,7 +13,10 @@ alloc = []
 # Explicit versions matching the root Cargo.toml's [workspace.dependencies] so
 # separate workspaces (crates/kernel, userspace/*) can depend on this crate by path.
 bitflags = { version = "2", default-features = false }
-simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
+# Little-endian wire records (`#[derive(Endianize)]`): the derive, endian wrappers,
+# integer and byte impls, and the no_std slice read/write codec. Never enable
+# `io-std`: features unify across the graph and this crate is `no_std`.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "byte_impls", "io-core"] }
 thiserror = { version = "2", default-features = false }
 
 [lints.clippy]

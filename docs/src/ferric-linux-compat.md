@@ -204,7 +204,9 @@ rules.
     `rt_sigframe`), Linux↔Redox errno and status flag mapping, `proc:<id>/abi`
     wire config/status codecs, ELF64 ABI detection, initial stack/`auxv`
     serialization, and `/proc`, `/sys`, `/dev`, and sysroot path contracts with
-    host unit tests.
+    host unit tests. Multi-byte wire records (the `proc:<id>/abi` headers and
+    ELF64 records) use private `simple_endian` `Endianize` little-endian layouts
+    read through its no_std `FromSlice` codec, with literal-byte fixture tests.
   - `userspace/linuxfs` (`recipes/core/ferric-linuxfs`, added automatically
     when `kernel.linux_abi = true`): clean-room `#![forbid(unsafe_code)]` Rust
     userspace scheme daemons started via `init.d` (`05_procfsd.service`,
