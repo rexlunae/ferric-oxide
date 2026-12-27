@@ -19,8 +19,11 @@ use alloc::boxed::Box;
 use aes::cipher::consts::U16;
 use aes::cipher::{BlockCipher, BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit};
 use aes::{Aes128, Aes256};
+use simple_endian::LittleEndian;
 use thiserror::Error;
 use xts_mode::{Xts128, get_tweak_default};
+
+use crate::wire;
 
 /// The sector size key material is encrypted in.
 pub const KEY_MATERIAL_SECTOR: usize = 512;
@@ -134,7 +137,7 @@ impl DataCipher {
         } else {
             iv
         };
-        let tweak = u128::from(iv).to_le_bytes();
+        let tweak: [u8; 16] = wire::encode(&LittleEndian::from(u128::from(iv)));
         match &self.key {
             DataKey::Aes128(xts) => xts.decrypt_sector(sector, tweak),
             DataKey::Aes256(xts) => xts.decrypt_sector(sector, tweak),

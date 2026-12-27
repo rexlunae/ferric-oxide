@@ -8,8 +8,9 @@ use alloc::string::String;
 
 use thiserror::Error;
 
-use crate::bytes::{be16, be32, c_string};
+use crate::bytes::c_string;
 use crate::hash::HashAlg;
+use crate::wire::record;
 
 /// The size of the LUKS1 header, in bytes.
 pub const HEADER_LEN: usize = 592;
@@ -34,8 +35,47 @@ pub const MAX_KEY_BYTES: u32 = 64;
 /// reader allocate gigabytes of key material.
 pub const MAX_STRIPES: u32 = 65_536;
 
-const SLOT_OFFSET: usize = 208;
-const SLOT_LEN: usize = 48;
+record!(
+    /// The fixed 208-byte prefix of a LUKS1 header (specification figure 1).
+    Luks1Header,
+    Luks1HeaderWire,
+    208,
+    {
+        magic: [u8; 6],
+        version: u16,
+        cipher_name: [u8; 32],
+        cipher_mode: [u8; 32],
+        hash_spec: [u8; 32],
+        payload_offset: u32,
+        key_bytes: u32,
+        mk_digest: [u8; DIGEST_LEN],
+        mk_digest_salt: [u8; SALT_LEN],
+        mk_digest_iterations: u32,
+        uuid: [u8; 40],
+    }
+);
+
+record!(
+    /// One 48-byte LUKS1 key slot (specification figure 2).
+    Luks1Keyslot,
+    Luks1KeyslotWire,
+    48,
+    {
+        state: u32,
+        iterations: u32,
+        salt: [u8; SALT_LEN],
+        key_material_offset: u32,
+        stripes: u32,
+    }
+);
+
+const SLOT_OFFSET: usize = core::mem::size_of::<Luks1HeaderWire>();
+const SLOT_LEN: usize = core::mem::size_of::<Luks1KeyslotWire>();
+const _: () = {
+    assert!(SLOT_OFFSET == 208);
+    assert!(SLOT_LEN == 48);
+    assert!(SLOT_OFFSET + KEY_SLOTS * SLOT_LEN == HEADER_LEN);
+};
 
 /// A parsed LUKS1 header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,21 +124,21 @@ impl Luks1 {
     ///
     /// A [`Luks1Error`] naming the first field that is not valid.
     pub fn parse(header: &[u8; HEADER_LEN]) -> Result<Self, Luks1Error> {
-        if header[..6] != MAGIC {
+        let record =
+            Luks1Header::read(header).expect("a 592-byte header holds the fixed header fields");
+        if record.magic != MAGIC {
             return Err(Luks1Error::Magic);
         }
-        let version = be16(header, 6);
-        if version != 1 {
-            return Err(Luks1Error::Version(version));
+        if record.version != 1 {
+            return Err(Luks1Error::Version(record.version));
         }
-        let string =
-            |offset, len, field| c_string(header, offset, len).ok_or(Luks1Error::String { field });
-        let key_bytes = be32(header, 108);
-        if key_bytes == 0 || key_bytes > MAX_KEY_BYTES {
-            return Err(Luks1Error::KeyBytes(key_bytes));
+        let string = |field: &[u8], name: &'static str| {
+            c_string(field).ok_or(Luks1Error::String { field: name })
+        };
+        if record.key_bytes == 0 || record.key_bytes > MAX_KEY_BYTES {
+            return Err(Luks1Error::KeyBytes(record.key_bytes));
         }
-        let mk_digest_iterations = be32(header, 164);
-        if mk_digest_iterations == 0 {
+        if record.mk_digest_iterations == 0 {
             return Err(Luks1Error::DigestIterations);
         }
         let mut keyslots = [Keyslot {
@@ -112,15 +152,15 @@ impl Luks1 {
             *slot = parse_slot(header, index)?;
         }
         Ok(Self {
-            cipher_name: string(8, 32, "cipher-name")?,
-            cipher_mode: string(40, 32, "cipher-mode")?,
-            hash: HashAlg::from_name(&string(72, 32, "hash-spec")?),
-            payload_offset: be32(header, 104),
-            key_bytes,
-            mk_digest: header[112..132].try_into().expect("20-byte field"),
-            mk_digest_salt: header[132..164].try_into().expect("32-byte field"),
-            mk_digest_iterations,
-            uuid: string(168, 40, "uuid")?,
+            cipher_name: string(&record.cipher_name, "cipher-name")?,
+            cipher_mode: string(&record.cipher_mode, "cipher-mode")?,
+            hash: HashAlg::from_name(&string(&record.hash_spec, "hash-spec")?),
+            payload_offset: record.payload_offset,
+            key_bytes: record.key_bytes,
+            mk_digest: record.mk_digest,
+            mk_digest_salt: record.mk_digest_salt,
+            mk_digest_iterations: record.mk_digest_iterations,
+            uuid: string(&record.uuid, "uuid")?,
             keyslots,
         })
     }
@@ -133,19 +173,19 @@ impl Luks1 {
 
 fn parse_slot(header: &[u8], index: usize) -> Result<Keyslot, Luks1Error> {
     let base = SLOT_OFFSET + index * SLOT_LEN;
-    let enabled = match be32(header, base) {
+    let record = Luks1Keyslot::read(&header[base..])
+        .expect("each of the eight key slots fits in the 592-byte header");
+    let enabled = match record.state {
         KEY_ENABLED => true,
         KEY_DISABLED => false,
         value => return Err(Luks1Error::SlotState { slot: index, value }),
     };
     let slot = Keyslot {
         enabled,
-        iterations: be32(header, base + 4),
-        salt: header[base + 8..base + 40]
-            .try_into()
-            .expect("32-byte field"),
-        key_material_offset: be32(header, base + 40),
-        stripes: be32(header, base + 44),
+        iterations: record.iterations,
+        salt: record.salt,
+        key_material_offset: record.key_material_offset,
+        stripes: record.stripes,
     };
     if !enabled {
         return Ok(slot);
@@ -220,30 +260,99 @@ pub enum Luks1Error {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use core::mem::size_of;
+
+    use crate::wire::padded;
+
     use super::*;
 
     /// A valid header with slot 0 enabled, for tests to mutate.
     pub(crate) fn header() -> [u8; HEADER_LEN] {
         let mut h = [0u8; HEADER_LEN];
-        h[..6].copy_from_slice(&MAGIC);
-        h[6..8].copy_from_slice(&1u16.to_be_bytes());
-        h[8..11].copy_from_slice(b"aes");
-        h[40..51].copy_from_slice(b"xts-plain64");
-        h[72..78].copy_from_slice(b"sha256");
-        h[104..108].copy_from_slice(&4096u32.to_be_bytes());
-        h[108..112].copy_from_slice(&32u32.to_be_bytes());
-        h[164..168].copy_from_slice(&1000u32.to_be_bytes());
-        h[168..172].copy_from_slice(b"uuid");
-        for slot in 0..KEY_SLOTS {
-            let base = SLOT_OFFSET + slot * SLOT_LEN;
-            let state = if slot == 0 { KEY_ENABLED } else { KEY_DISABLED };
-            h[base..base + 4].copy_from_slice(&state.to_be_bytes());
-            h[base + 4..base + 8].copy_from_slice(&1000u32.to_be_bytes());
-            let offset = 8 + 256 * slot as u32;
-            h[base + 40..base + 44].copy_from_slice(&offset.to_be_bytes());
-            h[base + 44..base + 48].copy_from_slice(&4000u32.to_be_bytes());
+        let header = Luks1Header {
+            magic: MAGIC,
+            version: 1,
+            cipher_name: padded(b"aes"),
+            cipher_mode: padded(b"xts-plain64"),
+            hash_spec: padded(b"sha256"),
+            payload_offset: 4096,
+            key_bytes: 32,
+            mk_digest: [0; DIGEST_LEN],
+            mk_digest_salt: [0; SALT_LEN],
+            mk_digest_iterations: 1000,
+            uuid: padded(b"uuid"),
+        };
+        h[..size_of::<Luks1HeaderWire>()].copy_from_slice(&header.bytes());
+        for index in 0..KEY_SLOTS {
+            let base = SLOT_OFFSET + index * SLOT_LEN;
+            let state = if index == 0 {
+                KEY_ENABLED
+            } else {
+                KEY_DISABLED
+            };
+            let offset = 8 + 256 * index as u32;
+            let slot = Luks1Keyslot {
+                state,
+                iterations: 1000,
+                salt: [0; SALT_LEN],
+                key_material_offset: offset,
+                stripes: 4000,
+            };
+            h[base..base + size_of::<Luks1KeyslotWire>()].copy_from_slice(&slot.bytes());
         }
         h
+    }
+
+    #[test]
+    fn luks1_wire_records_have_exact_big_endian_bytes() {
+        let header = Luks1Header {
+            magic: MAGIC,
+            version: 0x0102,
+            cipher_name: [0x03; 32],
+            cipher_mode: [0x04; 32],
+            hash_spec: [0x05; 32],
+            payload_offset: 0x1112_1314,
+            key_bytes: 0x2122_2324,
+            mk_digest: [0x33; DIGEST_LEN],
+            mk_digest_salt: [0x44; SALT_LEN],
+            mk_digest_iterations: 0x5152_5354,
+            uuid: [0x06; 40],
+        };
+        let fixture = [
+            0x4c, 0x55, 0x4b, 0x53, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+            0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+            0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x04, 0x04,
+            0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+            0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+            0x04, 0x04, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+            0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+            0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x11, 0x12, 0x13, 0x14, 0x21, 0x22, 0x23, 0x24,
+            0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+            0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
+            0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
+            0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x51, 0x52, 0x53, 0x54,
+            0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+            0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+            0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+        ];
+        assert_eq!(header.bytes(), fixture);
+        assert_eq!(Luks1Header::read(&fixture), Some(header));
+
+        let slot = Luks1Keyslot {
+            state: KEY_ENABLED,
+            iterations: 0x0102_0304,
+            salt: [0xaa; SALT_LEN],
+            key_material_offset: 0x1112_1314,
+            stripes: 0x2122_2324,
+        };
+        let fixture = [
+            0x00, 0xac, 0x71, 0xf3, 0x01, 0x02, 0x03, 0x04, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x11, 0x12,
+            0x13, 0x14, 0x21, 0x22, 0x23, 0x24,
+        ];
+        assert_eq!(slot.bytes(), fixture);
+        assert_eq!(Luks1Keyslot::read(&fixture), Some(slot));
     }
 
     #[test]

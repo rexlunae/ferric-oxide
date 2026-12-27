@@ -20,6 +20,7 @@ subtle = { version = "2.6", default-features = false }
 # Not inherited from the host workspace: recipes (ferric-blockd) build this crate through a
 # symlink outside that workspace, where `workspace = true` cannot be resolved. Keep the
 # version in step with the root Cargo.toml's [workspace.dependencies].
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 thiserror = { version = "2", default-features = false }
 xts-mode = { version = "0.5", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
