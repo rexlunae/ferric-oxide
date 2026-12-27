@@ -13,7 +13,10 @@ etherparse = "0.21"
 ferric-netq = { path = "../../../../crates/netq" }
 ferric-regbuf = { path = "../../../../crates/regbuf" }
 ferric-ring = { path = "../../../../crates/ring" }
-simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "big_endian", "byte_impls", "io-std"] }
+# Do not enable `io-std`: features unify across the graph, and `ferric-netq` is `no_std`;
+# `Endianize` expands its `std::io` impls into that crate when `io-std` is on, which cannot
+# resolve `::std`. The TFTP helpers use the `io-core` slice codec instead.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "big_endian", "byte_impls", "io-core"] }
 
 [target.'cfg(target_os = "redox")'.dependencies]
 libc = "0.2"
