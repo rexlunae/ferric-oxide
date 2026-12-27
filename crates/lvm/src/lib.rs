@@ -43,6 +43,8 @@
 
 extern crate alloc;
 
+mod wire;
+
 pub mod crc;
 pub mod label;
 pub mod map;
