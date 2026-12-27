@@ -13,6 +13,7 @@ use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{SchemeWrapper, Smolnetd, SocketSet};
 use crate::port_set::PortSet;
 use crate::router::Router;
+use crate::wire::{IcmpEchoPrefix, ICMP_ECHO_PREFIX_BYTES};
 
 pub type IcmpScheme = SchemeWrapper<IcmpSocket<'static>>;
 
@@ -176,15 +177,13 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
         } else if self.can_send() {
             match file.data.socket_type {
                 IcmpSocketType::Echo => {
-                    if buf.len() < size_of::<u16>() {
+                    let Some(prefix) = IcmpEchoPrefix::read(buf) else {
                         return Err(SyscallError::new(syscall::EINVAL));
-                    }
-                    let (&seq_buf, payload) = buf.split_first_chunk::<2>().unwrap();
-                    let seq_no = u16::from_be_bytes(seq_buf);
+                    };
                     let icmp_repr = Icmpv4Repr::EchoRequest {
                         ident: file.data.ident,
-                        seq_no,
-                        data: payload,
+                        seq_no: prefix.seq_no(),
+                        data: &buf[ICMP_ECHO_PREFIX_BYTES..],
                     };
 
                     let icmp_payload = self
@@ -219,16 +218,14 @@ impl<'a> SchemeSocket for IcmpSocket<'a> {
             let icmp_repr = Icmpv4Repr::parse(&icmp_packet, &Default::default()).unwrap();
 
             if let Icmpv4Repr::EchoReply { seq_no, data, .. } = icmp_repr {
-                if buf.len() < size_of::<u16>() + data.len() {
+                if buf.len() < ICMP_ECHO_PREFIX_BYTES + data.len() {
                     return Err(SyscallError::new(syscall::EINVAL));
                 }
-                buf[0..2].copy_from_slice(&seq_no.to_be_bytes());
+                IcmpEchoPrefix::new(seq_no).write(buf);
+                buf[ICMP_ECHO_PREFIX_BYTES..ICMP_ECHO_PREFIX_BYTES + data.len()]
+                    .copy_from_slice(data);
 
-                for i in 0..data.len() {
-                    buf[size_of::<u16>() + i] = data[i];
-                }
-
-                return Ok(size_of::<u16>() + data.len());
+                return Ok(ICMP_ECHO_PREFIX_BYTES + data.len());
             }
         }
 

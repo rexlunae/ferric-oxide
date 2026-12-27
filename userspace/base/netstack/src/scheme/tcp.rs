@@ -10,6 +10,7 @@ use syscall::{self, Error as SyscallError, Result as SyscallResult};
 use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
 use super::{parse_endpoint, SchemeWrapper, SocketSet};
 use crate::port_set::PortSet;
+use crate::wire::{RecvMsgHeader, RecvMsgLength, USIZE_WIRE_BYTES};
 
 const SO_SNDBUF: usize = 7;
 const SO_RCVBUF: usize = 8;
@@ -314,23 +315,12 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
         if !socket_file.read_enabled {
             Ok(0)
         } else if self.can_recv(&socket_file.data) {
-            let usize_length = size_of::<usize>();
-            let prepared_name_len = usize::from_le_bytes(
-                how[0..usize_length]
-                    .try_into()
-                    .map_err(|_| SyscallError::new(syscall::EINVAL))?,
-            );
-            let prepared_whole_iov_size = usize::from_le_bytes(
-                how[usize_length..2 * usize_length]
-                    .try_into()
-                    .map_err(|_| SyscallError::new(syscall::EINVAL))?,
-            );
-            let prepared_msg_controllen = usize::from_le_bytes(
-                how[2 * usize_length..3 * usize_length]
-                    .try_into()
-                    .map_err(|_| SyscallError::new(syscall::EINVAL))?,
-            );
-            if 3 * usize_length
+            let header =
+                RecvMsgHeader::read(how).ok_or_else(|| SyscallError::new(syscall::EINVAL))?;
+            let prepared_name_len = header.name_len;
+            let prepared_whole_iov_size = header.iov_size;
+            let prepared_msg_controllen = header.controllen;
+            if 3 * USIZE_WIRE_BYTES
                 + prepared_name_len
                 + prepared_msg_controllen
                 + prepared_whole_iov_size
@@ -344,18 +334,18 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
                 None => String::from("/scheme/tcp/0.0.0.0:0"),
             };
 
-            how[..usize_length].copy_from_slice(&address.len().to_le_bytes());
-            how[usize_length..address.len() + usize_length].copy_from_slice(&address.as_bytes());
+            RecvMsgLength::new(address.len()).write(how);
+            how[USIZE_WIRE_BYTES..address.len() + USIZE_WIRE_BYTES]
+                .copy_from_slice(address.as_bytes());
             let payload_length = self
                 .recv_slice(
-                    &mut how[address.len() + 2 * usize_length
-                        ..address.len() + 2 * usize_length + prepared_whole_iov_size],
+                    &mut how[address.len() + 2 * USIZE_WIRE_BYTES
+                        ..address.len() + 2 * USIZE_WIRE_BYTES + prepared_whole_iov_size],
                 )
                 .unwrap();
-            how[address.len() + usize_length..address.len() + 2 * usize_length]
-                .copy_from_slice(&payload_length.to_le_bytes());
+            RecvMsgLength::new(payload_length).write(&mut how[address.len() + USIZE_WIRE_BYTES..]);
 
-            Ok(address.len() + 2 * usize_length + prepared_whole_iov_size)
+            Ok(address.len() + 2 * USIZE_WIRE_BYTES + prepared_whole_iov_size)
         } else if socket_file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK
             || flags & flag::MSG_DONTWAIT as usize != 0
         {
