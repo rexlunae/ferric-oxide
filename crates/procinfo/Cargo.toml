@@ -6,6 +6,8 @@ license = "MIT"
 description = "The line format of the kernel's per-process introspection file, /scheme/sys/proc"
 
 [dependencies]
+# Little-endian `ImageRecord` wire layout (`#[derive(Endianize)]` and `FromSlice` slice codec):
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "byte_impls", "io-core"] }
 
 [features]
 default = []
