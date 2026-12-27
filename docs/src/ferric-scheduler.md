@@ -1016,4 +1016,3 @@ tests and publish actual results, never this document.
 [seL4 MCS scheduling-context donation]: https://docs.sel4.systems/Tutorials/mcs.html
 [QNX message priority inheritance]: https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.sys_arch/topic/ipc_Priority_inheritance_messages.html
 [bandwidth-inheritance research]: https://retis.santannapisa.it/~lipari/papers/lipari_lamastra_abeni_bwi.pdf
-
