@@ -911,7 +911,10 @@ memory layout, the 64-byte SQE and 32-byte CQE, opcodes (the kernel's scheme
 request numbers, so `Read` is 5 in both), flags, notify modes, chain rules and
 the scheme's calls. It is `no_std` with no `unsafe` code, and the kernel,
 bootstrap and clients all use it. The kernel side is
-`crates/kernel/src/scheme/ring.rs`.
+`crates/kernel/src/scheme/ring.rs`. The ring memory is a native-endian 64-bit
+word layout accessed atomically by both sides on the same machine; its magic
+word is the fixed little-endian word spelling `FRNG` followed by four zero
+bytes, pinned by literal-byte fixture tests through `simple_endian`.
 
 1. Open `ring` beneath the scheme root. `Request::Setup` allocates the ring:
    one header page, then the SQ and CQ slots, each on pages of its own. Entry

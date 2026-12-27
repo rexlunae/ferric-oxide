@@ -60,6 +60,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "simple_endian",
 ]
 
 [[package]]

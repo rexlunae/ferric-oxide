@@ -930,6 +930,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "simple_endian",
 ]
 
 [[package]]

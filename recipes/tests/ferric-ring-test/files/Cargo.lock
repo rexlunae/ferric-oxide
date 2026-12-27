@@ -17,6 +17,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "simple_endian",
 ]
 
 [[package]]
@@ -62,3 +63,9 @@ checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
+
+[[package]]
+name = "simple_endian"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fefb7154bf9471272770ebfc50bc8ce4c52b8394ac189288655966948ad611fa"

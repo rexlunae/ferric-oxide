@@ -7,6 +7,10 @@ description = "The shared submission/completion ring format of Ferric Oxide's sc
 
 [dependencies]
 bitflags = { version = "2", default-features = false }
+# Little-endian magic word encoding (`LittleEndian<u64>` and its no_std `FromSlice` codec).
+# `io-core` only: `io-std` enables std IO in the dependency graph and must stay out of this
+# `no_std` crate.
+simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls", "io-core"] }
 
 [features]
 default = []
