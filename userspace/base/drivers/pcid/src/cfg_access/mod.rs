@@ -5,10 +5,21 @@ use common::io::{Io, MmioPtr};
 use common::{MemoryType, PhysBorrowed, Prot};
 use fdt::Fdt;
 use pci_types::{ConfigRegionAccess, PciAddress};
+use simple_endian::{BigEndian, Endianize};
 
 use self::fallback::Pci;
 
 mod fallback;
+
+/// Decodes a big-endian 32-bit cell from a device-tree property.
+fn be_u32(bytes: &[u8]) -> u32 {
+    let raw = u32::from_ne_bytes(
+        bytes
+            .try_into()
+            .expect("device-tree cell must be four bytes"),
+    );
+    BigEndian::<u32>::from_bits(raw).to_native()
+}
 
 pub struct InterruptMap {
     pub addr: [u32; 3],
@@ -43,8 +54,8 @@ fn locate_ecam_dtb<T>(
 
     let bus_range = node.property("bus-range").unwrap();
     assert_eq!(bus_range.value.len(), 8);
-    let start_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[0..4]).unwrap());
-    let end_bus = u32::from_be_bytes(<[u8; 4]>::try_from(&bus_range.value[4..8]).unwrap());
+    let start_bus = be_u32(&bus_range.value[0..4]);
+    let end_bus = be_u32(&bus_range.value[4..8]);
 
     // address-cells == 3, size-cells == 2, interrupt-cells == 1
     let mut interrupt_map_data = node
@@ -52,15 +63,11 @@ fn locate_ecam_dtb<T>(
         .unwrap()
         .value
         .chunks_exact(4)
-        .map(|x| u32::from_be_bytes(<[u8; 4]>::try_from(x).unwrap()));
+        .map(be_u32);
     let mut interrupt_map = Vec::<InterruptMap>::new();
     while let Ok([addr1, addr2, addr3, int1, phandle]) = interrupt_map_data.next_chunk::<5>() {
         let parent = dt.find_phandle(phandle).unwrap();
-        let parent_address_cells = u32::from_be_bytes(
-            parent.property("#address-cells").unwrap().value[..4]
-                .try_into()
-                .unwrap(),
-        );
+        let parent_address_cells = be_u32(&parent.property("#address-cells").unwrap().value[..4]);
         match parent_address_cells {
             0 => {}
             1 => {
@@ -92,32 +99,29 @@ fn locate_ecam_dtb<T>(
 
     let interrupt_map_mask = if let Some(interrupt_mask_node) = node.property("interrupt-map-mask")
     {
-        let mut cells = interrupt_mask_node
-            .value
-            .chunks_exact(4)
-            .map(|x| u32::from_be_bytes(<[u8; 4]>::try_from(x).unwrap()));
+        let mut cells = interrupt_mask_node.value.chunks_exact(4).map(be_u32);
         cells.next_chunk::<4>().unwrap().to_owned()
     } else {
         [u32::MAX, u32::MAX, u32::MAX, u32::MAX]
     };
 
-    f(
-        PcieAllocs(&[PcieAlloc {
-            base_addr: address,
-            seg_group_num: 0,
-            start_bus: start_bus.try_into().unwrap(),
-            end_bus: end_bus.try_into().unwrap(),
-            _rsvd: [0; 4],
-        }]),
-        interrupt_map,
-        interrupt_map_mask,
-    )
+    let allocs = [PcieAllocWire::from(PcieAlloc {
+        base_addr: address,
+        seg_group_num: 0,
+        start_bus: start_bus.try_into().unwrap(),
+        end_bus: end_bus.try_into().unwrap(),
+        _rsvd: [0; 4],
+    })];
+    f(PcieAllocs(&allocs), interrupt_map, interrupt_map_mask)
 }
 
 pub const MCFG_NAME: [u8; 4] = *b"MCFG";
 
+#[derive(Clone, Copy, Debug, Endianize)]
+#[endian(le)]
+#[wire_repr(C, packed)]
+#[wire_derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
-#[derive(Clone, Copy, Debug)]
 pub struct Mcfg {
     // base sdt fields
     name: [u8; 4],
@@ -131,12 +135,15 @@ pub struct Mcfg {
     creator_revision: u32,
     _rsvd: [u8; 8],
 }
-unsafe impl plain::Plain for Mcfg {}
+unsafe impl plain::Plain for McfgWire {}
 
 /// The "Memory Mapped Enhanced Configuration Space Base Address Allocation Structure" (yes, it's
 /// called that).
+#[derive(Clone, Copy, Debug, Endianize)]
+#[endian(le)]
+#[wire_repr(C, packed)]
+#[wire_derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
-#[derive(Clone, Copy, Debug)]
 pub struct PcieAlloc {
     pub base_addr: u64,
     pub seg_group_num: u16,
@@ -144,10 +151,10 @@ pub struct PcieAlloc {
     pub end_bus: u8,
     _rsvd: [u8; 4],
 }
-unsafe impl plain::Plain for PcieAlloc {}
+unsafe impl plain::Plain for PcieAllocWire {}
 
 #[derive(Debug)]
-struct PcieAllocs<'a>(&'a [PcieAlloc]);
+struct PcieAllocs<'a>(&'a [PcieAllocWire]);
 
 impl Mcfg {
     fn with<T>(
@@ -190,14 +197,15 @@ impl Mcfg {
         ))
     }
 
-    fn parse<'a>(bytes: &'a [u8]) -> Option<(&'a Mcfg, PcieAllocs<'a>)> {
+    fn parse<'a>(bytes: &'a [u8]) -> Option<(Mcfg, PcieAllocs<'a>)> {
         if bytes.len() < size_of::<Mcfg>() {
             return None;
         }
         let (header_bytes, allocs_bytes) = bytes.split_at(size_of::<Mcfg>());
 
-        let mcfg =
-            plain::from_bytes::<Mcfg>(header_bytes).expect("packed -> align 1, checked size");
+        let mcfg_wire =
+            plain::from_bytes::<McfgWire>(header_bytes).expect("packed -> align 1, checked size");
+        let mcfg = Mcfg::from(*mcfg_wire);
         if mcfg.length as usize != bytes.len() {
             log::warn!("MCFG {mcfg:?} length mismatch, expected {}", bytes.len());
             return None;
@@ -206,7 +214,7 @@ impl Mcfg {
 
         let allocs_len = allocs_bytes.len() / size_of::<PcieAlloc>() * size_of::<PcieAlloc>();
 
-        let allocs = plain::slice_from_bytes::<PcieAlloc>(&allocs_bytes[..allocs_len])
+        let allocs = plain::slice_from_bytes::<PcieAllocWire>(&allocs_bytes[..allocs_len])
             .expect("packed -> align 1, checked size");
         Some((mcfg, PcieAllocs(allocs)))
     }
@@ -266,6 +274,7 @@ impl Pcie {
             .0
             .iter()
             .filter_map(|desc| {
+                let desc = PcieAlloc::from(*desc);
                 Some(Alloc {
                     seg: desc.seg_group_num,
                     start_bus: desc.start_bus,
@@ -368,5 +377,64 @@ impl ConfigRegionAccess for Pcie {
             Some(addr) => MmioPtr::new(addr).write(value),
             None => self.fallback.write(address, offset, value),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_tree_cells_are_big_endian() {
+        assert_eq!(be_u32(&[0x00, 0x00, 0x00, 0x03]), 3);
+        assert_eq!(be_u32(&[0x12, 0x34, 0x56, 0x78]), 0x1234_5678);
+    }
+
+    /// A 44-byte MCFG header (length 60) and one 16-byte PCIe allocation structure.
+    #[rustfmt::skip]
+    const MCFG_FIXTURE: [u8; 60] = [
+        0x4D, 0x43, 0x46, 0x47, 0x3C, 0x00, 0x00, 0x00, // signature, length=60
+        0x01, 0x00, 0x46, 0x45, 0x52, 0x52, 0x49, 0x43, // revision, checksum, oem_id
+        0x4D, 0x43, 0x46, 0x47, 0x45, 0x4E, 0x54, 0x52, // oem_table_id
+        0x02, 0x00, 0x00, 0x00, 0x54, 0x45, 0x53, 0x54, // oem_revision, creator_id
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // creator_revision, reserved
+        0x00, 0x00, 0x00, 0x00,                         // reserved
+        0x00, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0x00, // base_addr=0xE000_0000
+        0x01, 0x00, 0x02, 0xFE, 0x00, 0x00, 0x00, 0x00, // seg=1, buses 2..=0xFE
+    ];
+
+    #[test]
+    fn mcfg_fixture_parses_little_endian_fields() {
+        let (mcfg, allocs) = Mcfg::parse(&MCFG_FIXTURE).expect("valid MCFG fixture");
+        let length = mcfg.length;
+        let oem_revision = mcfg.oem_revision;
+        let creator_revision = mcfg.creator_revision;
+        assert_eq!(length, 60);
+        assert_eq!(mcfg.revision, 1);
+        assert_eq!(oem_revision, 2);
+        assert_eq!(creator_revision, 3);
+        assert_eq!(mcfg.oem_id, *b"FERRIC");
+        assert_eq!(mcfg.oem_table_id, *b"MCFGENTR");
+
+        assert_eq!(allocs.0.len(), 1);
+        let alloc = PcieAlloc::from(allocs.0[0]);
+        let base_addr = alloc.base_addr;
+        let seg_group_num = alloc.seg_group_num;
+        assert_eq!(base_addr, 0xE000_0000);
+        assert_eq!(seg_group_num, 1);
+        assert_eq!(alloc.start_bus, 2);
+        assert_eq!(alloc.end_bus, 0xFE);
+    }
+
+    #[test]
+    fn mcfg_length_mismatch_is_rejected() {
+        let mut bytes = MCFG_FIXTURE;
+        bytes[4..8].copy_from_slice(&[0x3B, 0x00, 0x00, 0x00]);
+        assert!(Mcfg::parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn short_mcfg_is_rejected() {
+        assert!(Mcfg::parse(&MCFG_FIXTURE[..size_of::<Mcfg>() - 1]).is_none());
     }
 }

@@ -24,6 +24,7 @@ redox-scheme.workspace = true
 scheme-utils = { path = "../../scheme-utils" }
 redox_syscall.workspace = true
 serde.workspace = true
+simple_endian.workspace = true
 
 common = { path = "../common" }
 # Ferric Oxide: the kernel iommu scheme's interface and requester-ID aliases.

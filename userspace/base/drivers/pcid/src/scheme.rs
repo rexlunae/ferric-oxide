@@ -6,6 +6,7 @@ use pcid_interface::PciBar;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use scheme_utils::HandleMap;
+use simple_endian::LittleEndian;
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR};
 use syscall::flag::{MODE_CHR, MODE_DIR, O_DIRECTORY, O_STAT};
@@ -54,6 +55,21 @@ enum ChannelState {
 }
 
 const DEVICE_CONTENTS: &[&str] = &["channel"];
+
+/// Encodes a configuration-space dword in its little-endian wire order.
+fn le_dword_bytes(value: u32) -> [u8; 4] {
+    LittleEndian::<u32>::from(value).to_bits().to_ne_bytes()
+}
+
+/// Decodes a little-endian configuration-space dword.
+fn dword_from_wire_bytes(bytes: [u8; 4]) -> u32 {
+    LittleEndian::<u32>::from_bits(u32::from_ne_bytes(bytes)).to_native()
+}
+
+/// Encodes a channel frame length prefix in little-endian order.
+fn le_u64_bytes(value: u64) -> [u8; 8] {
+    LittleEndian::<u64>::from(value).to_bits().to_ne_bytes()
+}
 
 impl PciScheme {
     pub fn access(&mut self) -> usize {
@@ -297,7 +313,7 @@ impl SchemeSync for PciScheme {
                 let end = offset + payload_len;
                 let mut i = 0;
                 while start + i < end {
-                    let mut bytes = unsafe { self.pcie.read(addr, start + i) }.to_le_bytes();
+                    let mut bytes = le_dword_bytes(unsafe { self.pcie.read(addr, start + i) });
                     for j in 0..bytes.len() {
                         if let Some(payload_i) = i.checked_sub(unaligned) {
                             if let Some(payload_b) = payload.get_mut(usize::from(payload_i)) {
@@ -311,7 +327,7 @@ impl SchemeSync for PciScheme {
                         i += 1;
                     }
                     if write {
-                        let value = u32::from_le_bytes(bytes);
+                        let value = dword_from_wire_bytes(bytes);
                         unsafe {
                             self.pcie.write(addr, start + i, value);
                         }
@@ -421,7 +437,7 @@ impl PciScheme {
         let mut output_bytes = vec![0_u8; 8];
         bincode::serialize_into(&mut output_bytes, response).map_err(|_| Error::new(EIO))?;
         let len = output_bytes.len() - 8;
-        output_bytes[..8].copy_from_slice(&u64::to_le_bytes(len as u64));
+        output_bytes[..8].copy_from_slice(&le_u64_bytes(len as u64));
         Ok(output_bytes)
     }
     fn parse_after_pci_addr(&mut self, addr: PciAddress, after: &str) -> Result<Handle> {
@@ -493,12 +509,8 @@ impl PciScheme {
                 )
                 .respond(request);
 
-                let mut output_bytes = vec![0_u8; 8];
-                bincode::serialize_into(&mut output_bytes, &response)
-                    .map_err(|_| Error::new(EIO))?;
-                let len = output_bytes.len() - 8;
-                output_bytes[..8].copy_from_slice(&u64::to_le_bytes(len as u64));
-                *state = ChannelState::AwaitingResponseRead(output_bytes.into());
+                *state =
+                    ChannelState::AwaitingResponseRead(Self::response_bytes(&response)?.into());
 
                 Ok(buf.len())
             }
@@ -520,4 +532,31 @@ fn parse_pci_addr(addr: &str) -> Option<PciAddress> {
     let function = u8::from_str_radix(function, 16).ok()?;
 
     Some(PciAddress::new(segment, bus, device, function))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dwords_use_little_endian_byte_order() {
+        assert_eq!(le_dword_bytes(0x1234_5678), [0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(dword_from_wire_bytes([0x78, 0x56, 0x34, 0x12]), 0x1234_5678);
+    }
+
+    #[test]
+    fn response_frames_prefix_the_little_endian_length() {
+        let bytes = PciScheme::response_bytes(&pcid_interface::PcidClientResponse::EnabledDevice)
+            .expect("serializing a unit response");
+        assert_eq!(bytes[..8], [4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes.len(), 12);
+    }
+
+    #[test]
+    fn response_length_prefix_is_little_endian() {
+        assert_eq!(
+            le_u64_bytes(0x0102_0304_0506_0708),
+            [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
+    }
 }

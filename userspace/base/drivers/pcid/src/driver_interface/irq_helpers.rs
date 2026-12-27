@@ -11,6 +11,7 @@ use std::num::NonZeroU8;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use ferric_vtd::interrupt::MsiFormat;
+use simple_endian::LittleEndian;
 
 // Ferric Oxide: vectors on a chosen CPU.
 use crate::percpu::{CpuId, VectorError};
@@ -35,23 +36,61 @@ pub fn read_bsp_apic_id() -> io::Result<usize> {
     let mut file = File::open("/scheme/irq/bsp")?;
     let bytes_read = file.read(&mut buffer)?;
 
-    (if bytes_read == 8 {
-        usize::try_from(u64::from_le_bytes(buffer))
+    decode_bsp_apic_id(bytes_read, &buffer)
+}
+
+/// Decodes the little-endian BSP id that `/scheme/irq/bsp` returned into `buffer`.
+fn decode_bsp_apic_id(bytes_read: usize, buffer: &[u8; 8]) -> io::Result<usize> {
+    let value = if bytes_read == 8 {
+        LittleEndian::<u64>::from_bits(u64::from_ne_bytes(*buffer)).to_native()
     } else if bytes_read == 4 {
-        usize::try_from(u32::from_le_bytes([
-            buffer[0], buffer[1], buffer[2], buffer[3],
-        ]))
+        u64::from(
+            LittleEndian::<u32>::from_bits(u32::from_ne_bytes([
+                buffer[0], buffer[1], buffer[2], buffer[3],
+            ]))
+            .to_native(),
+        )
     } else {
         panic!(
             "`/scheme/irq` scheme responded with {} bytes, expected {}",
             bytes_read,
             size_of::<usize>()
         );
-    })
-    .or(Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "bad BSP int size",
-    )))
+    };
+    usize::try_from(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad BSP int size"))
+}
+
+#[cfg(test)]
+mod bsp_apic_id_tests {
+    use super::*;
+
+    #[test]
+    fn eight_byte_ids_are_little_endian() {
+        let buffer = [0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(decode_bsp_apic_id(8, &buffer).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn four_byte_ids_ignore_the_rest_of_the_buffer() {
+        let buffer = [0x34, 0x12, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(decode_bsp_apic_id(4, &buffer).unwrap(), 0x1234);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "32")]
+    fn ids_larger_than_usize_are_invalid() {
+        let buffer = [0xFF; 8];
+        let err = decode_bsp_apic_id(8, &buffer).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected")]
+    fn unexpected_lengths_panic() {
+        let buffer = [0u8; 8];
+        let _ = decode_bsp_apic_id(2, &buffer);
+    }
 }
 
 // TODO: Perhaps read the MADT instead?
