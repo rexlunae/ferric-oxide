@@ -934,6 +934,7 @@ name = "ferric-vtd"
 version = "0.1.0"
 dependencies = [
  "ferric-iommu",
+ "simple_endian",
 ]
 
 [[package]]

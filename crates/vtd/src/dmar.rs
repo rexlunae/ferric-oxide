@@ -12,6 +12,7 @@
 //! | 3 | Remapping Hardware Static Affinity (RHSA) | 8.6 |
 //! | 4 | ACPI Name-space Device Declaration (ANDD) | 8.7 |
 //! | 5 | SoC Integrated Address Translation Cache (SATC) | 8.8 |
+//! | 6 | SoC Integrated Device Property Reporting (SIDP) | 8.9 |
 //!
 //! DRHD, RMRR, ATSR and SATC end in a list of device scopes (section 8.3.1), each naming a PCI
 //! endpoint, a bridge and everything below it, an I/O APIC, an HPET or an ACPI namespace device.
@@ -19,8 +20,14 @@
 //! [`Dmar::parse`] checks the header and checksum; [`Dmar::structures`] walks the list without
 //! copying, checking each length before using it. Unknown structure types are returned as
 //! [`Structure::Unknown`] so newer firmware does not stop the walk.
+//!
+//! All multi-byte fields are little-endian. Each fixed record layout is defined once with
+//! `simple_endian`'s `Endianize` derive and converted to native Rust values at the parser
+//! boundary.
 
 use core::fmt;
+
+use simple_endian::{Endianize, FromSlice, LittleEndian};
 
 use crate::Bdf;
 
@@ -103,22 +110,182 @@ impl fmt::Display for DmarError {
 
 impl core::error::Error for DmarError {}
 
-/// Little-endian field readers that return `None` instead of panicking when out of range.
-fn u8_at(b: &[u8], off: usize) -> Option<u8> {
-    b.get(off).copied()
+/// A field of a wire record: raw bytes or a little-endian integer.
+trait Field: Sized {
+    /// Reads the field from the start of `bytes`, or `None` when `bytes` is too short.
+    fn read(bytes: &[u8]) -> Option<Self>;
 }
-fn u16_at(b: &[u8], off: usize) -> Option<u16> {
-    let s = b.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
+
+impl Field for u8 {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.first().copied()
+    }
 }
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
-    let s: [u8; 4] = b.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(s))
+
+impl<T: simple_endian::SpecificEndian<T>> Field for LittleEndian<T>
+where
+    Self: FromSlice,
+{
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Self::read_from_slice(bytes).ok()
+    }
 }
-fn u64_at(b: &[u8], off: usize) -> Option<u64> {
-    let s: [u8; 8] = b.get(off..off.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(s))
+
+impl<T: Field + Copy + Default, const N: usize> Field for [T; N] {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut fields = [T::default(); N];
+        for (i, field) in fields.iter_mut().enumerate() {
+            *field = T::read(bytes.get(i * core::mem::size_of::<T>()..)?)?;
+        }
+        Some(fields)
+    }
 }
+
+/// Fixed record sizes, checked against the generated wire layouts below.
+const STRUCTURE_HEADER_LEN: usize = 4;
+const DRHD_HEADER_LEN: usize = 16;
+const RMRR_HEADER_LEN: usize = 24;
+const ATSR_HEADER_LEN: usize = 8;
+const RHSA_HEADER_LEN: usize = 20;
+const ANDD_HEADER_LEN: usize = 8;
+const SATC_HEADER_LEN: usize = 8;
+const SIDP_HEADER_LEN: usize = 8;
+const DEVICE_SCOPE_HEADER_LEN: usize = 6;
+
+// Reserved fields below complete each specified layout but carry no meaning. Size assertions
+// inside `record!` check that each generated wire layout matches its specification length.
+macro_rules! record {
+    ($name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        record!(@layout #[repr(C)] $name, $wire, $size, { $($field: $ty),* });
+    };
+    (packed $name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        record!(@layout #[repr(C, packed)] $name, $wire, $size, { $($field: $ty),* });
+    };
+    (@layout #[$repr:meta] $name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        #[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+        #[endian(le)]
+        #[$repr]
+        struct $name {
+            $($field: $ty,)*
+        }
+
+        const _: () = {
+            assert!(core::mem::size_of::<$wire>() == $size);
+            assert!(
+                core::mem::size_of::<$wire>() == 0 $(+ core::mem::size_of::<$ty>())*
+            );
+        };
+
+        impl $name {
+            fn read(bytes: &[u8]) -> Option<Self> {
+                let bytes = bytes.get(..core::mem::size_of::<$wire>())?;
+                let wire = $wire {
+                    $($field: Field::read(
+                        &bytes[core::mem::offset_of!($wire, $field)..]
+                    )?,)*
+                };
+                Some(wire.into())
+            }
+        }
+    };
+}
+
+// DMAR table header: the 36-byte ACPI header, host address width, flags and reserved bytes
+// (section 8.1).
+record!(DmarHeader, DmarHeaderWire, HEADER_LEN, {
+    signature: [u8; 4],
+    length: u32,
+    revision: u8,
+    checksum: u8,
+    oem_id: [u8; 6],
+    oem_table_id: [u8; 8],
+    oem_revision: u32,
+    creator_id: [u8; 4],
+    creator_revision: u32,
+    host_address_width: u8,
+    flags: u8,
+    reserved: [u8; 10],
+});
+
+// Common header of the remapping structures (section 8.2).
+record!(StructureHeader, StructureHeaderWire, STRUCTURE_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+});
+
+// Fixed part of a DMA Remapping Hardware Unit Definition (section 8.3).
+record!(DrhdHeader, DrhdHeaderWire, DRHD_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    flags: u8,
+    size: u8,
+    segment: u16,
+    register_base: u64,
+});
+
+// Fixed part of a Reserved Memory Region Reporting structure (section 8.4).
+record!(RmrrHeader, RmrrHeaderWire, RMRR_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    reserved: u16,
+    segment: u16,
+    base: u64,
+    limit: u64,
+});
+
+// Fixed part of a Root Port ATS Capability Reporting structure (section 8.5).
+record!(AtsrHeader, AtsrHeaderWire, ATSR_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    flags: u8,
+    reserved: u8,
+    segment: u16,
+});
+
+// Remapping Hardware Static Affinity structure (section 8.6). The specification packs it to
+// 20 bytes, so the trailing u32 must not add alignment padding after the u64 register base.
+record!(packed RhsaHeader, RhsaHeaderWire, RHSA_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    reserved: u32,
+    register_base: u64,
+    proximity_domain: u32,
+});
+
+// Fixed part of an ACPI Name-space Device Declaration structure (section 8.7).
+record!(AnddHeader, AnddHeaderWire, ANDD_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    reserved: [u8; 3],
+    device_number: u8,
+});
+
+// Fixed part of a SoC Integrated Address Translation Cache structure (section 8.8).
+record!(SatcHeader, SatcHeaderWire, SATC_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    flags: u8,
+    reserved: u8,
+    segment: u16,
+});
+
+// SoC Integrated Device Property Reporting structure (section 8.9).
+record!(SidpHeader, SidpHeaderWire, SIDP_HEADER_LEN, {
+    kind: u16,
+    length: u16,
+    reserved: u16,
+    segment: u16,
+});
+
+// Device scope entry header (section 8.3.1).
+record!(DeviceScopeHeader, DeviceScopeHeaderWire, DEVICE_SCOPE_HEADER_LEN, {
+    kind: u8,
+    length: u8,
+    flags: u8,
+    reserved: u8,
+    enumeration_id: u8,
+    start_bus: u8,
+});
 
 /// DMAR header flags (section 8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +312,7 @@ impl DmarFlags {
 #[derive(Clone, Copy, Debug)]
 pub struct Dmar<'a> {
     bytes: &'a [u8],
+    header: DmarHeader,
 }
 
 impl<'a> Dmar<'a> {
@@ -160,11 +328,11 @@ impl<'a> Dmar<'a> {
         if bytes.len() < HEADER_LEN {
             return Err(DmarError::TooShort { len: bytes.len() });
         }
-        let sig = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        if sig != SIGNATURE {
-            return Err(DmarError::BadSignature(sig));
+        let header = DmarHeader::read(bytes).ok_or(DmarError::TooShort { len: bytes.len() })?;
+        if header.signature != SIGNATURE {
+            return Err(DmarError::BadSignature(header.signature));
         }
-        let claimed = u32_at(bytes, 4).ok_or(DmarError::TooShort { len: bytes.len() })?;
+        let claimed = header.length;
         let bytes = usize::try_from(claimed)
             .ok()
             .filter(|&len| len >= HEADER_LEN)
@@ -177,7 +345,7 @@ impl<'a> Dmar<'a> {
         if sum != 0 {
             return Err(DmarError::BadChecksum { sum });
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, header })
     }
 
     /// The raw table, header included.
@@ -188,12 +356,12 @@ impl<'a> Dmar<'a> {
     /// The maximum DMA physical address width the platform supports, in bits (the HAW field
     /// plus one).
     pub fn host_address_width(&self) -> u8 {
-        self.bytes[36].saturating_add(1)
+        self.header.host_address_width.saturating_add(1)
     }
 
     /// The header flags.
     pub fn flags(&self) -> DmarFlags {
-        DmarFlags(self.bytes[37])
+        DmarFlags(self.header.flags)
     }
 
     /// Iterates over the remapping structures in table order. The iterator stops after the
@@ -219,17 +387,19 @@ impl<'a> Iterator for Structures<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let offset = self.offset;
         let rest = self.table.get(offset..).filter(|r| !r.is_empty())?;
-        let (kind, length) = match (u16_at(rest, 0), u16_at(rest, 2)) {
-            (Some(k), Some(l)) => (k, l),
-            _ => {
-                self.offset = self.table.len();
-                return Some(Err(DmarError::BadStructure {
-                    offset,
-                    kind: u16_at(rest, 0).unwrap_or(0),
-                    length: 0,
-                }));
-            }
+        let Some(header) = StructureHeader::read(rest) else {
+            self.offset = self.table.len();
+            let kind = LittleEndian::<u16>::read_from_slice(rest)
+                .map(|kind| kind.to_native())
+                .unwrap_or(0);
+            return Some(Err(DmarError::BadStructure {
+                offset,
+                kind,
+                length: 0,
+            }));
         };
+        let kind = header.kind;
+        let length = header.length;
         let bad = DmarError::BadStructure {
             offset,
             kind,
@@ -267,6 +437,8 @@ pub enum Structure<'a> {
     Andd(Andd<'a>),
     /// SoC-integrated devices with an address translation cache.
     Satc(Satc<'a>),
+    /// SoC-integrated device properties.
+    Sidp(Sidp),
     /// A structure type this crate does not know.
     Unknown {
         /// Its type field.
@@ -280,38 +452,86 @@ impl<'a> Structure<'a> {
     /// Parses a structure whose length has been checked to cover `body`. `None` when `body` is
     /// shorter than the fixed part of the type.
     fn parse(kind: u16, body: &'a [u8]) -> Option<Self> {
+        let matches_header = |header_kind: u16, header_length: u16| {
+            header_kind == kind && usize::from(header_length) == body.len()
+        };
         Some(match kind {
-            0 => Self::Drhd(Drhd {
-                flags: u8_at(body, 4)?,
-                size: u8_at(body, 5)?,
-                segment: u16_at(body, 6)?,
-                register_base: u64_at(body, 8)?,
-                scopes: DeviceScopes::new(body.get(16..)?),
-            }),
-            1 => Self::Rmrr(Rmrr {
-                segment: u16_at(body, 6)?,
-                base: u64_at(body, 8)?,
-                limit: u64_at(body, 16)?,
-                scopes: DeviceScopes::new(body.get(24..)?),
-            }),
-            2 => Self::Atsr(Atsr {
-                flags: u8_at(body, 4)?,
-                segment: u16_at(body, 6)?,
-                scopes: DeviceScopes::new(body.get(8..)?),
-            }),
-            3 => Self::Rhsa(Rhsa {
-                register_base: u64_at(body, 8)?,
-                proximity_domain: u32_at(body, 16)?,
-            }),
-            4 => Self::Andd(Andd {
-                device_number: u8_at(body, 7)?,
-                name: body.get(8..)?,
-            }),
-            5 => Self::Satc(Satc {
-                flags: u8_at(body, 4)?,
-                segment: u16_at(body, 6)?,
-                scopes: DeviceScopes::new(body.get(8..)?),
-            }),
+            0 => {
+                let header = DrhdHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Drhd(Drhd {
+                    flags: header.flags,
+                    size: header.size,
+                    segment: header.segment,
+                    register_base: header.register_base,
+                    scopes: DeviceScopes::new(body.get(DRHD_HEADER_LEN..)?),
+                })
+            }
+            1 => {
+                let header = RmrrHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Rmrr(Rmrr {
+                    segment: header.segment,
+                    base: header.base,
+                    limit: header.limit,
+                    scopes: DeviceScopes::new(body.get(RMRR_HEADER_LEN..)?),
+                })
+            }
+            2 => {
+                let header = AtsrHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Atsr(Atsr {
+                    flags: header.flags,
+                    segment: header.segment,
+                    scopes: DeviceScopes::new(body.get(ATSR_HEADER_LEN..)?),
+                })
+            }
+            3 => {
+                let header = RhsaHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Rhsa(Rhsa {
+                    register_base: header.register_base,
+                    proximity_domain: header.proximity_domain,
+                })
+            }
+            4 => {
+                let header = AnddHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Andd(Andd {
+                    device_number: header.device_number,
+                    name: body.get(ANDD_HEADER_LEN..)?,
+                })
+            }
+            5 => {
+                let header = SatcHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Satc(Satc {
+                    flags: header.flags,
+                    segment: header.segment,
+                    scopes: DeviceScopes::new(body.get(SATC_HEADER_LEN..)?),
+                })
+            }
+            6 => {
+                let header = SidpHeader::read(body)?;
+                if !matches_header(header.kind, header.length) {
+                    return None;
+                }
+                Self::Sidp(Sidp {
+                    segment: header.segment,
+                })
+            }
             _ => Self::Unknown { kind, bytes: body },
         })
     }
@@ -478,6 +698,13 @@ pub struct Satc<'a> {
     pub scopes: DeviceScopes<'a>,
 }
 
+/// SoC Integrated Device Property Reporting structure (section 8.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sidp {
+    /// PCI segment the properties apply to.
+    pub segment: u16,
+}
+
 /// The kind of device a [`DeviceScope`] names (section 8.3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -551,7 +778,7 @@ impl<'a> Iterator for DeviceScopeIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let offset = self.offset;
         let rest = self.bytes.get(offset..).filter(|r| !r.is_empty())?;
-        let length = u8_at(rest, 1).unwrap_or(0);
+        let length = rest.get(1).copied().unwrap_or(0);
         // Six header bytes, then at least one two-byte (device, function) path entry.
         let scope = rest
             .get(..usize::from(length))
@@ -560,13 +787,21 @@ impl<'a> Iterator for DeviceScopeIter<'a> {
             self.offset = self.bytes.len();
             return Some(Err(DmarError::BadScope { offset, length }));
         };
+        let Some(header) = DeviceScopeHeader::read(scope) else {
+            self.offset = self.bytes.len();
+            return Some(Err(DmarError::BadScope { offset, length }));
+        };
+        if header.length != length {
+            self.offset = self.bytes.len();
+            return Some(Err(DmarError::BadScope { offset, length }));
+        }
         self.offset = offset + scope.len();
         Some(Ok(DeviceScope {
-            kind: ScopeKind::from(scope[0]),
-            flags: scope[2],
-            enumeration_id: scope[4],
-            start_bus: scope[5],
-            path: &scope[6..],
+            kind: ScopeKind::from(header.kind),
+            flags: header.flags,
+            enumeration_id: header.enumeration_id,
+            start_bus: header.start_bus,
+            path: scope.get(DEVICE_SCOPE_HEADER_LEN..)?,
         }))
     }
 }
@@ -670,8 +905,147 @@ mod tests {
     const QEMU_OFF: &[u8] = include_bytes!("../tests/fixtures/qemu-8.2-q35-intremap-off.dmar");
     const QEMU_IR: &[u8] = include_bytes!("../tests/fixtures/qemu-8.2-q35-intremap-on-iotlb.dmar");
 
+    use simple_endian::{FromSlice, LittleEndian};
+
     fn all<'a>(dmar: &Dmar<'a>) -> Vec<Structure<'a>> {
         dmar.structures().collect::<Result<_, _>>().unwrap()
+    }
+
+    fn put_le<T>(out: &mut Vec<u8>, value: T)
+    where
+        T: simple_endian::SpecificEndian<T>,
+        LittleEndian<T>: FromSlice,
+    {
+        LittleEndian::from(value)
+            .write_to_extend(out)
+            .expect("an integer field has a fixed little-endian encoding");
+    }
+
+    #[test]
+    fn wire_records_decode_literal_bytes() {
+        let header = DmarHeader::read(&[
+            b'D', b'M', b'A', b'R', // signature
+            0x78, 0x00, 0x00, 0x00, // length, 120 bytes
+            0x01, 0x0e, // revision, checksum
+            b'B', b'O', b'C', b'H', b'S', b' ', // OEM ID
+            b'B', b'X', b'P', b'C', b' ', b' ', b' ', b' ', // OEM table ID
+            0x01, 0x00, 0x00, 0x00, // OEM revision
+            b'B', b'X', b'P', b'C', // creator ID
+            0x01, 0x00, 0x00, 0x00, // creator revision
+            0x26, // host address width (39 bits)
+            0x00, // flags
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+        ])
+        .unwrap();
+        assert_eq!(header.signature, SIGNATURE);
+        assert_eq!(header.length, 120);
+        assert_eq!((header.revision, header.checksum), (1, 0x0e));
+        assert_eq!(header.oem_id, *b"BOCHS ");
+        assert_eq!(header.oem_table_id, *b"BXPC    ");
+        assert_eq!(header.oem_revision, 1);
+        assert_eq!(header.creator_id, *b"BXPC");
+        assert_eq!(header.creator_revision, 1);
+        assert_eq!(header.host_address_width, 0x26);
+        assert_eq!(header.flags, 0);
+        assert_eq!(header.reserved, [0; 10]);
+
+        let structure = StructureHeader::read(&[0x00, 0x00, 0x48, 0x00]).unwrap();
+        assert_eq!((structure.kind, structure.length), (0, 0x48));
+
+        let drhd = DrhdHeader::read(&[
+            0x00, 0x00, 0x48, 0x00, // type, length
+            0x00, 0x00, // flags, size
+            0x00, 0x00, // segment
+            0x00, 0x00, 0xd9, 0xfe, 0x00, 0x00, 0x00, 0x00, // register base
+        ])
+        .unwrap();
+        assert_eq!((drhd.kind, drhd.length), (0, 0x48));
+        assert_eq!((drhd.flags, drhd.size), (0, 0));
+        assert_eq!(drhd.segment, 0);
+        assert_eq!(drhd.register_base, 0xfed9_0000);
+
+        let rmrr = RmrrHeader::read(&[
+            0x01, 0x00, 0x18, 0x00, // type, length
+            0x00, 0x00, // reserved
+            0x03, 0x00, // segment
+            0x00, 0x00, 0x80, 0x7c, 0x00, 0x00, 0x00, 0x00, // base
+            0xff, 0xff, 0x81, 0x7c, 0x00, 0x00, 0x00, 0x00, // limit
+        ])
+        .unwrap();
+        assert_eq!((rmrr.kind, rmrr.length), (1, 0x18));
+        assert_eq!(rmrr.reserved, 0);
+        assert_eq!(rmrr.segment, 3);
+        assert_eq!((rmrr.base, rmrr.limit), (0x7c80_0000, 0x7c81_ffff));
+
+        let atsr = AtsrHeader::read(&[
+            0x02, 0x00, 0x08, 0x00, // type, length
+            0x01, 0x00, // flags, reserved
+            0x03, 0x00, // segment
+        ])
+        .unwrap();
+        assert_eq!((atsr.kind, atsr.length), (2, 8));
+        assert_eq!((atsr.flags, atsr.reserved), (1, 0));
+        assert_eq!(atsr.segment, 3);
+
+        let rhsa = RhsaHeader::read(&[
+            0x03, 0x00, 0x14, 0x00, // type, length
+            0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x10, 0xd9, 0xfe, 0x00, 0x00, 0x00, 0x00, // register base
+            0x02, 0x00, 0x00, 0x00, // proximity domain
+        ])
+        .unwrap();
+        assert_eq!((rhsa.kind, rhsa.length), (3, 0x14));
+        let reserved = rhsa.reserved;
+        let register_base = rhsa.register_base;
+        let proximity_domain = rhsa.proximity_domain;
+        assert_eq!(reserved, 0);
+        assert_eq!(register_base, 0xfed9_1000);
+        assert_eq!(proximity_domain, 2);
+
+        let andd = AnddHeader::read(&[
+            0x04, 0x00, 0x0c, 0x00, // type, length
+            0x00, 0x00, 0x00, // reserved
+            0x07, // device number
+        ])
+        .unwrap();
+        assert_eq!((andd.kind, andd.length), (4, 0x0c));
+        assert_eq!(andd.reserved, [0; 3]);
+        assert_eq!(andd.device_number, 7);
+
+        let satc = SatcHeader::read(&[
+            0x05, 0x00, 0x08, 0x00, // type, length
+            0x01, 0x00, // flags, reserved
+            0x04, 0x00, // segment
+        ])
+        .unwrap();
+        assert_eq!((satc.kind, satc.length), (5, 8));
+        assert_eq!((satc.flags, satc.reserved), (1, 0));
+        assert_eq!(satc.segment, 4);
+
+        let sidp = SidpHeader::read(&[
+            0x06, 0x00, 0x08, 0x00, // type, length
+            0x00, 0x00, // reserved
+            0x03, 0x00, // segment
+        ])
+        .unwrap();
+        assert_eq!((sidp.kind, sidp.length), (6, 8));
+        assert_eq!(sidp.reserved, 0);
+        assert_eq!(sidp.segment, 3);
+
+        let scope = DeviceScopeHeader::read(&[
+            0x01, 0x08, // type, length
+            0x01, 0x00, // flags, reserved
+            0x02, 0x03, // enumeration ID, starting bus
+        ])
+        .unwrap();
+        assert_eq!((scope.kind, scope.length), (1, 8));
+        assert_eq!((scope.flags, scope.reserved), (1, 0));
+        assert_eq!((scope.enumeration_id, scope.start_bus), (2, 3));
+
+        // Short buffers fail safely.
+        assert!(DmarHeader::read(&[0; HEADER_LEN - 1]).is_none());
+        assert!(DrhdHeader::read(&[0; DRHD_HEADER_LEN - 1]).is_none());
+        assert!(DeviceScopeHeader::read(&[0; DEVICE_SCOPE_HEADER_LEN - 1]).is_none());
     }
 
     #[test]
@@ -730,8 +1104,8 @@ mod tests {
     /// Appends a remapping structure, filling in its length.
     fn push_struct(t: &mut Vec<u8>, kind: u16, fixed: &[u8], scopes: &[&[u8]]) {
         let len = 4 + fixed.len() + scopes.iter().map(|s| s.len()).sum::<usize>();
-        t.extend(kind.to_le_bytes());
-        t.extend(u16::try_from(len).unwrap().to_le_bytes());
+        put_le(t, kind);
+        put_le(t, u16::try_from(len).unwrap());
         t.extend(fixed);
         for s in scopes {
             t.extend(*s);
@@ -764,48 +1138,54 @@ mod tests {
         // DRHD fixed part: flags, size, segment, register base.
         let gfx = scope(1, 0, 0, &[(2, 0)]);
         let mut fixed = vec![0u8, 0];
-        fixed.extend(0u16.to_le_bytes());
-        fixed.extend(0xfed9_0000u64.to_le_bytes());
+        put_le(&mut fixed, 0u16);
+        put_le(&mut fixed, 0xfed9_0000u64);
         push_struct(&mut t, 0, &fixed, &[&gfx]);
 
         let ioapic = scope(3, 2, 0xf0, &[(0x1f, 0)]);
         let hpet = scope(4, 0, 0, &[(0x1f, 0)]);
         let mut fixed = vec![1u8, 1]; // INCLUDE_PCI_ALL, two register pages
-        fixed.extend(0u16.to_le_bytes());
-        fixed.extend(0xfed9_1000u64.to_le_bytes());
+        put_le(&mut fixed, 0u16);
+        put_le(&mut fixed, 0xfed9_1000u64);
         push_struct(&mut t, 0, &fixed, &[&ioapic, &hpet]);
 
         let usb = scope(1, 0, 0, &[(0x14, 0)]);
         let mut fixed = vec![0u8, 0];
-        fixed.extend(0u16.to_le_bytes());
-        fixed.extend(0x7c80_0000u64.to_le_bytes());
-        fixed.extend(0x7c81_ffffu64.to_le_bytes());
+        put_le(&mut fixed, 0u16);
+        put_le(&mut fixed, 0x7c80_0000u64);
+        put_le(&mut fixed, 0x7c81_ffffu64);
         push_struct(&mut t, 1, &fixed, &[&usb]);
 
         // A device behind a root port at 00:1c.0, then a switch port.
         let deep = scope(1, 0, 0, &[(0x1c, 0), (0, 0), (0, 1)]);
         let mut fixed = vec![0u8, 0];
-        fixed.extend(0u16.to_le_bytes());
-        fixed.extend(0x8000_0000u64.to_le_bytes());
-        fixed.extend(0x87ff_ffffu64.to_le_bytes());
+        put_le(&mut fixed, 0u16);
+        put_le(&mut fixed, 0x8000_0000u64);
+        put_le(&mut fixed, 0x87ff_ffffu64);
         push_struct(&mut t, 1, &fixed, &[&gfx, &deep]);
 
         let port = scope(2, 0, 0, &[(0x1c, 0)]);
         push_struct(&mut t, 2, &[0, 0, 0, 0], &[&port]);
 
         let mut fixed = vec![0u8; 4];
-        fixed.extend(0xfed9_1000u64.to_le_bytes());
-        fixed.extend(1u32.to_le_bytes());
+        put_le(&mut fixed, 0xfed9_1000u64);
+        put_le(&mut fixed, 1u32);
         push_struct(&mut t, 3, &fixed, &[]);
 
         let mut fixed = vec![0u8, 0, 0, 7];
         fixed.extend(*b"\\_SB.PCI0.I2C0\0");
         push_struct(&mut t, 4, &fixed, &[]);
 
+        let mut fixed = vec![0u8, 0];
+        put_le(&mut fixed, 2u16);
+        push_struct(&mut t, 6, &fixed, &[]);
+
         push_struct(&mut t, 0x7f, &[1, 2, 3, 4], &[]);
 
         let len = u32::try_from(t.len()).unwrap();
-        t[4..8].copy_from_slice(&len.to_le_bytes());
+        let mut length = Vec::new();
+        put_le(&mut length, len);
+        t[4..8].copy_from_slice(&length);
         let sum = t.iter().fold(0u8, |a, b| a.wrapping_add(*b));
         t[9] = 0u8.wrapping_sub(sum);
         t
@@ -820,7 +1200,7 @@ mod tests {
         assert!(!dmar.flags().x2apic_opt_out());
         assert!(dmar.flags().dma_control_opt_in());
         let s = all(&dmar);
-        assert_eq!(s.len(), 8);
+        assert_eq!(s.len(), 9);
 
         let Structure::Drhd(gfx) = s[0] else { panic!() };
         assert!(!gfx.include_pci_all());
@@ -884,7 +1264,8 @@ mod tests {
         };
         assert_eq!(andd.device_number, 7);
         assert!(andd.name.starts_with(b"\\_SB.PCI0.I2C0"));
-        assert!(matches!(s[7], Structure::Unknown { kind: 0x7f, bytes } if bytes.len() == 8));
+        assert_eq!(s[7], Structure::Sidp(Sidp { segment: 2 }));
+        assert!(matches!(s[8], Structure::Unknown { kind: 0x7f, bytes } if bytes.len() == 8));
     }
 
     #[test]
