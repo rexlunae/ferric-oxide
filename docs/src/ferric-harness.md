@@ -4,7 +4,8 @@
 and drives it from the host. It reads the serial console with host timestamps,
 takes screenshots and reads the text consoles from them, sends keyboard and
 pointer input, passes a boot environment to the bootloader, and records boot
-milestones, test and benchmark lines, and host CPU and KVM statistics. Each run
+milestones, test and benchmark lines, host CPU and KVM statistics, and in trace
+mode scheduler counters and wake-to-run latency from the host rings. Each run
 ends with a verdict and a `report.json`, and the `report` command compares two
 groups of runs pair by pair.
 
@@ -276,6 +277,13 @@ The report (`schema` 1) has these fields:
   `follow` and whether its directory was whole (`files`: an `INCOMPLETE`
   marker, a `stats.end`), and why an automatic start of `follow` failed
   (`start_failures`), in trace mode only.
+- `scheduler`: the scheduler summary from the run's whole trace-mode captures
+  (`captures`, `context_switches` from `sched.switch`, `wake_ups` from
+  `sched.wake_run`, and `wake_latency` with `p50_ns`, `p90_ns`, `p99_ns`).
+  It is absent in normal mode, when no capture held scheduler events, or when
+  a whole capture could not be decoded (the error is logged). A capture whose
+  `clock` file has no tick length still counts switches and wake-ups but
+  contributes no latency sample.
 - `scenario`: each step with its start time, duration and detail (scenario runs
   only). A `send-secret` step is described as `send <redacted N bytes>`.
 
@@ -317,7 +325,12 @@ binary, and `--mode` chooses between the two kernels:
   being killed, and its directory has `stats.end` and no `INCOMPLETE` marker.
   With `--no-trace-autostart` the announcement is enough, but a capture started
   with `trace start` is held to the same rule. The detail names what is
-  missing.
+  missing. After `follow` stops, the harness loads every whole capture and adds
+  the `scheduler` summary described under [Run directory and
+  report](#run-directory-and-report); the [baseline benchmark
+  protocol](ferric-benchmarks.md) defines how these metrics are compared. The
+  trace events do not record a switch reason or the waking CPU, and
+  `sched.wake_run` covers only contexts made runnable by `unblock`.
 
 ## Boot environment
 
@@ -402,7 +415,10 @@ predicate holds. `changed` compares each screenshot with the first one, and
   `iobench-randread-4k-qd1[policy=main]`. `FERRIC_BENCH_SAMPLE` lines are
   rounds, not results;
 - `stats.qemu_cpu_ms` and `stats.vcpu_cpu_ms`;
-- `kvm.<counter>`, summed over vCPUs.
+- `kvm.<counter>`, summed over vCPUs;
+- `scheduler.context_switches`, `scheduler.wake_ups` and, when the capture
+  clock's tick length is known, `scheduler.wake_p50_ns`,
+  `scheduler.wake_p90_ns` and `scheduler.wake_p99_ns`.
 
 With several runs, `report` prints the median, minimum and maximum of each
 metric. With `--a` and `--b`, it compares the groups the way

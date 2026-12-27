@@ -6,8 +6,9 @@ screenshots and exact text recognition of the text consoles, keyboard and
 pointer input, the boot environment (fw_cfg or typed into the bootloader's
 editor), a trace mode that reads kernel trace rings from guest RAM through
 `ferric-trace follow`, and measurements: boot milestones, `FERRIC_TEST_*` and
-`FERRIC_BENCH` records, host vCPU thread CPU time and KVM statistics, a verdict
-and `report.json`, with paired A/B comparison across runs.
+`FERRIC_BENCH` records, host vCPU thread CPU time and KVM statistics, scheduler
+context-switch counts and wake-to-run latency percentiles from trace captures,
+a verdict and `report.json`, with paired A/B comparison across runs.
 
 Nothing runs in the guest for any of this: screen and input go through QMP,
 text through the serial port QEMU already emulates.
@@ -72,6 +73,7 @@ bootloader built with `bootloader.fw_cfg_env`; with other bootloaders, use
 | `bootenv`, `trace` | Boot environment (fw_cfg or keys); `ferric-trace follow` discovery and control |
 | `observe`, `markers`, `verdict` | Console facts, milestones and markers; the checks and verdict |
 | `stats`, `report` | Thread CPU time and KVM statistics; `report.json`, tables and paired A/B |
+| `scheduler` | Context switches and wake-to-run latency percentiles from trace-mode captures |
 | `scenario` | `run --scenario` TOML steps |
 
 ## Tests

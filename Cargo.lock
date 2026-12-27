@@ -1402,7 +1402,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ferric-abi",
+ "ferric-iobench",
  "ferric-trace",
+ "ferric-trace-cli",
  "orbclient",
  "png",
  "regex",

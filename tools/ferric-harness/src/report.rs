@@ -8,7 +8,9 @@
 //!
 //! [`metrics`] flattens a report into named numbers: `milestone.<name>`, `bench.<series>.
 //! <field>` (the first `FERRIC_BENCH` line of each series in the run; `_SAMPLE` lines are
-//! rounds, not results), `stats.*` and `kvm.<counter>` (summed over vCPUs). [`table`] prints
+//! rounds, not results), `stats.*`, `kvm.<counter>` (summed over vCPUs) and
+//! `scheduler.context_switches`, `scheduler.wake_ups` and `scheduler.wake_p{50,90,99}_ns`
+//! from trace-mode captures. [`table`] prints
 //! runs side by side, and [`paired`] compares two groups of runs the way
 //! `scripts/ferric-ci/check-trace-overhead.sh` does: the Nth run of A and of B are a pair
 //! (two boots run back to back, which see about the same host load), each pair's percentage
@@ -26,6 +28,7 @@ use crate::error::Error;
 use crate::machine::LaunchConfig;
 use crate::markers::{BenchRecord, Marker};
 use crate::observe::{Facts, HostRings};
+use crate::scheduler::SchedulerSummary;
 use crate::serial::SerialCounts;
 use crate::stats::StatsSummary;
 use crate::trace::{CaptureFiles, FollowExit};
@@ -68,6 +71,9 @@ pub struct Report {
     /// Host trace captures (trace mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceInfo>,
+    /// Scheduler counters and wake-to-run latency summarized from trace-mode captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<SchedulerSummary>,
     /// Scenario steps (`run --scenario`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario: Option<ScenarioReport>,
@@ -298,6 +304,18 @@ pub fn metrics(report: &Report) -> BTreeMap<String, f64> {
         "serial.raw_bytes".to_owned(),
         report.serial.raw_bytes as f64,
     );
+    if let Some(scheduler) = &report.scheduler {
+        out.insert(
+            "scheduler.context_switches".to_owned(),
+            scheduler.context_switches as f64,
+        );
+        out.insert("scheduler.wake_ups".to_owned(), scheduler.wake_ups as f64);
+        if let Some(latency) = &scheduler.wake_latency {
+            out.insert("scheduler.wake_p50_ns".to_owned(), latency.p50_ns as f64);
+            out.insert("scheduler.wake_p90_ns".to_owned(), latency.p90_ns as f64);
+            out.insert("scheduler.wake_p99_ns".to_owned(), latency.p99_ns as f64);
+        }
+    }
     out
 }
 
@@ -615,6 +633,7 @@ pub(crate) mod tests {
                 threads: Vec::new(),
             },
             trace: None,
+            scheduler: None,
             scenario: None,
         }
     }
@@ -648,6 +667,30 @@ pub(crate) mod tests {
         );
         assert_eq!(m["stats.vcpu_cpu_ms"], 40.0);
         assert_eq!(m["kvm.exits"], 1000.0);
+    }
+
+    #[test]
+    fn scheduler_metrics() {
+        let mut report = sample_report("a", 4000.0, 15000.0);
+        report.scheduler = Some(SchedulerSummary {
+            captures: 1,
+            context_switches: 12,
+            wake_ups: 5,
+            wake_latency: Some(crate::scheduler::WakeLatency {
+                p50_ns: 100,
+                p90_ns: 250,
+                p99_ns: 900,
+            }),
+        });
+        let m = metrics(&report);
+        assert_eq!(m["scheduler.context_switches"], 12.0);
+        assert_eq!(m["scheduler.wake_ups"], 5.0);
+        assert_eq!(m["scheduler.wake_p50_ns"], 100.0);
+        assert_eq!(m["scheduler.wake_p90_ns"], 250.0);
+        assert_eq!(m["scheduler.wake_p99_ns"], 900.0);
+        let text = table(&[(PathBuf::from("/r/a"), report)]);
+        assert!(text.contains("scheduler.context_switches"));
+        assert!(text.contains("scheduler.wake_p99_ns"));
     }
 
     #[test]

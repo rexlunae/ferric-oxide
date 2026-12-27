@@ -1,0 +1,271 @@
+//! Scheduler counters and wake-to-run latency from trace-mode captures.
+//!
+//! A trace-mode run starts `ferric-trace follow` when the kernel announces its host-visible
+//! rings. The capture directory it writes holds the kernel's `sched.switch` records (one per
+//! context switch) and `sched.wake_run` records (one when a blocked context that `unblock`
+//! made runnable is switched in, carrying how long it waited in the trace clock's ticks).
+//! [`summarize`] reads the run's complete captures and turns those records into the report's
+//! scheduler counters and wake-to-run latency percentiles, using the same fio-layout
+//! histogram as `ferric-trace latency`, so the percentiles are in nanoseconds and comparable
+//! across runs.
+//!
+//! The trace event format does not record why a context switched or which CPU woke it, and
+//! `sched.wake_run` exists only for contexts made runnable by `unblock`; the
+//! [baseline benchmark protocol](../../../docs/src/ferric-benchmarks.md) records those gaps.
+//! A capture whose `clock` file has no tick length (a TSC whose rate `follow` could not
+//! measure) still counts switches and wake-ups, but its wait ticks cannot be converted to
+//! nanoseconds, so it contributes no latency sample.
+
+use std::path::PathBuf;
+
+use ferric_iobench::latency::Histogram;
+use ferric_trace::kernel::{SCHED_SWITCH, SCHED_WAKE_RUN};
+use ferric_trace_cli::capture::{Capture, CaptureError};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Wake-to-run latency percentiles in nanoseconds, over every `sched.wake_run` record whose
+/// capture clock had a known tick length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLatency {
+    /// The 50th percentile (median).
+    pub p50_ns: u64,
+    /// The 90th percentile.
+    pub p90_ns: u64,
+    /// The 99th percentile.
+    pub p99_ns: u64,
+}
+
+/// Scheduler counts and wake-to-run latency from the complete captures of a trace-mode run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerSummary {
+    /// Complete captures that decoded and were summarized.
+    pub captures: usize,
+    /// `sched.switch` records: context switches on every CPU, over the captures.
+    pub context_switches: u64,
+    /// `sched.wake_run` records: contexts switched in after a blocked wake-up, over the
+    /// captures.
+    pub wake_ups: u64,
+    /// Wake-to-run latency percentiles in nanoseconds, absent when no wait could be
+    /// converted (no `sched.wake_run` records, or no capture clock tick length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_latency: Option<WakeLatency>,
+}
+
+/// Why a trace-mode capture could not be summarized.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SchedulerError {
+    /// A capture directory could not be loaded or decoded.
+    #[error("cannot read trace capture {}", path.display())]
+    Capture {
+        /// The capture directory.
+        path: PathBuf,
+        /// The underlying capture error.
+        #[source]
+        source: CaptureError,
+    },
+}
+
+/// Summarizes the scheduler events in capture directories `dirs`.
+///
+/// Directories without `cpu<n>` files are skipped as empty; other capture errors are
+/// returned. Returns `Ok(None)` when no capture was read or none held a `sched.switch` or
+/// `sched.wake_run` record.
+///
+/// # Errors
+///
+/// [`SchedulerError::Capture`] when a capture directory cannot be loaded or decoded.
+pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, SchedulerError> {
+    let mut summary = SchedulerSummary {
+        captures: 0,
+        context_switches: 0,
+        wake_ups: 0,
+        wake_latency: None,
+    };
+    let mut latencies = Histogram::new();
+    let mut latency_samples = 0u64;
+    for dir in dirs {
+        let capture = match Capture::load(std::slice::from_ref(dir)) {
+            Ok(capture) => capture,
+            Err(CaptureError::Empty) => continue,
+            Err(source) => {
+                return Err(SchedulerError::Capture {
+                    path: dir.clone(),
+                    source,
+                });
+            }
+        };
+        summary.captures += 1;
+        let ticks_per_us = capture.clock().and_then(|line| line.ticks_per_us());
+        for entry in capture.entries() {
+            let id = entry.event.id();
+            if id == SCHED_SWITCH.id() {
+                summary.context_switches += 1;
+            } else if id == SCHED_WAKE_RUN.id() {
+                summary.wake_ups += 1;
+                if let Some(ticks_per_us) = ticks_per_us {
+                    let ns = (entry.arg(2) as f64 / ticks_per_us * 1000.0).round() as u64;
+                    latencies.record(ns);
+                    latency_samples += 1;
+                }
+            }
+        }
+    }
+    if summary.captures == 0 || (summary.context_switches == 0 && summary.wake_ups == 0) {
+        return Ok(None);
+    }
+    if latency_samples > 0 {
+        summary.wake_latency = Some(WakeLatency {
+            p50_ns: latencies.percentile(500_000),
+            p90_ns: latencies.percentile(900_000),
+            p99_ns: latencies.percentile(990_000),
+        });
+    }
+    Ok(Some(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferric_trace::Event;
+    use ferric_trace::record::{MAX_RECORD_WORDS, encode};
+    use std::fs;
+    use std::path::Path;
+
+    fn write_capture(dir: &Path, clock: Option<&str>, records: &[(&Event, u64, &[u64])]) {
+        fs::create_dir_all(dir).expect("mkdir");
+        if let Some(clock) = clock {
+            fs::write(dir.join("clock"), clock).expect("clock");
+        }
+        let mut bytes = Vec::new();
+        for (event, timestamp, args) in records {
+            let mut words = [0u64; MAX_RECORD_WORDS];
+            let n = encode(&mut words, event.id(), *timestamp, args).expect("record fits");
+            bytes.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+        }
+        fs::write(dir.join("cpu0"), bytes).expect("cpu0");
+    }
+
+    #[test]
+    fn counts_switches_and_wake_latency_percentiles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        write_capture(
+            &dir,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+                (&SCHED_SWITCH, 30, &[2, 1, 4, 3]),
+                (&SCHED_WAKE_RUN, 40, &[3, 5, 20]),
+                (&SCHED_WAKE_RUN, 50, &[4, 6, 30]),
+            ],
+        );
+        let summary = summarize(&[dir])
+            .expect("summarizes")
+            .expect("scheduler events");
+        assert_eq!(summary.captures, 1);
+        assert_eq!(summary.context_switches, 2);
+        assert_eq!(summary.wake_ups, 3);
+        assert_eq!(
+            summary.wake_latency,
+            Some(WakeLatency {
+                p50_ns: 20,
+                p90_ns: 30,
+                p99_ns: 30,
+            })
+        );
+    }
+
+    #[test]
+    fn converts_tsc_ticks_to_nanoseconds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        // A 2 GHz TSC: 2000 ticks per microsecond, so 20 ticks are 10 ns.
+        write_capture(
+            &dir,
+            Some("clock tsc period_fs 500000\n"),
+            &[
+                (&SCHED_WAKE_RUN, 10, &[2, 4, 20]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 40]),
+                (&SCHED_WAKE_RUN, 30, &[2, 4, 60]),
+            ],
+        );
+        let latency = summarize(&[dir])
+            .expect("summarizes")
+            .expect("scheduler events")
+            .wake_latency
+            .expect("converted");
+        assert_eq!(
+            (latency.p50_ns, latency.p90_ns, latency.p99_ns),
+            (20, 30, 30)
+        );
+    }
+
+    #[test]
+    fn an_unknown_clock_keeps_counts_without_latency() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        write_capture(
+            &dir,
+            Some("clock tsc period_fs unknown\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+            ],
+        );
+        let summary = summarize(&[dir])
+            .expect("summarizes")
+            .expect("scheduler events");
+        assert_eq!((summary.context_switches, summary.wake_ups), (1, 1));
+        assert_eq!(summary.wake_latency, None);
+    }
+
+    #[test]
+    fn merges_captures_and_skips_empty_ones() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("trace.1");
+        let second = tmp.path().join("trace.2");
+        let empty = tmp.path().join("trace.empty");
+        write_capture(
+            &first,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+            ],
+        );
+        write_capture(
+            &second,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 30]),
+            ],
+        );
+        fs::create_dir_all(&empty).expect("mkdir");
+        let summary = summarize(&[first, empty, second])
+            .expect("summarizes")
+            .expect("scheduler events");
+        assert_eq!(summary.captures, 2);
+        assert_eq!(summary.context_switches, 2);
+        assert_eq!(summary.wake_ups, 2);
+        let latency = summary.wake_latency.expect("latency");
+        assert_eq!(latency.p50_ns, 10);
+        assert_eq!(latency.p99_ns, 30);
+    }
+
+    #[test]
+    fn reports_unreadable_captures_as_errors_and_no_events_as_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).expect("mkdir");
+        assert_eq!(summarize(&[empty]).expect("empty capture"), None);
+        let missing = tmp.path().join("missing");
+        assert!(matches!(
+            summarize(&[missing]),
+            Err(SchedulerError::Capture { .. })
+        ));
+    }
+}

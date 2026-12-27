@@ -48,6 +48,7 @@ use crate::report::{
     ScenarioReport, TimedBench, TimedMarker, TraceInfo,
 };
 use crate::rundir::{self, RunDir};
+use crate::scheduler;
 use crate::screen::{self, Image, PredicateState, ScreenPredicate, TextScreen};
 use crate::serial::{Eol, ExpectFailure, ExpectMatch, Line, Secrecy, SerialConsole, SerialCounts};
 use crate::stats::{self, Sample, VcpuThread};
@@ -1434,6 +1435,26 @@ impl Inner {
             captures: state.captures.clone(),
             start_failures: state.follow_start_failures.clone(),
         });
+        let scheduler = if self.config.mode == Mode::Trace {
+            let dirs: Vec<PathBuf> = state
+                .captures
+                .iter()
+                .filter(|capture| capture.files.is_some_and(CaptureFiles::complete))
+                .map(|capture| capture.dir.clone())
+                .collect();
+            match scheduler::summarize(&dirs) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    self.log(&format!(
+                        "trace: cannot summarize scheduler events: {}",
+                        crate::error::chain(&error)
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let verdict = verdict::judge(
             Expectations {
                 mode: self.config.mode,
@@ -1468,6 +1489,7 @@ impl Inner {
             qmp_events: state.qmp_events.clone(),
             stats,
             trace,
+            scheduler,
             scenario: state.scenario.clone(),
         }
     }

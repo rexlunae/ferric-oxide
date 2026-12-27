@@ -14,8 +14,14 @@ path = "src/main.rs"
 clap = { workspace = true, features = ["env"] }
 # The boot environment's key names, fw_cfg file and size limit, as the bootloader reads them.
 ferric-abi = { path = "../../crates/abi" }
-# The host ring sizes the kernel accepts (`host::RingSize`).
+# The host ring sizes the kernel accepts (`host::RingSize`) and the scheduler event ids the
+# trace-mode report summary decodes.
 ferric-trace = { path = "../../crates/trace" }
+# Reads `ferric-trace follow` capture directories for the trace-mode scheduler summary.
+ferric-trace-cli = { path = "../ferric-trace" }
+# The fio-layout histogram the scheduler wake-up percentiles use, as `ferric-trace latency`
+# does.
+ferric-iobench = { path = "../../crates/iobench" }
 # The 8x16 console font fbcond, fbbootlogd and the kernel's graphical debug draw with; the
 # `text` OCR matches screen cells against it. No SDL: only the font table is used.
 orbclient = { version = "0.4.6", default-features = false, features = ["unifont"] }

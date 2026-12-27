@@ -18,6 +18,7 @@
   - [WebAssembly Interfaces](./ferric-wasm.md)
   - [Validation and Debugging](./ferric-testing.md)
     - [Test Harness](./ferric-harness.md)
+    - [Baseline Benchmarks](./ferric-benchmarks.md)
   - [Hardware Bring-up](./ferric-hardware.md)
 - [Roadmap](./ferric-roadmap.md)
 

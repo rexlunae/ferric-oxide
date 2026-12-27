@@ -679,7 +679,9 @@ For a comparison between two kernels, configurations or commits, boot each image
 several times on the same idle host, alternating which boots first, and compare
 the medians of the paired differences, as `scripts/ferric-ci/check-trace-overhead.sh`
 does for the tracing budget, with confidence bounds that show whether the
-noise allows a conclusion. Run-to-run noise under QEMU/KVM is several percent
+noise allows a conclusion. The [baseline benchmark protocol](ferric-benchmarks.md)
+defines the Phase S scenarios, the trace-mode scheduler metrics and the frozen
+thresholds for those comparisons. Run-to-run noise under QEMU/KVM is several percent
 (see [Kernel tracing](ferric-tracing.md#overhead-budget)), so a single boot shows
 an order of magnitude, not a small change. To see where the time of an operation
 goes, take a capture while the benchmark runs on a kernel with `kernel.trace` and
@@ -1247,7 +1249,10 @@ macFUSE.
 
 ### Scheduler baseline accounting
 
-The trace CLI's `counts::tests` includes a multi-CPU capture with unequal rates
+The frozen metrics, scenarios, x86-64 QEMU profile and paired-run thresholds
+for the scheduler baseline and its tickless, ring, real-time and placement
+candidates are in the [baseline benchmark protocol](ferric-benchmarks.md). The
+trace CLI's `counts::tests` includes a multi-CPU capture with unequal rates
 and a merged rate over the same interval. The ring-test recipe's host tests
 (`cargo test --locked --manifest-path recipes/tests/ferric-ring-test/files/Cargo.toml`)
 exercise the same CQE validator used by the target workload, rejecting missing,
