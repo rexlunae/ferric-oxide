@@ -20,11 +20,12 @@
 //! "Checksums". No code here comes from the Linux kernel or from e2fsprogs.
 
 use super::extents::{self, Extent};
-use super::ondisk::{DirEntry, DirTail, Record};
 use super::txn::Txn;
 use super::{EXTENTS_FL, I_GENERATION, WriteError, add_blocks, flags_of, size_of, store_size};
 use crate::device::ReadAt;
 use crate::lookup::{ENTRY_HEADER, rec_len};
+use crate::ondisk::{DirEntry, DirTail, Record};
+use crate::wire::u32_bytes;
 
 /// `i_flags` that make a directory one this module does not add to: hashed, encrypted,
 /// inline-data and case-insensitive.
@@ -277,13 +278,10 @@ fn put_tail(block: &mut [u8], seed: u32, number: u32, dir: &[u8]) {
 }
 
 fn block_checksum(seed: u32, number: u32, dir: &[u8], entries: &[u8]) -> u32 {
+    let number = u32_bytes(number);
     ferric_jbd2::crc32c_seeded(
         seed,
-        &[
-            &number.to_le_bytes(),
-            &dir[I_GENERATION..I_GENERATION + 4],
-            entries,
-        ],
+        &[&number, &dir[I_GENERATION..I_GENERATION + 4], entries],
     )
 }
 

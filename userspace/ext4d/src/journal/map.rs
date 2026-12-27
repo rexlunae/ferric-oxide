@@ -24,9 +24,14 @@
 //! (and its own checksum on version 2 and 3 journals), and every block that is replayed
 //! must sit under a valid commit.
 
+use simple_endian::LittleEndian;
+
 use super::JournalError;
 use crate::device::{ReadAt, Window};
-use crate::superblock::{self, INCOMPAT_64BIT};
+use crate::inode::Inode;
+use crate::ondisk::{ExtentHeader, ExtentIndex, ExtentLeaf, GroupDescHi, GroupDescLo, Record};
+use crate::superblock::{self, INCOMPAT_64BIT, Superblock};
+use crate::wire::read_field;
 
 /// `s_feature_incompat`: this volume is an external journal device.
 const INCOMPAT_JOURNAL_DEV: u32 = 0x8;
@@ -40,9 +45,6 @@ const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
 const COMPAT_SPARSE_SUPER2: u32 = 0x200;
 /// `s_jnl_backup_type`: `s_jnl_blocks` holds a copy of the journal inode's block map.
 const JNL_BACKUP_BLOCKS: u8 = 1;
-/// Where the superblock keeps `s_jnl_blocks`: `i_block` (60 bytes), `i_size_high`,
-/// `i_size`.
-const JNL_BLOCKS_AT: usize = 0x10C;
 /// Where the superblock keeps `s_checksum`.
 pub(crate) const CHECKSUM_AT: usize = 0x3FC;
 /// `i_flags`: `i_block` holds an extent tree.
@@ -81,46 +83,48 @@ impl Volume {
     /// Reads the fields from the superblock's bytes.
     pub(crate) fn parse(sb: &[u8; superblock::SIZE]) -> Result<Self, JournalError> {
         let geometry = superblock::Geometry::parse(sb)?;
-        let incompat = le32(sb, 0x60);
+        let record = Superblock::read(sb).expect("the superblock is SIZE bytes");
+        let incompat = record.feature_incompat;
         let wide = incompat & INCOMPAT_64BIT != 0;
         // Revision 0 volumes have 128-byte inodes and no s_inode_size.
-        let inode_size = if le32(sb, 0x4C) == 0 {
+        let inode_size = if record.rev_level == 0 {
             128
         } else {
-            u32::from(le16(sb, 0x58))
+            u32::from(record.inode_size)
         };
-        let desc_size = if wide { u32::from(le16(sb, 0xFE)) } else { 32 };
-        let ro_compat = le32(sb, 0x64);
+        let desc_size = if wide {
+            u32::from(record.desc_size)
+        } else {
+            32
+        };
+        let ro_compat = record.feature_ro_compat;
         if ro_compat & RO_COMPAT_METADATA_CSUM != 0 {
-            let stored = le32(sb, CHECKSUM_AT);
+            let stored = record.checksum;
             let computed = ferric_jbd2::crc32c(&[&sb[..CHECKSUM_AT]]);
             if stored != computed {
                 return Err(JournalError::SuperblockChecksum { stored, computed });
             }
         }
-        let journal_backup = (sb[0xFD] == JNL_BACKUP_BLOCKS).then(|| {
-            let mut copy = [0; 68];
-            copy.copy_from_slice(&sb[JNL_BLOCKS_AT..JNL_BLOCKS_AT + 68]);
-            copy
-        });
+        let journal_backup =
+            (record.jnl_backup_type == JNL_BACKUP_BLOCKS).then_some(record.journal_backup);
         let volume = Self {
             block_size: geometry.block_size,
             blocks: geometry.blocks,
             needs_recovery: superblock::needs_recovery(sb),
             incompat,
-            first_data_block: le32(sb, 0x14),
-            blocks_per_group: le32(sb, 0x20),
-            inodes_per_group: le32(sb, 0x28),
-            inodes: le32(sb, 0x0),
+            first_data_block: record.first_data_block,
+            blocks_per_group: record.blocks_per_group,
+            inodes_per_group: record.inodes_per_group,
+            inodes: record.inodes_count,
             inode_size,
             desc_size,
-            first_meta_bg: le32(sb, 0x104),
-            reserved_gdt_blocks: u32::from(le16(sb, 0xCE)),
-            compat: le32(sb, 0x5C),
+            first_meta_bg: record.first_meta_bg,
+            reserved_gdt_blocks: u32::from(record.reserved_gdt_blocks),
+            compat: record.feature_compat,
             ro_compat,
-            backup_groups: [le32(sb, 0x24C), le32(sb, 0x250)],
+            backup_groups: [record.backup_group_0, record.backup_group_1],
             journal_backup,
-            journal_inode: le32(sb, 0xE0),
+            journal_inode: record.journal_inode,
         };
         let sane = volume.inodes_per_group != 0
             && volume.blocks_per_group != 0
@@ -200,16 +204,12 @@ impl Volume {
             }
             let at = ((group % per_block) * u64::from(self.desc_size)) as usize;
             let desc = &gdt[at..at + self.desc_size as usize];
-            let field = |lo: usize, hi: usize| {
-                let high = if self.desc_size >= 64 {
-                    le32(desc, hi)
-                } else {
-                    0
-                };
-                u64::from(high) << 32 | u64::from(le32(desc, lo))
-            };
-            let (block_bitmap, inode_bitmap, table) =
-                (field(0x0, 0x20), field(0x4, 0x24), field(0x8, 0x28));
+            let lo = GroupDescLo::read(desc);
+            let hi = (self.desc_size >= 64).then(|| GroupDescHi::read(&desc[GroupDescLo::SIZE..]));
+            let join = |lo: u32, hi: Option<u32>| u64::from(hi.unwrap_or(0)) << 32 | u64::from(lo);
+            let block_bitmap = join(lo.block_bitmap, hi.map(|h| h.block_bitmap));
+            let inode_bitmap = join(lo.inode_bitmap, hi.map(|h| h.inode_bitmap));
+            let table = join(lo.inode_table, hi.map(|h| h.inode_table));
             ranges.push((block_bitmap, block_bitmap + 1));
             ranges.push((inode_bitmap, inode_bitmap + 1));
             ranges.push((table, table.saturating_add(table_blocks)));
@@ -269,12 +269,10 @@ impl Volume {
         let mut desc = vec![0; self.desc_size as usize];
         let within = desc_offset % u64::from(self.block_size);
         window.read_exact_at(&mut desc, self.block_offset(gdt_block)? + within)?;
-        let high = if self.desc_size >= 64 {
-            le32(&desc, 0x28)
-        } else {
-            0
-        };
-        let inode_table = u64::from(high) << 32 | u64::from(le32(&desc, 0x8));
+        let lo = GroupDescLo::read(&desc);
+        let hi = (self.desc_size >= 64).then(|| GroupDescHi::read(&desc[GroupDescLo::SIZE..]));
+        let inode_table =
+            u64::from(hi.map_or(0, |h| h.inode_table)) << 32 | u64::from(lo.inode_table);
         let slot = u64::from(index % self.inodes_per_group) * u64::from(self.inode_size);
         Ok(self.block_offset(inode_table)? + slot)
     }
@@ -311,12 +309,12 @@ impl BlockMap {
     ) -> Result<Self, JournalError> {
         let number = volume.journal_inode;
         let inode = volume.read_inode(window, number)?;
-        let size = u64::from(le32(&inode, 0x6C)) << 32 | u64::from(le32(&inode, 0x4));
+        let record = Inode::read(&inode).expect("an inode is at least its 128-byte prefix");
+        let size = record.size();
         let len = u32::try_from(size / u64::from(volume.block_size))
             .map_err(|_| JournalError::BadInode { number })?;
-        let i_block = &inode[0x28..0x64];
         if let Some(backup) = &volume.journal_backup {
-            let same = backup[..60] == *i_block
+            let same = backup[..60] == record.block[..]
                 && backup[60..64] == inode[0x6C..0x70]
                 && backup[64..68] == inode[0x4..0x8];
             if !same {
@@ -344,7 +342,8 @@ impl BlockMap {
         inode: &[u8],
         number: u32,
     ) -> Result<Self, JournalError> {
-        let size = u64::from(le32(inode, 0x6C)) << 32 | u64::from(le32(inode, 0x4));
+        let record = Inode::read(inode).expect("an inode is at least its 128-byte prefix");
+        let size = record.size();
         let len = u32::try_from(size.div_ceil(u64::from(volume.block_size)))
             .map_err(|_| JournalError::BadInode { number })?;
         let mut map = Self {
@@ -364,11 +363,11 @@ impl BlockMap {
         window: &Window<R>,
         inode: &[u8],
     ) -> Result<(), JournalError> {
-        let i_block = &inode[0x28..0x64];
-        if le32(inode, 0x20) & EXTENTS_FL != 0 {
-            self.extents(volume, window, i_block, MAX_DEPTH)?;
+        let record = Inode::read(inode).expect("an inode is at least its 128-byte prefix");
+        if record.flags & EXTENTS_FL != 0 {
+            self.extents(volume, window, &record.block, MAX_DEPTH)?;
         } else {
-            self.indirect(volume, window, i_block)?;
+            self.indirect(volume, window, &record.block)?;
         }
         self.runs.sort_by_key(|run| run.logical);
         Ok(())
@@ -464,18 +463,20 @@ impl BlockMap {
         depth_left: u16,
     ) -> Result<(), JournalError> {
         let bad = || JournalError::BadExtentTree;
-        if le16(node, 0) != EXTENT_MAGIC {
+        let header = ExtentHeader::read(node);
+        if header.magic != EXTENT_MAGIC {
             return Err(bad());
         }
-        let entries = usize::from(le16(node, 2));
-        let depth = le16(node, 6);
+        let entries = usize::from(header.entries);
+        let depth = header.depth;
         if depth > depth_left || 12 + entries * 12 > node.len() {
             return Err(bad());
         }
         for entry in node[12..12 + entries * 12].chunks_exact(12) {
             if depth == 0 {
-                let logical = le32(entry, 0);
-                let mut len = u32::from(le16(entry, 4));
+                let raw = ExtentLeaf::read(entry);
+                let logical = raw.block;
+                let mut len = u32::from(raw.len);
                 // Over 32768 marks an unwritten extent; the journal never has one, but the
                 // length is the same either way. Elsewhere it reads as zeros, as a hole does.
                 if len > 32768 {
@@ -484,14 +485,15 @@ impl BlockMap {
                     }
                     len -= 32768;
                 }
-                let physical = u64::from(le16(entry, 6)) << 32 | u64::from(le32(entry, 8));
+                let physical = u64::from(raw.start_hi) << 32 | u64::from(raw.start_lo);
                 self.runs.push(Run {
                     logical,
                     len,
                     physical,
                 });
             } else {
-                let child = u64::from(le16(entry, 8)) << 32 | u64::from(le32(entry, 4));
+                let raw = ExtentIndex::read(entry);
+                let child = u64::from(raw.leaf_hi) << 32 | u64::from(raw.leaf_lo);
                 let mut block = vec![0; volume.block_size as usize];
                 volume.read_block(window, child, &mut block)?;
                 self.extents(volume, window, &block, depth - 1)?;
@@ -513,7 +515,9 @@ impl BlockMap {
             if next >= self.len {
                 return Ok(());
             }
-            let block = le32(i_block, slot * 4);
+            let block = read_field::<LittleEndian<u32>>(i_block, slot * 4)
+                .expect("an indirect block pointer fits i_block")
+                .to_native();
             self.push(next, u64::from(block))?;
             next += 1;
         }
@@ -521,7 +525,9 @@ impl BlockMap {
             if next >= self.len {
                 return Ok(());
             }
-            let block = le32(i_block, slot * 4);
+            let block = read_field::<LittleEndian<u32>>(i_block, slot * 4)
+                .expect("an indirect block pointer fits i_block")
+                .to_native();
             self.indirect_level(volume, window, u64::from(block), levels, &mut next)?;
         }
         if next < self.len {
@@ -553,7 +559,11 @@ impl BlockMap {
             if *next >= self.len {
                 break;
             }
-            let child = u64::from(le32(entry, 0));
+            let child = u64::from(
+                read_field::<LittleEndian<u32>>(entry, 0)
+                    .expect("an indirect block entry is 4 bytes")
+                    .to_native(),
+            );
             if levels == 1 {
                 self.push(*next, child)?;
                 *next += 1;
@@ -574,16 +584,6 @@ fn is_power_of(mut n: u64, base: u64) -> bool {
         n /= base;
     }
     n == 1
-}
-
-/// The little-endian `u16` at `at`; every caller's buffer is long enough.
-pub(crate) fn le16(raw: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([raw[at], raw[at + 1]])
-}
-
-/// The little-endian `u32` at `at`; every caller's buffer is long enough.
-pub(crate) fn le32(raw: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
 }
 
 #[cfg(test)]

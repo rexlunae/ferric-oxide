@@ -65,6 +65,7 @@ pub mod fs;
 pub(crate) mod inode;
 pub mod journal;
 pub mod lookup;
+pub(crate) mod ondisk;
 #[cfg(target_os = "redox")]
 pub mod scheme;
 pub mod superblock;

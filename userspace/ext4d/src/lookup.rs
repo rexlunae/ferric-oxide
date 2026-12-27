@@ -45,18 +45,16 @@
 use thiserror::Error;
 
 use crate::device::{ReadAt, Window};
+use crate::inode::Inode;
 use crate::journal::map::{BlockMap, Volume};
 use crate::journal::{JournalError, read_volume_superblock};
+use crate::ondisk::{DirEntry, Record};
 
 /// The root directory's inode number.
 pub const ROOT_INODE: u32 = 2;
 /// `s_feature_incompat`: directory entries record the file type, and `name_len` is one
 /// byte.
 pub(crate) const INCOMPAT_FILETYPE: u32 = 0x2;
-/// Where an inode keeps `i_mode`.
-const I_MODE: usize = 0x0;
-/// Where an inode keeps `i_flags`.
-const I_FLAGS: usize = 0x20;
 /// The file type bits of `i_mode`, and their value for a directory.
 const S_IFMT: u16 = 0xF000;
 const S_IFDIR: u16 = 0x4000;
@@ -193,10 +191,11 @@ pub(crate) fn find<R: ReadAt>(
     filetype: bool,
 ) -> Result<Option<u32>, LookupError> {
     let inode = volume.read_inode(window, directory)?;
-    if u16::from_le_bytes([inode[I_MODE], inode[I_MODE + 1]]) & S_IFMT != S_IFDIR {
+    let header = Inode::read(&inode).expect("an inode is at least its 128-byte prefix");
+    if header.mode & S_IFMT != S_IFDIR {
         return Err(LookupError::NotADirectory { number: directory });
     }
-    let flags = le32(&inode, I_FLAGS);
+    let flags = header.flags;
     let unsupported = if flags & INLINE_DATA_FL != 0 {
         Some("inline-data directories")
     } else if flags & ENCRYPT_FL != 0 {
@@ -247,12 +246,13 @@ fn find_in_block(block: &[u8], name: &[u8], filetype: bool) -> Result<Option<u32
     let mut offset = 0;
     while offset < block.len() {
         let entry = block.get(offset..offset + ENTRY_HEADER).ok_or(offset)?;
-        let inode = le32(entry, 0);
-        let rec_len = rec_len(u16::from_le_bytes([entry[4], entry[5]]), block.len());
+        let header = DirEntry::read(entry);
+        let inode = header.inode;
+        let rec_len = rec_len(header.rec_len, block.len());
         let name_len = if filetype {
-            usize::from(entry[6])
+            usize::from(header.name_len)
         } else {
-            usize::from(u16::from_le_bytes([entry[6], entry[7]]))
+            usize::from(header.name_len) | usize::from(header.file_type) << 8
         };
         let fits = rec_len >= ENTRY_HEADER
             && rec_len.is_multiple_of(4)
@@ -285,24 +285,24 @@ pub(crate) fn rec_len(stored: u16, block_len: usize) -> usize {
     }
 }
 
-/// The little-endian `u32` at `at`; every caller's buffer is long enough.
-fn le32(raw: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
-}
-
 #[cfg(test)]
 mod tests {
+    use simple_endian::LittleEndian;
+
     use super::*;
+    use crate::wire::write_field;
 
     /// One `ext4_dir_entry_2`, padded to `rec_len`.
     fn entry(inode: u32, rec_len: u16, name: &[u8], file_type: u8) -> Vec<u8> {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&inode.to_le_bytes());
-        raw.extend_from_slice(&rec_len.to_le_bytes());
-        raw.push(name.len() as u8);
-        raw.push(file_type);
-        raw.extend_from_slice(name);
-        raw.resize(usize::from(rec_len), 0);
+        let mut raw = vec![0; usize::from(rec_len)];
+        DirEntry {
+            inode,
+            rec_len,
+            name_len: name.len() as u8,
+            file_type,
+        }
+        .write(&mut raw);
+        raw[ENTRY_HEADER..ENTRY_HEADER + name.len()].copy_from_slice(name);
         raw
     }
 
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn without_filetype_the_name_length_is_16_bits() {
         let mut raw = entry(12, 1024, b"hello.txt", 0);
-        raw[6..8].copy_from_slice(&9u16.to_le_bytes());
+        write_field(&mut raw, 6, &LittleEndian::from(9u16));
         assert_eq!(find_in_block(&raw, b"hello.txt", false), Ok(Some(12)));
         // Read with filetype, the same bytes give a 9-byte name with type 0: still found.
         assert_eq!(find_in_block(&raw, b"hello.txt", true), Ok(Some(12)));
@@ -366,7 +366,7 @@ mod tests {
         // rec_len too small, not a multiple of 4, past the block, shorter than the name.
         for (rec_len, name_len) in [(4u16, 0u8), (14, 1), (2048, 1), (12, 5)] {
             let mut raw = block(&[entry(2, 12, b".", 2), entry(12, 1012, b"x", 1)]);
-            raw[16..18].copy_from_slice(&rec_len.to_le_bytes());
+            write_field(&mut raw, 16, &LittleEndian::from(rec_len));
             raw[18] = name_len;
             assert_eq!(
                 find_in_block(&raw, b"zzz", true),
@@ -387,8 +387,8 @@ mod tests {
     fn a_64k_block_spanned_by_one_entry_stores_its_length_as_0xffff_or_0() {
         for stored in [u16::MAX, 0] {
             let mut raw = vec![0; BLOCK_64K];
-            raw[..4].copy_from_slice(&13u32.to_le_bytes());
-            raw[4..6].copy_from_slice(&stored.to_le_bytes());
+            write_field(&mut raw, 0, &LittleEndian::from(13u32));
+            write_field(&mut raw, 4, &LittleEndian::from(stored));
             raw[6] = 1;
             raw[7] = 1;
             raw[8] = b'b';
@@ -396,13 +396,13 @@ mod tests {
             assert_eq!(find_in_block(&raw, b"c", true), Ok(None), "{stored:#x}");
             // Only a 64 KiB block has the special case: elsewhere they are malformed.
             let mut small = raw[..1024].to_vec();
-            small[4..6].copy_from_slice(&stored.to_le_bytes());
+            write_field(&mut small, 4, &LittleEndian::from(stored));
             assert_eq!(find_in_block(&small, b"b", true), Err(0), "{stored:#x}");
         }
         // After another entry, 65536 bytes do not fit what is left of the block.
         let mut raw = vec![0; BLOCK_64K];
         raw[..12].copy_from_slice(&entry(2, 12, b".", 2));
-        raw[12 + 4..12 + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        write_field(&mut raw, 12 + 4, &LittleEndian::from(u16::MAX));
         assert_eq!(find_in_block(&raw, b"zzz", true), Err(12));
         assert_eq!(rec_len(0xFFF4, BLOCK_64K), 0xFFF4);
     }
