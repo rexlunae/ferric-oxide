@@ -94,6 +94,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::EventId;
 use crate::record::{Header, MAX_RECORD_WORDS, WORD_BYTES};
+use crate::wire::write_word;
 
 mod observer;
 
@@ -184,7 +185,7 @@ impl<D: Words> Storage for Inline<D> {
 }
 
 /// [`SHARED_MAGIC`]: the first word of a shared ring, `b"FOTRACE1"` as a little-endian word.
-pub const SHARED_MAGIC: u64 = u64::from_le_bytes(*b"FOTRACE1");
+pub const SHARED_MAGIC: u64 = 0x3145_4341_5254_4f46;
 
 /// The version of the shared layout, at [`VERSION_WORD`]. Version 2 added [`OLDEST_WORD`],
 /// which an [`Observer`] relies on.
@@ -830,7 +831,7 @@ impl<S: Storage> Ring<S> {
                 break;
             };
             for (chunk, word_pos) in dst.chunks_exact_mut(WORD_BYTES).zip(pos..) {
-                chunk.copy_from_slice(&self.slot(word_pos).load(Ordering::Relaxed).to_le_bytes());
+                write_word(self.slot(word_pos).load(Ordering::Relaxed), chunk);
             }
             pos += header.words() as u64;
             written += len;
@@ -954,7 +955,7 @@ fn keep_from(start: u64, tail: u64, out: &mut [u8], copy: Peek) -> Option<Peek> 
     let mut offset = 0;
     while pos < tail {
         let word = out.get(offset..offset + WORD_BYTES)?;
-        let header = Header::decode(u64::from_le_bytes(word.try_into().ok()?)).ok()?;
+        let header = Header::from_bytes(word).ok()?;
         pos = pos.saturating_add(header.words() as u64);
         offset += header.words() * WORD_BYTES;
     }
@@ -1183,7 +1184,10 @@ mod tests {
 
     /// The timestamps of the records in `words`.
     fn timestamps(words: &[u64]) -> Vec<u64> {
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes: Vec<u8> = words
+            .iter()
+            .flat_map(|&w| crate::wire::word_bytes(w))
+            .collect();
         byte_timestamps(&bytes)
     }
 
@@ -1532,7 +1536,7 @@ mod tests {
     /// (a host's `ferric-trace follow`): pin it.
     #[test]
     fn shared_header_layout_is_pinned() {
-        assert_eq!(SHARED_MAGIC.to_le_bytes(), *b"FOTRACE1");
+        assert_eq!(crate::wire::word_bytes(SHARED_MAGIC), *b"FOTRACE1");
         assert_eq!(SHARED_VERSION, 2);
         assert_eq!(
             [
@@ -1564,7 +1568,7 @@ mod tests {
             .collect();
         let mut expected = std::vec![0xdead; 40];
         for (index, value) in [
-            (0, u64::from_le_bytes(*b"FOTRACE1")),
+            (0, SHARED_MAGIC),
             (1, 2),
             (2, 16),
             (8, 20),

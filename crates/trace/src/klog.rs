@@ -49,16 +49,18 @@
 //! ```
 
 use core::fmt;
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::record::WORD_BYTES;
+use crate::wire::{read_word, wire_record, write_word};
 
 /// Where user space reads the previous boot's log: the `sys` scheme's `log_previous` file,
 /// empty when there is none.
 pub const PREVIOUS_PATH: &str = "/scheme/sys/log_previous";
 
-/// The first word of a region: `FOKLOG01`.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"FOKLOG01");
+/// The first word of a region: `b"FOKLOG01"` as a little-endian word.
+pub const MAGIC: u64 = 0x3130_474f_4c4b_4f46;
 
 /// The layout's version.
 pub const VERSION: u64 = 1;
@@ -81,6 +83,32 @@ const DATA_WORD: usize = 2;
 const WRITTEN_WORD: usize = 3;
 const BOOT_WORD: usize = 4;
 const PENDING_WORD: usize = 5;
+
+wire_record!(
+    /// The fixed little-endian layout of the persistent log's header words.
+    KlogHeader,
+    KlogHeaderWire,
+    HEADER_WORDS * WORD_BYTES,
+    {
+        magic: u64,
+        version: u64,
+        data_bytes: u64,
+        written: u64,
+        boot: u64,
+        pending: u64,
+        reserved: [u64; 2],
+    }
+);
+
+const _: () = {
+    assert!(offset_of!(KlogHeaderWire, magic) == MAGIC_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, version) == VERSION_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, data_bytes) == DATA_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, written) == WRITTEN_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, boot) == BOOT_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, pending) == PENDING_WORD * WORD_BYTES);
+    assert!(offset_of!(KlogHeaderWire, reserved) == (PENDING_WORD + 1) * WORD_BYTES);
+};
 
 /// Why a region holds no log, or cannot be armed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +156,7 @@ fn room(words: &[AtomicU64]) -> Result<usize, KlogError> {
 /// Byte `pos` of the data ring in `words`.
 fn byte(words: &[AtomicU64], pos: usize) -> u8 {
     let word = words[HEADER_WORDS + pos / WORD_BYTES].load(Ordering::Relaxed);
-    word.to_le_bytes()[pos % WORD_BYTES]
+    crate::wire::word_bytes(word)[pos % WORD_BYTES]
 }
 
 /// The log a previous boot left in a region.
@@ -150,24 +178,34 @@ impl Previous {
     /// boot's RAM), another version, or a header that does not fit the region.
     pub fn find(words: &[AtomicU64]) -> Result<Self, KlogError> {
         let room = room(words)?;
-        if words[MAGIC_WORD].load(Ordering::Acquire) != MAGIC {
+        let mut header_bytes = [0u8; HEADER_WORDS * WORD_BYTES];
+        for (i, chunk) in header_bytes.chunks_exact_mut(WORD_BYTES).enumerate() {
+            let ordering = if i == MAGIC_WORD || i == WRITTEN_WORD {
+                Ordering::Acquire
+            } else {
+                Ordering::Relaxed
+            };
+            write_word(words[i].load(ordering), chunk);
+        }
+        let header = KlogHeader::read(&header_bytes).expect("HEADER_WORDS words hold the header");
+        if header.magic != MAGIC {
             return Err(KlogError::NoMagic);
         }
-        let version = words[VERSION_WORD].load(Ordering::Relaxed);
-        if version != VERSION {
-            return Err(KlogError::Version(version));
+        if header.version != VERSION {
+            return Err(KlogError::Version(header.version));
         }
-        let data_bytes = words[DATA_WORD].load(Ordering::Relaxed);
-        let data_bytes = usize::try_from(data_bytes)
+        let data_bytes = usize::try_from(header.data_bytes)
             .ok()
             .filter(|&bytes| bytes > 0 && bytes <= room)
-            .ok_or(KlogError::BadLength { data_bytes, room })?;
-        let written = words[WRITTEN_WORD].load(Ordering::Acquire);
+            .ok_or(KlogError::BadLength {
+                data_bytes: header.data_bytes,
+                room,
+            })?;
         // Below the written count means no write was in progress (an armed region starts at 0).
-        let pending = words[PENDING_WORD].load(Ordering::Relaxed).max(written);
+        let pending = header.pending.max(header.written);
         Ok(Self {
-            boot: words[BOOT_WORD].load(Ordering::Relaxed),
-            written,
+            boot: header.boot,
+            written: header.written,
             pending,
             data_bytes,
         })
@@ -235,12 +273,25 @@ impl<'a> Log<'a> {
         let data_bytes = room(words)?;
         // Invalidate first, so a reset while arming does not leave a header over stale counts.
         words[MAGIC_WORD].store(0, Ordering::Release);
-        words[VERSION_WORD].store(VERSION, Ordering::Relaxed);
-        words[DATA_WORD].store(data_bytes as u64, Ordering::Relaxed);
-        words[WRITTEN_WORD].store(0, Ordering::Relaxed);
-        words[BOOT_WORD].store(boot, Ordering::Relaxed);
-        for word in &words[BOOT_WORD + 1..HEADER_WORDS] {
-            word.store(0, Ordering::Relaxed);
+        let header = KlogHeader {
+            magic: 0,
+            version: VERSION,
+            data_bytes: data_bytes as u64,
+            written: 0,
+            boot,
+            pending: 0,
+            reserved: [0; 2],
+        };
+        let bytes = header.write();
+        for (i, chunk) in bytes
+            .chunks_exact(WORD_BYTES)
+            .enumerate()
+            .skip(VERSION_WORD)
+        {
+            words[i].store(
+                read_word(chunk).expect("a header word is eight bytes"),
+                Ordering::Relaxed,
+            );
         }
         words[MAGIC_WORD].store(MAGIC, Ordering::Release);
         Ok(Self { words, data_bytes })
@@ -275,10 +326,10 @@ impl<'a> Log<'a> {
             // `written % data_bytes` is below `data_bytes`, which fits in a usize.
             let pos = (written % self.data_bytes as u64) as usize;
             let word = &self.words[HEADER_WORDS + pos / WORD_BYTES];
-            let shift = (pos % WORD_BYTES) * 8;
-            let old = word.load(Ordering::Relaxed);
+            let mut packed = crate::wire::word_bytes(word.load(Ordering::Relaxed));
+            packed[pos % WORD_BYTES] = b;
             word.store(
-                old & !(0xff << shift) | u64::from(b) << shift,
+                read_word(&packed).expect("a log word is eight bytes"),
                 Ordering::Relaxed,
             );
             written = written.wrapping_add(1);
@@ -588,5 +639,31 @@ mod tests {
         words[WRITTEN_WORD].store(u64::MAX, Ordering::Relaxed);
         let previous = Previous::find(&words).expect("a log");
         assert_eq!(previous.kept(), 8);
+    }
+
+    #[test]
+    fn klog_header_has_literal_little_endian_bytes() {
+        let header = KlogHeader {
+            magic: MAGIC,
+            version: VERSION,
+            data_bytes: 0x1234,
+            written: 0x0102_0304_0506_0708,
+            boot: 3,
+            pending: 0x0a0b_0c0d_0e0f_1011,
+            reserved: [0, 0],
+        };
+        #[rustfmt::skip]
+        let fixture: [u8; HEADER_WORDS * WORD_BYTES] = [
+            b'F', b'O', b'K', b'L', b'O', b'G', b'0', b'1',       // magic
+            0x01, 0, 0, 0, 0, 0, 0, 0,                            // version
+            0x34, 0x12, 0, 0, 0, 0, 0, 0,                         // data_bytes
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,       // written
+            0x03, 0, 0, 0, 0, 0, 0, 0,                            // boot
+            0x11, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a,       // pending
+            0, 0, 0, 0, 0, 0, 0, 0,                               // reserved
+            0, 0, 0, 0, 0, 0, 0, 0,                               // reserved
+        ];
+        assert_eq!(header.write(), fixture);
+        assert_eq!(KlogHeader::read(&fixture), Some(header));
     }
 }

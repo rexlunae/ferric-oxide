@@ -36,14 +36,16 @@
 //! kernel reserves it.
 
 use core::fmt;
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::clock::{Clock, ClockLine};
 use crate::record::WORD_BYTES;
 use crate::ring::{Ring, Storage};
+use crate::wire::{read_word, wire_record, write_word};
 
-/// The first word of a region: `FOCRASH1`.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"FOCRASH1");
+/// The first word of a region: `b"FOCRASH1"` as a little-endian word.
+pub const MAGIC: u64 = 0x3148_5341_5243_4f46;
 
 /// The layout's version.
 pub const VERSION: u64 = 1;
@@ -79,6 +81,34 @@ const USED_WORD: usize = 3;
 const CHECKSUM_WORD: usize = 4;
 const CLOCK_WORD: usize = 5;
 const PERIOD_WORD: usize = 6;
+
+wire_record!(
+    /// The fixed little-endian layout of a crash dump's header words.
+    CrashHeader,
+    CrashHeaderWire,
+    HEADER_WORDS * WORD_BYTES,
+    {
+        magic: u64,
+        version: u64,
+        state: u64,
+        used: u64,
+        checksum: u64,
+        clock: u64,
+        period_fs: u64,
+        reserved: u64,
+    }
+);
+
+const _: () = {
+    assert!(offset_of!(CrashHeaderWire, magic) == MAGIC_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, version) == VERSION_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, state) == STATE_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, used) == USED_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, checksum) == CHECKSUM_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, clock) == CLOCK_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, period_fs) == PERIOD_WORD * WORD_BYTES);
+    assert!(offset_of!(CrashHeaderWire, reserved) == (PERIOD_WORD + 1) * WORD_BYTES);
+};
 
 /// The largest CPU number a section holds.
 const MAX_CPU: u32 = (1 << 24) - 1;
@@ -147,21 +177,24 @@ const fn data_words(bytes: usize) -> usize {
 
 /// Checks the dump in the `len` words that `word` reads and returns its length in words,
 /// header included.
-fn check(len: usize, word: impl Fn(usize) -> u64) -> Result<usize, CrashError> {
+fn check(
+    len: usize,
+    header: &CrashHeader,
+    word: impl Fn(usize) -> u64,
+) -> Result<usize, CrashError> {
     if len < HEADER_WORDS {
         return Err(CrashError::Truncated);
     }
-    if word(MAGIC_WORD) != MAGIC {
+    if header.magic != MAGIC {
         return Err(CrashError::NoMagic);
     }
-    match word(VERSION_WORD) {
-        VERSION => {}
-        other => return Err(CrashError::Version(other)),
+    if header.version != VERSION {
+        return Err(CrashError::Version(header.version));
     }
-    if word(STATE_WORD) != STATE_COMPLETE {
+    if header.state != STATE_COMPLETE {
         return Err(CrashError::NotComplete);
     }
-    let used = usize::try_from(word(USED_WORD)).map_err(|_| CrashError::Truncated)?;
+    let used = usize::try_from(header.used).map_err(|_| CrashError::Truncated)?;
     let total = HEADER_WORDS
         .checked_add(used)
         .filter(|&total| total <= len)
@@ -170,7 +203,7 @@ fn check(len: usize, word: impl Fn(usize) -> u64) -> Result<usize, CrashError> {
     for i in (0..total).filter(|&i| i != CHECKSUM_WORD) {
         sum.add(word(i));
     }
-    if sum.0 != word(CHECKSUM_WORD) {
+    if sum.0 != header.checksum {
         return Err(CrashError::Checksum);
     }
     // Every section must fit and be of a known kind.
@@ -266,8 +299,30 @@ impl<'a> Writer<'a> {
         let header = words
             .get(..HEADER_WORDS + 2)
             .ok_or(CrashError::RegionTooSmall)?;
-        for word in header.iter().skip(1) {
+        // Clear the two words after the header so no stale section header remains.
+        for word in &header[HEADER_WORDS..] {
             word.store(0, Ordering::Relaxed);
+        }
+        let empty = CrashHeader {
+            magic: MAGIC,
+            version: VERSION,
+            state: STATE_EMPTY,
+            used: 0,
+            checksum: 0,
+            clock: 0,
+            period_fs: 0,
+            reserved: 0,
+        };
+        let bytes = empty.write();
+        for (i, chunk) in bytes
+            .chunks_exact(WORD_BYTES)
+            .enumerate()
+            .skip(VERSION_WORD)
+        {
+            header[i].store(
+                read_word(chunk).expect("a header word is eight bytes"),
+                Ordering::Relaxed,
+            );
         }
         if let [magic, version, ..] = header {
             magic.store(MAGIC, Ordering::Relaxed);
@@ -323,9 +378,12 @@ impl<'a> Writer<'a> {
         self.section(SECTION_MESSAGE, cpu, data_words(message.len()), |data| {
             let kept = message.get(..data.len() * WORD_BYTES).unwrap_or(message);
             for (chunk, slot) in kept.chunks(WORD_BYTES).zip(data) {
-                let mut word = [0u8; WORD_BYTES];
-                word[..chunk.len()].copy_from_slice(chunk);
-                slot.store(u64::from_le_bytes(word), Ordering::Relaxed);
+                let mut bytes = [0u8; WORD_BYTES];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                slot.store(
+                    read_word(&bytes).expect("a message word is eight bytes"),
+                    Ordering::Relaxed,
+                );
             }
             kept.len()
         })
@@ -442,7 +500,16 @@ impl<'a> Dump<'a> {
     ///
     /// As [`Dump::parse`].
     pub fn len_in(words: &[AtomicU64]) -> Result<usize, CrashError> {
-        check(words.len(), |i| words[i].load(Ordering::Acquire)).map(|words| words * WORD_BYTES)
+        if words.len() < HEADER_WORDS {
+            return Err(CrashError::Truncated);
+        }
+        let mut bytes = [0u8; HEADER_WORDS * WORD_BYTES];
+        for (chunk, i) in bytes.chunks_exact_mut(WORD_BYTES).zip(0..HEADER_WORDS) {
+            write_word(words[i].load(Ordering::Acquire), chunk);
+        }
+        let header = CrashHeader::read(&bytes).expect("HEADER_WORDS words hold the header");
+        check(words.len(), &header, |i| words[i].load(Ordering::Acquire))
+            .map(|words| words * WORD_BYTES)
     }
 
     /// Reads the dump at the start of `bytes`.
@@ -453,16 +520,17 @@ impl<'a> Dump<'a> {
     /// [`CrashError::NotComplete`], [`CrashError::Checksum`] or [`CrashError::Section`] when
     /// `bytes` does not start with a complete, intact dump.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, CrashError> {
+        let header_bytes = bytes
+            .get(..HEADER_WORDS * WORD_BYTES)
+            .ok_or(CrashError::Truncated)?;
+        let header = CrashHeader::read(header_bytes).ok_or(CrashError::Truncated)?;
         let word = |i: usize| {
-            let at = i * WORD_BYTES;
-            let mut w = [0u8; WORD_BYTES];
-            w.copy_from_slice(&bytes[at..at + WORD_BYTES]);
-            u64::from_le_bytes(w)
+            read_word(&bytes[i * WORD_BYTES..]).expect("check bounds the word to the buffer")
         };
-        let total = check(bytes.len() / WORD_BYTES, word)?;
+        let total = check(bytes.len() / WORD_BYTES, &header, word)?;
         Ok(Self {
             payload: &bytes[HEADER_WORDS * WORD_BYTES..total * WORD_BYTES],
-            clock: clock_line(word(CLOCK_WORD), word(PERIOD_WORD)),
+            clock: clock_line(header.clock, header.period_fs),
         })
     }
 
@@ -477,7 +545,7 @@ impl<'a> Dump<'a> {
         let mut rest = self.payload;
         core::iter::from_fn(move || {
             let (header, after) = rest.split_first_chunk::<WORD_BYTES>()?;
-            let header = u64::from_le_bytes(*header);
+            let header = read_word(header)?;
             let bytes = (header >> 32) as usize;
             // `parse` checked that every section fits.
             let data = after.get(..bytes)?;
@@ -501,7 +569,7 @@ impl<'a> Dump<'a> {
                 let (lost, records) = data.split_first_chunk::<WORD_BYTES>()?;
                 Some(CpuDump {
                     cpu,
-                    lost: u64::from_le_bytes(*lost),
+                    lost: read_word(lost)?,
                     records,
                 })
             })
@@ -574,8 +642,35 @@ mod tests {
     fn bytes(words: &[AtomicU64]) -> Vec<u8> {
         words
             .iter()
-            .flat_map(|w| w.load(Ordering::Relaxed).to_le_bytes())
+            .flat_map(|w| crate::wire::word_bytes(w.load(Ordering::Relaxed)))
             .collect()
+    }
+
+    #[test]
+    fn crash_header_has_literal_little_endian_bytes() {
+        let header = CrashHeader {
+            magic: MAGIC,
+            version: VERSION,
+            state: STATE_COMPLETE,
+            used: 5,
+            checksum: 0x0102_0304_0506_0708,
+            clock: 2,
+            period_fs: 1_000_000,
+            reserved: 0,
+        };
+        #[rustfmt::skip]
+        let fixture: [u8; HEADER_WORDS * WORD_BYTES] = [
+            b'F', b'O', b'C', b'R', b'A', b'S', b'H', b'1',       // magic
+            0x01, 0, 0, 0, 0, 0, 0, 0,                            // version
+            0x02, 0, 0, 0, 0, 0, 0, 0,                            // state complete
+            0x05, 0, 0, 0, 0, 0, 0, 0,                            // used
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,       // checksum
+            0x02, 0, 0, 0, 0, 0, 0, 0,                            // clock raw + 1
+            0x40, 0x42, 0x0f, 0, 0, 0, 0, 0,                      // period_fs
+            0, 0, 0, 0, 0, 0, 0, 0,                               // reserved
+        ];
+        assert_eq!(header.write(), fixture);
+        assert_eq!(CrashHeader::read(&fixture), Some(header));
     }
 
     fn ring_with(timestamps: core::ops::Range<u64>) -> Ring<crate::ring::Inline<Vec<AtomicU64>>> {
