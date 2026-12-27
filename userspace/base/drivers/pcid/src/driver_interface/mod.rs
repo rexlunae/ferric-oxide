@@ -12,6 +12,7 @@ use libredox::flag::{MAP_SHARED, PROT_READ, PROT_WRITE};
 pub use pci_types::PciAddress;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use simple_endian::LittleEndian;
 
 pub use self::bar::PciBar;
 pub use self::cap::VendorSpecificCapability;
@@ -356,13 +357,18 @@ fn send<T: Serialize>(w: &mut File, message: &T) {
         }
     }
 }
+/// Decodes the little-endian length prefix of a pcid response frame.
+fn decode_response_length(bytes: [u8; 8]) -> u64 {
+    LittleEndian::<u64>::from_bits(u64::from_ne_bytes(bytes)).to_native()
+}
+
 fn recv<T: DeserializeOwned>(r: &mut File) -> T {
     let mut length_bytes = [0u8; 8];
     if let Err(err) = r.read_exact(&mut length_bytes) {
         log::error!("reading pcid response length failed: {err}");
         process::exit(1);
     }
-    let length = u64::from_le_bytes(length_bytes);
+    let length = decode_response_length(length_bytes);
     if length > 0x100_000 {
         panic!("pcid_interface: buffer too large");
     }
@@ -815,4 +821,26 @@ pub fn pci_daemon<F: FnOnce(Daemon, PciFunctionHandle) -> !>(f: F) -> ! {
         use_dma_domain_logged(&mut pcid_handle);
         f(daemon, pcid_handle)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_lengths_are_little_endian() {
+        assert_eq!(decode_response_length([1, 0, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            decode_response_length([0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]),
+            0x1234_5678
+        );
+        assert_eq!(
+            decode_response_length([0x00, 0x00, 0x01, 0, 0, 0, 0, 0]),
+            0x1_0000
+        );
+        assert_eq!(
+            decode_response_length([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+            0x0807_0605_0403_0201
+        );
+    }
 }
