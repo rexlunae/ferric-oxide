@@ -9,7 +9,7 @@ publish = false
 fdt = { version = "=0.2.0-alpha3", default-features = false }
 # Not inherited from the host workspace: recipes (kernel and bootloader) build this crate
 # through a symlink outside that workspace, where `workspace = true` cannot be resolved.
-# Keep the version and features in step with the root Cargo.toml. `io-core` only: `io-std`
-# makes Endianize emit `::std::io` impls under feature unification, which breaks this
-# crate's `no_std` build.
+# Keep the version in step with the root Cargo.toml and use a compatible feature subset
+# (`big_endian` here). `io-core` only: `io-std` makes Endianize emit `::std::io` impls
+# under feature unification, which breaks this crate's `no_std` build.
 simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "big_endian", "byte_impls", "io-core"] }
