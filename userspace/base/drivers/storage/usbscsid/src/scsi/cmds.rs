@@ -1,5 +1,6 @@
-use std::convert::TryInto;
 use std::{fmt, mem, slice};
+
+use simple_endian::{BigEndian, Endianize, FromSlice};
 
 use super::opcodes::Opcode;
 
@@ -480,6 +481,39 @@ pub struct CachingModePage {
 }
 unsafe impl plain::Plain for CachingModePage {}
 
+/// Header of a mode page in the subpage format (SPC-4, section 7.4.4.2).
+///
+/// Byte 0 holds the page code with the SPF bit set, byte 1 the subpage code,
+/// and bytes 2-3 the big-endian page length. Mode page parameters follow this
+/// four-byte header.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(be)]
+#[repr(C)]
+struct SubpageModePageHeader {
+    page_code: u8,
+    subpage_code: u8,
+    page_len: u16,
+}
+
+const _: () = {
+    assert!(mem::size_of::<SubpageModePageHeaderWire>() == 4);
+    assert!(mem::offset_of!(SubpageModePageHeaderWire, page_code) == 0);
+    assert!(mem::offset_of!(SubpageModePageHeaderWire, subpage_code) == 1);
+    assert!(mem::offset_of!(SubpageModePageHeaderWire, page_len) == 2);
+};
+
+impl SubpageModePageHeader {
+    /// Decodes the header from the beginning of a subpage-format mode page.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..mem::size_of::<SubpageModePageHeaderWire>())?;
+        Some(Self::from(SubpageModePageHeaderWire {
+            page_code: BigEndian::<u8>::read_from_slice(&bytes[..1]).ok()?,
+            subpage_code: BigEndian::<u8>::read_from_slice(&bytes[1..]).ok()?,
+            page_len: BigEndian::<u16>::read_from_slice(&bytes[2..]).ok()?,
+        }))
+    }
+}
+
 pub(crate) struct ModePageIterRaw<'a> {
     buffer: &'a [u8],
 }
@@ -498,7 +532,8 @@ impl<'a> Iterator for ModePageIterRaw<'a> {
             self.buffer[1] as usize + 1
         } else {
             // item is sub_page mode
-            u16::from_be_bytes((&self.buffer[2..3]).try_into().ok()?) as usize + 3
+            let header = SubpageModePageHeader::read(self.buffer)?;
+            usize::from(header.page_len) + 4
         };
         if self.buffer.len() < page_len {
             return None;
@@ -556,5 +591,77 @@ impl<'a> Iterator for ModePageIter<'a> {
 pub fn mode_page_iter(buffer: &[u8]) -> impl Iterator<Item = AnyModePage<'_>> {
     ModePageIter {
         raw: ModePageIterRaw { buffer },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn subpage_mode_page_header_has_literal_big_endian_bytes() {
+        assert_eq!(size_of::<SubpageModePageHeaderWire>(), 4);
+        assert_eq!(offset_of!(SubpageModePageHeaderWire, page_code), 0);
+        assert_eq!(offset_of!(SubpageModePageHeaderWire, subpage_code), 1);
+        assert_eq!(offset_of!(SubpageModePageHeaderWire, page_len), 2);
+
+        // Page code 0x08 with SPF set, subpage 0x07, big-endian length 0x012c.
+        let fixture = [0x48, 0x07, 0x01, 0x2C];
+        let header = SubpageModePageHeader::read(&fixture).expect("four bytes form a header");
+        assert_eq!(
+            header,
+            SubpageModePageHeader {
+                page_code: 0x48,
+                subpage_code: 0x07,
+                page_len: 0x012C,
+            }
+        );
+
+        let wire = SubpageModePageHeaderWire::from(header);
+        let mut encoded = Vec::new();
+        wire.page_code
+            .write_to_extend(&mut encoded)
+            .expect("a u8 field writes its fixed width");
+        wire.subpage_code
+            .write_to_extend(&mut encoded)
+            .expect("a u8 field writes its fixed width");
+        wire.page_len
+            .write_to_extend(&mut encoded)
+            .expect("a u16 field writes its fixed width");
+        assert_eq!(encoded, fixture);
+    }
+
+    #[test]
+    fn subpage_mode_page_header_decodes_big_endian_length() {
+        let fixture = [0x40, 0x00, 0x80, 0x00];
+        let header = SubpageModePageHeader::read(&fixture).expect("four bytes form a header");
+        assert_eq!(header.page_len, 0x8000);
+
+        let fixture = [0x40, 0x00, 0x00, 0x80];
+        let header = SubpageModePageHeader::read(&fixture).expect("four bytes form a header");
+        assert_eq!(header.page_len, 0x0080);
+    }
+
+    #[test]
+    fn subpage_mode_page_header_requires_four_bytes() {
+        assert_eq!(SubpageModePageHeader::read(&[0x48, 0x07, 0x01]), None);
+    }
+
+    #[test]
+    fn mode_page_iter_raw_subpage_boundaries_include_full_header() {
+        // Subpage-format page: 4-byte header with big-endian length 0x0004,
+        // followed by four parameter bytes (total page size 8).
+        let mut fixture = vec![0x48, 0x07, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD];
+        // Followed by a second subpage-format page: 4-byte header with
+        // big-endian length 0x0002, followed by two parameter bytes (total
+        // page size 6).
+        fixture.extend_from_slice(&[0x40, 0x00, 0x00, 0x02, 0x11, 0x22]);
+
+        let pages: Vec<&[u8]> = ModePageIterRaw { buffer: &fixture }.collect();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0], &[0x48, 0x07, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(pages[1], &[0x40, 0x00, 0x00, 0x02, 0x11, 0x22]);
     }
 }
