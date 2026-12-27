@@ -10,6 +10,7 @@ libredox.workspace = true
 daemon = { path = "../../../daemon" }
 redox_syscall = { workspace = true, features = ["std"] }
 redox_event.workspace = true
+simple_endian.workspace = true
 driver-block = { path = "../driver-block" }
 
 [lints]
