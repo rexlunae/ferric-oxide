@@ -528,6 +528,7 @@ dependencies = [
  "plain",
  "redox-path",
  "redox_syscall",
+ "simple_endian",
 ]
 
 [[package]]
@@ -589,6 +590,7 @@ dependencies = [
  "scrypt",
  "sha-crypt",
  "sha2",
+ "simple_endian",
  "spin",
  "unicode-width",
  "zerocopy",

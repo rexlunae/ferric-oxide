@@ -36,6 +36,278 @@ use crate::{
     out::Out,
 };
 
+/// Little-endian wire records for the socket scheme's message stream.
+mod wire {
+    use alloc::vec::Vec;
+    use core::mem::{offset_of, size_of};
+
+    use simple_endian::{Endianize, LittleEndian};
+
+    use crate::{
+        error::{Errno, Result},
+        header::errno::EFAULT,
+    };
+
+    /// The byte width of a native `usize` word in the scheme stream.
+    const USIZE_WIRE_BYTES: usize = size_of::<usize>();
+    /// The byte width of an `i32` field in the scheme stream.
+    const I32_WIRE_BYTES: usize = size_of::<i32>();
+    /// `[level(i32)][type(i32)][data_len(usize)]`.
+    pub(super) const CMSG_HEADER_BYTES: usize = 2 * I32_WIRE_BYTES + USIZE_WIRE_BYTES;
+    /// `[name_len(usize)][payload_len(usize)][controllen(usize)]`.
+    const RECV_MSG_HEADER_BYTES: usize = 3 * USIZE_WIRE_BYTES;
+    /// `[pid(i32)][uid(i32)][gid(i32)]`.
+    pub(super) const CREDENTIALS_BYTES: usize = 3 * I32_WIRE_BYTES;
+
+    /// The little-endian header of one control message in the socket message stream.
+    #[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+    #[endian(le)]
+    #[repr(C)]
+    pub(super) struct CmsgHeader {
+        pub(super) level: i32,
+        pub(super) ty: i32,
+        pub(super) data_len: usize,
+    }
+
+    const _: () = {
+        assert!(size_of::<CmsgHeaderWire>() == CMSG_HEADER_BYTES);
+        assert!(offset_of!(CmsgHeaderWire, level) == 0);
+        assert!(offset_of!(CmsgHeaderWire, ty) == I32_WIRE_BYTES);
+        assert!(offset_of!(CmsgHeaderWire, data_len) == 2 * I32_WIRE_BYTES);
+    };
+
+    impl CmsgHeader {
+        /// Writes the header's little-endian bytes to `out`.
+        pub(super) fn write(self, out: &mut Vec<u8>) {
+            let wire = CmsgHeaderWire::from(self);
+            push_le_i32_field(out, wire.level);
+            push_le_i32_field(out, wire.ty);
+            push_le_usize_field(out, wire.data_len);
+        }
+
+        /// Reads a header from the start of `bytes`.
+        pub(super) fn read(bytes: &[u8]) -> Result<Self> {
+            let bytes = bytes.get(..CMSG_HEADER_BYTES).ok_or(Errno(EFAULT))?;
+            let field_i32 = |offset| read_le_i32_field(bytes, offset).ok_or(Errno(EFAULT));
+            let field_usize = |offset| read_le_usize_field(bytes, offset).ok_or(Errno(EFAULT));
+            Ok(Self::from(CmsgHeaderWire {
+                level: field_i32(offset_of!(CmsgHeaderWire, level))?,
+                ty: field_i32(offset_of!(CmsgHeaderWire, ty))?,
+                data_len: field_usize(offset_of!(CmsgHeaderWire, data_len))?,
+            }))
+        }
+    }
+
+    /// The little-endian credentials payload of an `SCM_CREDENTIALS` control message.
+    #[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+    #[endian(le)]
+    #[repr(C)]
+    pub(super) struct Credentials {
+        pub(super) pid: i32,
+        pub(super) uid: i32,
+        pub(super) gid: i32,
+    }
+
+    const _: () = {
+        assert!(size_of::<CredentialsWire>() == CREDENTIALS_BYTES);
+        assert!(offset_of!(CredentialsWire, pid) == 0);
+        assert!(offset_of!(CredentialsWire, uid) == I32_WIRE_BYTES);
+        assert!(offset_of!(CredentialsWire, gid) == 2 * I32_WIRE_BYTES);
+    };
+
+    impl Credentials {
+        /// Reads the credentials payload from the start of `bytes`.
+        pub(super) fn read(bytes: &[u8]) -> Result<Self> {
+            let bytes = bytes.get(..CREDENTIALS_BYTES).ok_or(Errno(EFAULT))?;
+            let field = |offset| read_le_i32_field(bytes, offset).ok_or(Errno(EFAULT));
+            Ok(Self::from(CredentialsWire {
+                pid: field(offset_of!(CredentialsWire, pid))?,
+                uid: field(offset_of!(CredentialsWire, uid))?,
+                gid: field(offset_of!(CredentialsWire, gid))?,
+            }))
+        }
+    }
+
+    /// The three little-endian `usize` words that open a `recvmsg` buffer.
+    #[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+    #[endian(le)]
+    #[repr(C)]
+    pub(super) struct RecvMsgStreamHeader {
+        pub(super) name_len: usize,
+        pub(super) payload_len: usize,
+        pub(super) controllen: usize,
+    }
+
+    const _: () = {
+        assert!(size_of::<RecvMsgStreamHeaderWire>() == RECV_MSG_HEADER_BYTES);
+        assert!(offset_of!(RecvMsgStreamHeaderWire, name_len) == 0);
+        assert!(offset_of!(RecvMsgStreamHeaderWire, payload_len) == USIZE_WIRE_BYTES);
+        assert!(offset_of!(RecvMsgStreamHeaderWire, controllen) == 2 * USIZE_WIRE_BYTES);
+    };
+
+    impl RecvMsgStreamHeader {
+        /// Writes the header's little-endian bytes to the start of `bytes`.
+        pub(super) fn write(self, bytes: &mut [u8]) {
+            assert!(
+                bytes.len() >= RECV_MSG_HEADER_BYTES,
+                "a recvmsg header fits its message buffer"
+            );
+            let wire = RecvMsgStreamHeaderWire::from(self);
+            write_le_usize_field(
+                bytes,
+                offset_of!(RecvMsgStreamHeaderWire, name_len),
+                wire.name_len,
+            );
+            write_le_usize_field(
+                bytes,
+                offset_of!(RecvMsgStreamHeaderWire, payload_len),
+                wire.payload_len,
+            );
+            write_le_usize_field(
+                bytes,
+                offset_of!(RecvMsgStreamHeaderWire, controllen),
+                wire.controllen,
+            );
+        }
+    }
+
+    /// Appends one little-endian `i32` field to `out`.
+    pub(super) fn extend_le_i32(out: &mut Vec<u8>, value: i32) {
+        push_le_i32_field(out, LittleEndian::from(value));
+    }
+
+    /// Appends one little-endian `usize` word to `out`.
+    pub(super) fn extend_le_usize(out: &mut Vec<u8>, value: usize) {
+        push_le_usize_field(out, LittleEndian::from(value));
+    }
+
+    /// Reads one little-endian `usize` word from the start of `bytes`.
+    pub(super) fn read_le_usize(bytes: &[u8]) -> Result<usize> {
+        Ok(read_le_usize_field(bytes, 0)
+            .ok_or(Errno(EFAULT))?
+            .to_native())
+    }
+
+    fn push_le_i32_field(out: &mut Vec<u8>, value: LittleEndian<i32>) {
+        out.extend_from_slice(&value.to_bits().to_ne_bytes());
+    }
+
+    fn push_le_usize_field(out: &mut Vec<u8>, value: LittleEndian<usize>) {
+        out.extend_from_slice(&value.to_bits().to_ne_bytes());
+    }
+
+    fn write_le_usize_field(out: &mut [u8], offset: usize, value: LittleEndian<usize>) {
+        out[offset..offset + USIZE_WIRE_BYTES].copy_from_slice(&value.to_bits().to_ne_bytes());
+    }
+
+    fn read_le_i32_field(bytes: &[u8], offset: usize) -> Option<LittleEndian<i32>> {
+        let raw: [u8; I32_WIRE_BYTES] = bytes
+            .get(offset..offset + I32_WIRE_BYTES)?
+            .try_into()
+            .ok()?;
+        Some(LittleEndian::<i32>::from_bits(i32::from_ne_bytes(raw)))
+    }
+
+    fn read_le_usize_field(bytes: &[u8], offset: usize) -> Option<LittleEndian<usize>> {
+        let raw: [u8; USIZE_WIRE_BYTES] = bytes
+            .get(offset..offset + USIZE_WIRE_BYTES)?
+            .try_into()
+            .ok()?;
+        Some(LittleEndian::<usize>::from_bits(usize::from_ne_bytes(raw)))
+    }
+
+    #[cfg(all(test, target_pointer_width = "64"))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cmsg_header_has_literal_little_endian_bytes() {
+            let header = CmsgHeader {
+                level: 0x0102_0304,
+                ty: 0x0506_0708,
+                data_len: 0x1112_1314_1516_1718,
+            };
+            let fixture = [
+                0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13,
+                0x12, 0x11,
+            ];
+            let mut bytes = Vec::new();
+            header.write(&mut bytes);
+            assert_eq!(bytes.as_slice(), fixture);
+            assert_eq!(CmsgHeader::read(&fixture).unwrap(), header);
+            assert_eq!(
+                CmsgHeader::read(&fixture[..fixture.len() - 1]).unwrap_err(),
+                Errno(EFAULT)
+            );
+        }
+
+        #[test]
+        fn credentials_have_literal_little_endian_bytes() {
+            let credentials = Credentials {
+                pid: 0x0102_0304,
+                uid: 0x1112_1314,
+                gid: 0x2122_2324,
+            };
+            let fixture = [
+                0x04, 0x03, 0x02, 0x01, 0x14, 0x13, 0x12, 0x11, 0x24, 0x23, 0x22, 0x21,
+            ];
+            let wire = CredentialsWire::from(credentials);
+            let wire_bytes = [
+                wire.pid.to_bits().to_ne_bytes(),
+                wire.uid.to_bits().to_ne_bytes(),
+                wire.gid.to_bits().to_ne_bytes(),
+            ]
+            .concat();
+            assert_eq!(wire_bytes.as_slice(), fixture);
+            assert_eq!(Credentials::read(&fixture).unwrap(), credentials);
+            assert_eq!(
+                Credentials::read(&fixture[..fixture.len() - 1]).unwrap_err(),
+                Errno(EFAULT)
+            );
+        }
+
+        #[test]
+        fn recv_msg_header_has_literal_little_endian_bytes() {
+            let header = RecvMsgStreamHeader {
+                name_len: 0x0102_0304_0506_0708,
+                payload_len: 0x1112_1314_1516_1718,
+                controllen: 0x2122_2324_2526_2728,
+            };
+            let fixture = [
+                0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13,
+                0x12, 0x11, 0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21,
+            ];
+            let mut bytes = [0; RECV_MSG_HEADER_BYTES];
+            header.write(&mut bytes);
+            assert_eq!(bytes, fixture);
+            let field = |offset| read_le_usize_field(&fixture, offset);
+            assert_eq!(
+                RecvMsgStreamHeader::from(RecvMsgStreamHeaderWire {
+                    name_len: field(offset_of!(RecvMsgStreamHeaderWire, name_len)).unwrap(),
+                    payload_len: field(offset_of!(RecvMsgStreamHeaderWire, payload_len)).unwrap(),
+                    controllen: field(offset_of!(RecvMsgStreamHeaderWire, controllen)).unwrap(),
+                }),
+                header
+            );
+        }
+
+        #[test]
+        fn scalar_length_words_have_literal_little_endian_bytes() {
+            let mut bytes = Vec::new();
+            extend_le_usize(&mut bytes, 0x0102_0304_0506_0708);
+            assert_eq!(
+                bytes.as_slice(),
+                &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+            );
+            assert_eq!(read_le_usize(&bytes).unwrap(), 0x0102_0304_0506_0708);
+
+            let mut bytes = Vec::new();
+            extend_le_i32(&mut bytes, 0x0102_0304);
+            assert_eq!(bytes.as_slice(), &[0x04, 0x03, 0x02, 0x01]);
+        }
+    }
+}
+
 fn extract_sa_family(address_raw: &[u8]) -> Result<c_int> {
     // TODO: It's likely a logic error (valid to panic) if smaller than sa_family_t, but checking
     // this probably has no important perf impact.
@@ -233,7 +505,7 @@ unsafe fn serialize_payload_to_stream(
     iovs: &[iovec],
     whole_iov_size: usize,
 ) -> Result<usize> {
-    msg_stream.extend_from_slice(&whole_iov_size.to_le_bytes());
+    wire::extend_le_usize(msg_stream, whole_iov_size);
 
     for iov in iovs {
         if iov.iov_len > 0 {
@@ -267,9 +539,6 @@ unsafe fn serialize_ancillary_data_to_stream(
         }
 
         // cmsg entry format: [level(i32)][type(i32)][data_len(usize)][data]
-        msg_stream.extend_from_slice(&current_cmsg.cmsg_level.to_le_bytes());
-        msg_stream.extend_from_slice(&current_cmsg.cmsg_type.to_le_bytes());
-
         match (current_cmsg.cmsg_level, current_cmsg.cmsg_type) {
             (SOL_SOCKET, SCM_RIGHTS) => {
                 let data_len = current_cmsg.cmsg_len - min_cmsg_len;
@@ -293,16 +562,22 @@ unsafe fn serialize_ancillary_data_to_stream(
 
                 // Serialize to ancillary_data_stream.
                 // Our intermediate format: data_len is size of fd_count (usize), data is fd_count (usize)
-                let data_for_stream_len = mem::size_of::<usize>();
-                let data_for_stream_payload = (fd_count as usize).to_le_bytes();
-
-                msg_stream.extend_from_slice(&(data_for_stream_len as usize).to_le_bytes());
-                msg_stream.extend_from_slice(&data_for_stream_payload);
+                wire::CmsgHeader {
+                    level: current_cmsg.cmsg_level,
+                    ty: current_cmsg.cmsg_type,
+                    data_len: mem::size_of::<usize>(),
+                }
+                .write(msg_stream);
+                wire::extend_le_usize(msg_stream, fd_count);
             }
             (SOL_SOCKET, SCM_CREDENTIALS) => {
                 // Our intermediate format: data_len is 0, no data payload
-                let data_for_stream_len = 0usize;
-                msg_stream.extend_from_slice(&data_for_stream_len.to_le_bytes());
+                wire::CmsgHeader {
+                    level: current_cmsg.cmsg_level,
+                    ty: current_cmsg.cmsg_type,
+                    data_len: 0,
+                }
+                .write(msg_stream);
             }
             _ => {
                 return Err(Errno(EOPNOTSUPP));
@@ -319,7 +594,7 @@ unsafe fn deserialize_name_from_stream(
     cursor: &mut usize,
 ) -> Result<()> {
     // Read name_len from stream
-    let name_len_in_stream = read_num::<usize>(&msg_stream[*cursor..])?;
+    let name_len_in_stream = wire::read_le_usize(&msg_stream[*cursor..])?;
     let name_len = cmp::min(name_len_in_stream, mhdr.msg_namelen as usize);
     *cursor += mem::size_of::<usize>();
 
@@ -362,7 +637,7 @@ unsafe fn deserialize_payload_from_stream(
     whole_iov_size: usize,
     cursor: &mut usize,
 ) -> Result<usize> {
-    let full_payload_len_from_scheme = read_num::<usize>(&msg_stream[*cursor..])?;
+    let full_payload_len_from_scheme = wire::read_le_usize(&msg_stream[*cursor..])?;
     *cursor += mem::size_of::<usize>();
     // Determine actual payload data available in the stream
     let payload_len_to_read = cmp::min(full_payload_len_from_scheme, whole_iov_size);
@@ -426,9 +701,7 @@ unsafe fn deserialize_ancillary_data_from_stream(
     let mut total_csmg_bytes_written_to_user_buf: usize = 0;
 
     while *cursor < msg_stream.len() {
-        const CMSG_HEADER_LEN_IN_STREAM: usize =
-            mem::size_of::<c_int>() * 2 + mem::size_of::<usize>();
-        if *cursor + CMSG_HEADER_LEN_IN_STREAM > msg_stream.len() {
+        if *cursor + wire::CMSG_HEADER_BYTES > msg_stream.len() {
             if msg_stream[*cursor..].iter().any(|&b| b != 0) {
                 mhdr.msg_flags |= MSG_CTRUNC;
             }
@@ -436,12 +709,11 @@ unsafe fn deserialize_ancillary_data_from_stream(
         }
 
         // cmsg entry format: [level(i32)][type(i32)][data_len(usize)][data]
-        let cmsg_level = read_num::<c_int>(&msg_stream[*cursor..])?;
-        *cursor += mem::size_of::<c_int>();
-        let cmsg_type = read_num::<c_int>(&msg_stream[*cursor..])?;
-        *cursor += mem::size_of::<c_int>();
-        let cmsg_data_len_in_stream = read_num::<usize>(&msg_stream[*cursor..])?;
-        *cursor += mem::size_of::<usize>();
+        let cmsg_header = wire::CmsgHeader::read(&msg_stream[*cursor..])?;
+        *cursor += wire::CMSG_HEADER_BYTES;
+        let cmsg_level = cmsg_header.level;
+        let cmsg_type = cmsg_header.ty;
+        let cmsg_data_len_in_stream = cmsg_header.data_len;
 
         if *cursor + cmsg_data_len_in_stream > msg_stream.len() {
             mhdr.msg_flags |= MSG_CTRUNC;
@@ -458,7 +730,7 @@ unsafe fn deserialize_ancillary_data_from_stream(
                 if cmsg_data_len_in_stream != mem::size_of::<usize>() {
                     return Err(Errno(EINVAL));
                 }
-                let fd_count = read_num::<usize>(cmsg_data_from_stream)?;
+                let fd_count = wire::read_le_usize(cmsg_data_from_stream)?;
 
                 let mut fds_usize = vec![usize::MAX; fd_count];
 
@@ -477,23 +749,21 @@ unsafe fn deserialize_ancillary_data_from_stream(
                 redox_rt::sys::sys_call_ro(socket as usize, fds_bytes, call_flags, &[])?;
 
                 for fd in fds_usize {
-                    temp_posix_cmsg_data_buf.extend_from_slice(&(fd as c_int).to_le_bytes());
+                    wire::extend_le_i32(&mut temp_posix_cmsg_data_buf, fd as c_int);
                 }
                 temp_posix_cmsg_data_buf.len()
             }
             (SOL_SOCKET, SCM_CREDENTIALS) => {
-                if cmsg_data_len_in_stream
-                    != mem::size_of::<pid_t>() + mem::size_of::<uid_t>() + mem::size_of::<gid_t>()
-                {
+                if cmsg_data_len_in_stream != wire::CREDENTIALS_BYTES {
                     return Err(Errno(EINVAL));
                 }
 
-                let pid = read_num::<pid_t>(cmsg_data_from_stream)?;
-                let uid_offset = mem::size_of::<pid_t>();
-                let uid = read_num::<uid_t>(&cmsg_data_from_stream[uid_offset..])?;
-                let gid_offset = uid_offset + mem::size_of::<uid_t>();
-                let gid = read_num::<gid_t>(&cmsg_data_from_stream[gid_offset..])?;
-                let cred = ucred { pid, uid, gid };
+                let credentials = wire::Credentials::read(cmsg_data_from_stream)?;
+                let cred = ucred {
+                    pid: credentials.pid,
+                    uid: credentials.uid,
+                    gid: credentials.gid,
+                };
 
                 temp_posix_cmsg_data_buf.extend_from_slice(unsafe {
                     slice::from_raw_parts((&raw const cred).cast::<u8>(), mem::size_of::<ucred>())
@@ -809,15 +1079,12 @@ impl PalSocket for Sys {
         msg_stream.resize(expected_stream_size, 0);
 
         // Write the information about the msghdr
-        let mut cursor: usize = 0;
-        msg_stream[cursor..cursor + mem::size_of::<usize>()]
-            .copy_from_slice(&(mhdr.msg_namelen as usize).to_le_bytes());
-        cursor += mem::size_of::<usize>();
-        msg_stream[cursor..cursor + mem::size_of::<usize>()]
-            .copy_from_slice(&(whole_iov_size).to_le_bytes());
-        cursor += mem::size_of::<usize>();
-        msg_stream[cursor..cursor + mem::size_of::<usize>()]
-            .copy_from_slice(&mhdr.msg_controllen.to_le_bytes());
+        wire::RecvMsgStreamHeader {
+            name_len: mhdr.msg_namelen as usize,
+            payload_len: whole_iov_size,
+            controllen: mhdr.msg_controllen,
+        }
+        .write(msg_stream.as_mut_slice());
 
         // Read the message stream.
         let metadata = [SocketCall::RecvMsg as u64, flags as u64];
@@ -826,7 +1093,7 @@ impl PalSocket for Sys {
             redox_rt::sys::sys_call_rw(socket as usize, &mut msg_stream, call_flags, &metadata)?;
         msg_stream.truncate(actual_read_len);
 
-        cursor = 0;
+        let mut cursor = 0;
         let cmsg_space_provided_by_user = mhdr.msg_controllen;
         mhdr.msg_flags = 0;
 
@@ -1097,35 +1364,5 @@ impl PalSocket for Sys {
                 Err(Errno(EPROTONOSUPPORT))
             }
         }
-    }
-}
-
-fn read_num<T>(buffer: &[u8]) -> Result<T>
-where
-    T: NumFromBytes,
-{
-    T::from_le_bytes_slice(buffer)
-}
-trait NumFromBytes: Sized {
-    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self>;
-}
-impl NumFromBytes for i32 {
-    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self> {
-        Ok(i32::from_le_bytes(
-            buffer
-                .get(..mem::size_of::<i32>())
-                .and_then(|slice| slice.try_into().ok())
-                .ok_or(Errno(EFAULT))?,
-        ))
-    }
-}
-impl NumFromBytes for usize {
-    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self> {
-        Ok(usize::from_le_bytes(
-            buffer
-                .get(..mem::size_of::<usize>())
-                .and_then(|slice| slice.try_into().ok())
-                .ok_or(Errno(EFAULT))?,
-        ))
     }
 }

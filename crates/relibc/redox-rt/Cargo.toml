@@ -18,6 +18,7 @@ ioslice.workspace = true
 redox_syscall.workspace = true
 redox-path.workspace = true
 redox_protocols.workspace = true
+simple_endian.workspace = true
 
 generic-rt = { path = "../generic-rt" }
 # Ferric Oxide: shared crate beside relibc in the monorepo's crates/ (see recipes/core/relibc).
