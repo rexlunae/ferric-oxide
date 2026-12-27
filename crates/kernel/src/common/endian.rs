@@ -25,6 +25,13 @@ pub(crate) fn read_be_u64(bytes: [u8; 8]) -> u64 {
     BigEndian::<u64>::from_bits(u64::from_ne_bytes(bytes)).to_native()
 }
 
+/// Decodes a little-endian `u16` from exactly two wire bytes.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline]
+pub(crate) fn read_le_u16(bytes: [u8; 2]) -> u16 {
+    LittleEndian::<u16>::from_bits(u16::from_ne_bytes(bytes)).to_native()
+}
+
 /// Decodes a little-endian `u64` from exactly eight wire bytes.
 #[inline]
 pub(crate) fn read_le_u64(bytes: [u8; 8]) -> u64 {
@@ -61,6 +68,15 @@ mod tests {
             read_be_u64([0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02]),
             0x0000_0001_0000_0002
         );
+    }
+
+    #[test]
+    fn little_endian_u16_words_decode_literal_acpi_fadt_bytes() {
+        // The ACPI FADT ARM boot architecture flags are a little-endian u16.
+        assert_eq!(read_le_u16([0x34, 0x12]), 0x1234);
+        assert_eq!(read_le_u16([0x01, 0x00]), 1);
+        assert_eq!(read_le_u16([0x00, 0x00]), 0);
+        assert_eq!(read_le_u16([0xff, 0xff]), 0xffff);
     }
 
     #[test]
