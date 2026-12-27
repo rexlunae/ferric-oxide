@@ -381,9 +381,11 @@ image overrides. CI's forced test features remain separate. See
 [Reproducing a boot](ferric-testing.md#reproducing-a-boot) for the commands.
 
 `image.config = "ferric-sched-bench"` selects the existing x86-64 scheduler
-baseline image. Enable `kernel.trace`, `kernel.trace_sched` and `kernel.rings`
-for its measurement workload; image selection preserves the chosen feature
-policy. See the [scheduler baseline checks](ferric-testing.md#scheduler-baseline-accounting).
+baseline image. Enable `kernel.rings` and either `kernel.trace_mode` (then boot
+with `--mode trace` so the guest script has `/scheme/kernel.trace`) or
+`kernel.trace` with `kernel.trace_sched` for its measurement workload; image
+selection preserves the chosen feature policy. See the [scheduler baseline
+checks](ferric-testing.md#scheduler-baseline-accounting).
 
 `image.config = "ferric-perf"` selects the microbenchmark image, which runs
 `ferric-perf` (process spawn, pipe ping-pong and throughput, logging, file

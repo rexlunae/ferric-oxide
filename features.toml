@@ -1453,7 +1453,8 @@ Which config/*.toml (or config/<arch>/*.toml) the image starts from.
 Sets CONFIG_NAME; the build directory is build/<arch>/<config>.
 ferric-smoke and ferric-fuzz select the existing CI test images on x86_64.
 ferric-sched-bench selects the x86-64 scheduler baseline workload; enable
-kernel.trace, kernel.trace_sched and kernel.rings for its measurements.
+kernel.rings and either kernel.trace_mode (boot with --mode trace) or kernel.trace
+with kernel.trace_sched for its measurements.
 ferric-perf runs the process, pipe, logging and file microbenchmarks
 (ferric-perf) once at boot and shuts down; it needs no optional features.
 They retain your configured CPU and kernel options; CI's forced test settings

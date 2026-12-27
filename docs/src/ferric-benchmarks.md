@@ -29,7 +29,7 @@ different profile and must record its own reference run.
 | Machine | The harness q35 profile: NVMe root (`snapshot=on`), `--display none`, user network with its private TFTP root, no extra disks, no background host work. |
 | Guest | `--smp 4`, `--mem 2048` unless a scenario names another shape (the 1-vCPU periodic baseline is recorded separately). |
 | Image | Fresh `config/ferric-sched-bench.toml` or `config/ferric-perf.toml` image built from the pinned commit with explicit feature options; the same catalog settings for both sides of a pair, except the option under test. |
-| Tracing | Throughput and application latency use a normal kernel (`--mode normal` for trace-mode images; `config/ferric-perf.toml` has no tracing feature). Scheduler counters and wake-to-run latency use `--mode trace` with a trace-mode kernel (`kernel.trace_mode = true`), which includes `sched.switch`, `sched.wake_run`, the timer events and host-visible rings; see [Trace mode](ferric-tracing.md#trace-mode). Never compare a trace-mode run against a normal-mode run. |
+| Tracing | Throughput and application latency use the normal kernel (`--mode normal` with `kernel.trace` off; `config/ferric-perf.toml` has no tracing feature). The `ferric-sched-bench` guest script gates every window on `/scheme/kernel.trace`, so it runs with `--mode trace` on the trace-mode kernel (`kernel.trace_mode = true`), which includes `sched.switch`, `sched.wake_run`, the timer events and host-visible rings; see [Trace mode](ferric-tracing.md#trace-mode). Scheduler counters and wake-to-run latency use the same trace-mode run. Never compare a trace-mode run against a normal-mode run. |
 
 The baseline image and its host check already exist:
 
@@ -43,16 +43,17 @@ cargo run -p ferric-config -- set \
 cargo xtask --arch x86_64 build
 ```
 
-`kernel.trace` and `kernel.trace_sched` are the trace-mode kernel's own
-settings; the `ferric-sched-bench` image's guest script needs the trace-mode
-kernel (`--mode trace`) for `/scheme/kernel.trace`, `ferric-ring-test --scale`
-and the `FERRIC_BENCH ring-scale` lines. The normal image's option only needs
-`kernel.rings=true` for the ring jobs and `image.config=ferric-perf` for the
-process/IPC jobs. A candidate tickless configuration adds
-`kernel.time.one_shot=true` (once scheduling uses the one-shot timer; until then
-the option only adds the boot selftest and clock selection). Record the full
-`ferric.toml` or the generated feature list with the run; `build/` and
-`ferric.toml` are not committed.
+`kernel.trace_mode=true` leaves the normal kernel without tracing and adds the
+trace-mode kernel, which always includes `kernel.trace` and `kernel.trace_sched`
+(and `kernel.trace_host`). The `ferric-sched-bench` image's guest script needs
+that trace-mode kernel (`--mode trace`) for `/scheme/kernel.trace`,
+`ferric-ring-test --scale` and the `FERRIC_BENCH ring-scale` lines; the normal
+image keeps `kernel.rings=true` for the ring jobs, and `image.config=ferric-perf`
+selects the process/IPC jobs without requiring any tracing feature. A candidate
+tickless configuration adds `kernel.time.one_shot=true` (once scheduling uses
+the one-shot timer; until then the option only adds the boot selftest and clock
+selection). Record the full `ferric.toml` or the generated feature list with the
+run; `build/` and `ferric.toml` are not committed.
 
 ## Baseline metrics
 
@@ -107,12 +108,13 @@ one.
 
 Windowed results come from the guest's `ferric-trace capture` directories and
 the `counts`/`FERRIC_BENCH` lines validated by
-`scripts/ferric-ci/check-sched-bench-log.sh`. Host-captured whole-run
-scheduler metrics come from a harness trace-mode run (`--mode trace`) and its
-`report.json`; a harness scenario can wrap a single workload with `trace-start`
-and `trace-stop` to bound its capture. The two views answer different
-questions: timestamps and per-window counts are guest-windowed, while the
-harness summary is the host's aggregate of all complete captures in the run.
+`scripts/ferric-ci/check-sched-bench-log.sh`. Both those guest windows and the
+host-captured whole-run scheduler metrics come from a harness trace-mode run
+(`--mode trace`) of the `ferric-sched-bench` image and its `report.json`; a
+harness scenario can wrap a single workload with `trace-start` and `trace-stop`
+to bound its capture. The two views answer different questions: timestamps and
+per-window counts are guest-windowed, while the harness summary is the host's
+aggregate of all complete, lossless captures in the run.
 
 ### Ring configurations
 
@@ -194,16 +196,21 @@ For normal-mode throughput and application latency:
 # Baseline image (A) and candidate image (B), same feature options except the change.
 ferric-harness run build/x86_64/ferric-perf/harddrive.img \
     --display none --accel kvm --smp 4 --mem 2048 --name a1
+```
 
-# Ring/disk/scheduler workloads: use the ferric-sched-bench image for one boot
-# that runs its scripted windows and exits; keep the serial log for the
-# guest-windowed counts and FERRIC_BENCH lines.
+The `ferric-sched-bench` image's guest script gates every window on
+`/scheme/kernel.trace`; with `kernel.trace` off in the normal kernel, that
+scheme comes from the trace-mode kernel, so boot it with `--mode trace`. One
+boot runs its scripted windows and exits; keep the serial log for the
+guest-windowed counts and `FERRIC_BENCH` lines:
+
+```sh
 ferric-harness run build/x86_64/ferric-sched-bench/harddrive.img \
-    --display none --accel kvm --smp 4 --mem 2048 --name a-ring1
+    --mode trace --display none --accel kvm --smp 4 --mem 2048 --name a-ring1
 ```
 
 For host-captured scheduler metrics, run the same image in trace mode with the
-trace-mode kernel and the default housekeeping events:
+trace-mode kernel, the default housekeeping events and the host ring size:
 
 ```sh
 ferric-harness run build/x86_64/ferric-sched-bench/harddrive.img \
@@ -215,9 +222,11 @@ ferric-harness run build/x86_64/ferric-sched-bench/harddrive.img \
 harness turns `sched` on from boot unless `--boot-env FERRIC_TRACE=...` says
 otherwise. Use `--trace-ring-kib 65536` only for system-call-heavy captures
 (see [Limits](ferric-harness.md#limits)); the scheduler events fit the default
-4096 KiB ring for these windows, and the harness `trace` verdict check fails
-if a capture was lost or not whole. A scenario with `trace-start`/`trace-stop`
-around one workload bounds the host capture to that workload; without one the
+4096 KiB ring for these windows. The harness `trace` verdict check fails if a
+capture was not whole or its `stats.start`/`stats.end` snapshots report lost
+records, and a lossy capture is omitted from the scheduler summary. A scenario
+with `trace-start`/`trace-stop` around one workload bounds the host capture to
+that workload; without one the
 capture covers boot through power-off and its counters include boot services.
 Use the same capture mode, ring size, boot environment and image options for
 both sides of a pair.
@@ -290,7 +299,8 @@ is not is inconclusive and gets more pairs (up to 30); otherwise it passes.
 The absolute gates (zero timer interrupts, zero real-time misses, 75% ring
 memory reduction, real-time p99/max) are checked on the same paired samples or
 on the complete 1,000,000-release run, and a run with lost trace records or an
-incomplete capture fails its gate rather than contributing a partial count.
+incomplete capture fails its gate rather than contributing a partial count (the
+harness `trace` check fails and the scheduler summary is omitted).
 QEMU/KVM's 5–15% noise is not evidence of a speedup; only the paired
 direction and these frozen gates are.
 

@@ -14,7 +14,9 @@
 //! [baseline benchmark protocol](../../../docs/src/ferric-benchmarks.md) records those gaps.
 //! A capture whose `clock` file has no tick length (a TSC whose rate `follow` could not
 //! measure) still counts switches and wake-ups, but its wait ticks cannot be converted to
-//! nanoseconds, so it contributes no latency sample.
+//! nanoseconds, so it contributes no latency sample. A capture that lost records (its
+//! `stats.start` and `stats.end` snapshots report loss) is refused instead of summarized,
+//! because its counts would be undercounted and its wake latency biased.
 
 use std::path::PathBuf;
 
@@ -23,6 +25,8 @@ use ferric_trace::kernel::{SCHED_SWITCH, SCHED_WAKE_RUN};
 use ferric_trace_cli::capture::{Capture, CaptureError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::trace::CaptureFiles;
 
 /// Wake-to-run latency percentiles in nanoseconds, over every `sched.wake_run` record whose
 /// capture clock had a known tick length.
@@ -65,6 +69,20 @@ pub enum SchedulerError {
         #[source]
         source: CaptureError,
     },
+    /// A capture lost trace records, so its scheduler counts would be undercounted and its
+    /// wake-to-run percentiles biased.
+    #[error(
+        "{}: lost {lost_before} trace records before the capture and {lost_during} during it",
+        path.display()
+    )]
+    Lost {
+        /// The capture directory.
+        path: PathBuf,
+        /// Records lost before the capture's first poll.
+        lost_before: u64,
+        /// Records lost while the capture ran.
+        lost_during: u64,
+    },
 }
 
 /// Summarizes the scheduler events in capture directories `dirs`.
@@ -75,7 +93,9 @@ pub enum SchedulerError {
 ///
 /// # Errors
 ///
-/// [`SchedulerError::Capture`] when a capture directory cannot be loaded or decoded.
+/// [`SchedulerError::Capture`] when a capture directory cannot be loaded or decoded, and
+/// [`SchedulerError::Lost`] when a capture's `stats.start`/`stats.end` snapshots report lost
+/// records.
 pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, SchedulerError> {
     let mut summary = SchedulerSummary {
         captures: 0,
@@ -96,6 +116,14 @@ pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, Scheduler
                 });
             }
         };
+        let files = CaptureFiles::read(dir);
+        if files.lost() > 0 {
+            return Err(SchedulerError::Lost {
+                path: dir.clone(),
+                lost_before: files.lost_before,
+                lost_during: files.lost_during,
+            });
+        }
         summary.captures += 1;
         let ticks_per_us = capture.clock().and_then(|line| line.ticks_per_us());
         for entry in capture.entries() {
@@ -145,6 +173,63 @@ mod tests {
             bytes.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
         }
         fs::write(dir.join("cpu0"), bytes).expect("cpu0");
+    }
+
+    fn write_stats(dir: &Path, start: &str, end: &str) {
+        fs::write(dir.join("stats.start"), start).expect("stats.start");
+        fs::write(dir.join("stats.end"), end).expect("stats.end");
+    }
+
+    #[test]
+    fn summarizes_a_capture_with_zero_losses() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        write_capture(
+            &dir,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+            ],
+        );
+        write_stats(&dir, "cpu 0 pending 0 lost 0\n", "cpu 0 pending 0 lost 0\n");
+        let summary = summarize(&[dir])
+            .expect("a clean capture summarizes")
+            .expect("scheduler events");
+        assert_eq!((summary.context_switches, summary.wake_ups), (1, 1));
+    }
+
+    #[test]
+    fn refuses_a_capture_that_lost_records() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        write_capture(
+            &dir,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+            ],
+        );
+        write_stats(
+            &dir,
+            "cpu 0 pending 0 lost 5\ncpu 1 pending 0 lost 1\n",
+            "cpu 0 pending 0 lost 7\ncpu 1 pending 0 lost 1\n",
+        );
+        let error = summarize(&[dir]).expect_err("lossy capture is refused");
+        match &error {
+            SchedulerError::Lost {
+                lost_before,
+                lost_during,
+                ..
+            } => assert_eq!((*lost_before, *lost_during), (6, 2)),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains("lost 6 trace records before the capture and 2 during it"),
+            "{message}"
+        );
     }
 
     #[test]

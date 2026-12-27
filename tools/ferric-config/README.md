@@ -146,9 +146,12 @@ architectures are rejected because the included tests use x86-64 instructions.
 The `ferric-hardware` choice selects the x86-64 hardware inventory image;
 `drivers.rtl8125=true` adds the experimental RTL8125B driver to that image.
 `ferric-sched-bench` selects the x86-64 scheduler/ring baseline image. Enable
-`kernel.trace=true`, `kernel.trace_sched=true` and `kernel.rings=true` for its
-workload; this choice preserves the saved CPU/kernel policy like the other
-profiles. It is rejected on other architectures.
+`kernel.rings=true` and either `kernel.trace_mode=true` (boot the trace-mode
+kernel with the harness `--mode trace` so the guest script has
+`/scheme/kernel.trace`) or `kernel.trace=true` with `kernel.trace_sched=true`
+(for a normal kernel that exposes the scheme); this choice preserves the saved
+CPU/kernel policy like the other profiles. It is rejected on other
+architectures.
 `ferric-perf` selects the process, pipe, logging and file microbenchmark image
 (`config/ferric-perf.toml`), which runs `ferric-perf` once at boot and shuts
 down; it needs no optional features and keeps the saved policy, so two images

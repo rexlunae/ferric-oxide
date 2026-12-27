@@ -1063,6 +1063,71 @@ fn trace_mode_summarizes_scheduler_events() {
     assert!(json.contains("\"context_switches\": 2"));
 }
 
+/// A capture that lost records fails the trace check and produces no scheduler summary
+/// rather than silently undercounted switches and biased wake percentiles.
+#[test]
+fn trace_mode_refuses_lost_records_in_the_scheduler_summary() {
+    let fixture = Fixture::new();
+    let capture = scheduler_capture_fixture(&fixture);
+    let follow = fake_ferric_trace(
+        &fixture,
+        "ferric-trace-lossy",
+        &format!(
+            "out=$9\nmkdir -p \"$out\"\n: > \"$out/INCOMPLETE\"\n\
+             cp \"{0}/cpu0\" \"$out/cpu0\"\ncp \"{0}/clock\" \"$out/clock\"\n\
+             echo 'cpu 0 pending 0 lost 4' > \"$out/stats.start\"\n\
+             echo 'cpu 0 pending 0 lost 9' > \"$out/final-stats\"\n\
+             trap 'echo flushed; cp \"$out/final-stats\" \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT TERM\n\
+             while :; do sleep 0.05; done",
+            capture.display()
+        ),
+    );
+    let script = json!({
+        "serial": [{"text": TRACE_KERNEL}, {"text": HOST_RINGS}]
+    });
+    let name = format!("trace-lossy-{}", std::process::id());
+    let mut config = fixture.config(&name, &script);
+    config.display = Display::None;
+    config.mode = Mode::Trace;
+    config.ferric_trace = Some(follow);
+    let session = Running::launch(config);
+    session
+        .expect("host rings", &Since::Start, Duration::from_secs(20))
+        .expect("rings");
+    let dir = session.run().trace_dir(1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(dir.join("cpu0").exists() && dir.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.down(Some(Duration::from_millis(300)));
+    let report = Report::load(session.run().root()).expect("report");
+    let trace = check(&report, "trace");
+    assert_eq!(trace.status, CheckStatus::Fail);
+    assert!(
+        trace
+            .detail
+            .contains("9 trace record(s) were lost (4 before the capture, 5 during it)"),
+        "{}",
+        trace.detail
+    );
+    assert_eq!(report.verdict.result, Outcome::Fail);
+    assert!(
+        report.scheduler.is_none(),
+        "a lossy capture must not produce scheduler metrics"
+    );
+    let files = report.trace.expect("trace info").captures[0]
+        .files
+        .expect("files");
+    assert_eq!(
+        (files.lost_before, files.lost_during, files.lost()),
+        (4, 5, 9)
+    );
+}
+
 /// A trace run passes only with a whole capture: not when the kernel announces no rings
 /// (it refused the ring size), not when `follow` fails, and not when it cannot start.
 #[test]

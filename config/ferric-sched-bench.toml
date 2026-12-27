@@ -64,9 +64,11 @@ uname -a
 cat /scheme/sys/uname
 cat /scheme/sys/cpu
 ls /scheme
-# The protocol needs kernel.trace with the sched events compiled in (the CI ferric.toml
-# turns both on: kernel.trace and kernel.trace_boot = "sched"). Without it the image
-# skips, as the smoke image's trace steps do.
+# The protocol needs /scheme/kernel.trace with the sched events compiled in. The
+# trace-mode kernel (kernel.trace_mode = true, booted with FERRIC_KERNEL=trace or the
+# harness's --mode trace) always has both; a normal kernel has it only when built with
+# kernel.trace and kernel.trace_sched. Without the scheme the image skips, as the smoke
+# image's trace steps do.
 if contains "$(ls /scheme)" kernel.trace
     let tsc_mhz = "$(ferric-trace tsc-mhz)"
     echo FERRIC_SCHED_BENCH_TSC tsc_mhz=$tsc_mhz
