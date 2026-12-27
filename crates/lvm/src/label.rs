@@ -8,10 +8,12 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::mem::size_of;
 
 use thiserror::Error;
 
 use crate::crc;
+use crate::wire::record;
 
 /// The sector size LVM addresses in.
 pub const SECTOR: usize = 512;
@@ -23,6 +25,42 @@ pub const LABEL_ID: [u8; 8] = *b"LABELONE";
 pub const LABEL_TYPE: [u8; 8] = *b"LVM2 001";
 /// The length of a PV or VG UUID without dashes.
 pub const UUID_LEN: usize = 32;
+
+record!(
+    /// The 32-byte label header at the start of a label sector.
+    LabelHeader,
+    LabelHeaderWire,
+    32,
+    {
+        id: [u8; 8],
+        sector: u64,
+        checksum: u32,
+        pv_header_offset: u32,
+        label_type: [u8; 8],
+    }
+);
+
+record!(
+    /// The fixed start of a PV header: the PV UUID and the recorded device size.
+    PvHeader,
+    PvHeaderWire,
+    UUID_LEN + 8,
+    {
+        uuid: [u8; UUID_LEN],
+        device_size: u64,
+    }
+);
+
+record!(
+    /// One (offset, size) entry in a zero-terminated PV header area list.
+    AreaEntry,
+    AreaEntryWire,
+    16,
+    {
+        offset: u64,
+        size: u64,
+    }
+);
 
 /// A PV, VG or LV UUID: 32 characters, written in metadata with dashes as 6-4-4-4-4-4-6.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -139,34 +177,37 @@ impl PvLabel {
     ///
     /// A [`LabelError`] naming the first field that is not valid.
     pub fn parse(sector: &[u8; SECTOR], index: u8) -> Result<Self, LabelError> {
-        if sector[..8] != LABEL_ID {
+        let header = LabelHeader::read(sector).expect("a 512-byte sector holds the label header");
+        if header.id != LABEL_ID {
             return Err(LabelError::NotFound);
         }
-        let recorded = le64(sector, 8);
-        if recorded != u64::from(index) {
-            return Err(LabelError::SectorNumber { recorded });
+        if header.sector != u64::from(index) {
+            return Err(LabelError::SectorNumber {
+                recorded: header.sector,
+            });
         }
-        if le32(sector, 16) != crc::checksum(&sector[20..]) {
+        if header.checksum != crc::checksum(&sector[20..]) {
             return Err(LabelError::Checksum);
         }
-        if sector[24..32] != LABEL_TYPE {
+        if header.label_type != LABEL_TYPE {
             return Err(LabelError::Type);
         }
-        let header = le32(sector, 20) as usize;
+        let pv_at = header.pv_header_offset as usize;
         // The PV header needs its UUID, size and two list terminators at least.
-        if header < 32 || header + UUID_LEN + 8 + 32 > SECTOR {
-            return Err(LabelError::HeaderOffset(header as u32));
+        if pv_at < size_of::<LabelHeaderWire>()
+            || pv_at + size_of::<PvHeaderWire>() + 2 * size_of::<AreaEntryWire>() > SECTOR
+        {
+            return Err(LabelError::HeaderOffset(header.pv_header_offset));
         }
-        let pv_uuid = Uuid::from_raw(sector[header..header + UUID_LEN].try_into().expect("32"))
-            .ok_or(LabelError::Uuid)?;
-        let device_size = le64(sector, header + UUID_LEN);
-        let mut at = header + UUID_LEN + 8;
+        let pv = PvHeader::read(&sector[pv_at..]).expect("bounds checked above");
+        let pv_uuid = Uuid::from_raw(pv.uuid).ok_or(LabelError::Uuid)?;
+        let mut at = pv_at + size_of::<PvHeaderWire>();
         let data_areas = areas(sector, &mut at)?;
         let metadata_areas = areas(sector, &mut at)?;
         Ok(Self {
             sector: index,
             pv_uuid,
-            device_size,
+            device_size: pv.device_size,
             data_areas,
             metadata_areas,
         })
@@ -177,27 +218,19 @@ impl PvLabel {
 fn areas(sector: &[u8], at: &mut usize) -> Result<Vec<Area>, LabelError> {
     let mut out = Vec::new();
     loop {
-        if *at + 16 > sector.len() {
-            return Err(LabelError::Unterminated);
-        }
-        let area = Area {
-            offset: le64(sector, *at),
-            size: le64(sector, *at + 8),
-        };
-        *at += 16;
-        if area.offset == 0 && area.size == 0 {
+        let entry = sector
+            .get(*at..)
+            .and_then(AreaEntry::read)
+            .ok_or(LabelError::Unterminated)?;
+        *at += size_of::<AreaEntryWire>();
+        if entry.offset == 0 && entry.size == 0 {
             return Ok(out);
         }
-        out.push(area);
+        out.push(Area {
+            offset: entry.offset,
+            size: entry.size,
+        });
     }
-}
-
-pub(crate) fn le32(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"))
-}
-
-pub(crate) fn le64(buf: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
 }
 
 /// A PV label that is missing or not valid.
@@ -239,23 +272,85 @@ pub(crate) mod tests {
     /// A valid label in sector 1 with one data area and one metadata area.
     pub(crate) fn sector() -> [u8; SECTOR] {
         let mut s = [0u8; SECTOR];
-        s[..8].copy_from_slice(&LABEL_ID);
-        s[8..16].copy_from_slice(&1u64.to_le_bytes());
-        s[20..24].copy_from_slice(&32u32.to_le_bytes());
-        s[24..32].copy_from_slice(&LABEL_TYPE);
-        s[32..64].copy_from_slice(b"abcdefghijklmnopqrstuvwxyz012345");
-        s[64..72].copy_from_slice(&(64u64 << 20).to_le_bytes());
-        s[72..80].copy_from_slice(&(1u64 << 20).to_le_bytes());
+        let header = LabelHeader {
+            id: LABEL_ID,
+            sector: 1,
+            checksum: 0,
+            pv_header_offset: 32,
+            label_type: LABEL_TYPE,
+        };
+        s[..size_of::<LabelHeaderWire>()].copy_from_slice(&header.bytes());
+        let pv = PvHeader {
+            uuid: *b"abcdefghijklmnopqrstuvwxyz012345",
+            device_size: 64 << 20,
+        };
+        let pv_at = size_of::<LabelHeaderWire>();
+        s[pv_at..pv_at + size_of::<PvHeaderWire>()].copy_from_slice(&pv.bytes());
         // Data area (1 MiB, to the end), terminator, metadata area (4096, ~1 MiB), terminator.
-        s[104..112].copy_from_slice(&4096u64.to_le_bytes());
-        s[112..120].copy_from_slice(&((1u64 << 20) - 4096).to_le_bytes());
+        let data = AreaEntry {
+            offset: 1 << 20,
+            size: 0,
+        };
+        let metadata = AreaEntry {
+            offset: 4096,
+            size: (1 << 20) - 4096,
+        };
+        let terminator = AreaEntry { offset: 0, size: 0 };
+        let mut at = pv_at + size_of::<PvHeaderWire>();
+        for area in [data, terminator, metadata, terminator] {
+            s[at..at + size_of::<AreaEntryWire>()].copy_from_slice(&area.bytes());
+            at += size_of::<AreaEntryWire>();
+        }
         seal(&mut s);
         s
     }
 
     pub(crate) fn seal(s: &mut [u8; SECTOR]) {
         let sum = crc::checksum(&s[20..]);
-        s[16..20].copy_from_slice(&sum.to_le_bytes());
+        let mut header = LabelHeader::read(s).expect("a label sector holds its header");
+        header.checksum = sum;
+        s[..size_of::<LabelHeaderWire>()].copy_from_slice(&header.bytes());
+    }
+
+    #[test]
+    fn label_wire_records_have_exact_little_endian_bytes() {
+        let header = LabelHeader {
+            id: LABEL_ID,
+            sector: 0x0102_0304_0506_0708,
+            checksum: 0x1122_3344,
+            pv_header_offset: 0x5566_7788,
+            label_type: LABEL_TYPE,
+        };
+        let fixture = [
+            b'L', b'A', b'B', b'E', b'L', b'O', b'N', b'E', 0x08, 0x07, 0x06, 0x05, 0x04, 0x03,
+            0x02, 0x01, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, b'L', b'V', b'M', b'2',
+            b' ', b'0', b'0', b'1',
+        ];
+        assert_eq!(header.bytes(), fixture);
+        assert_eq!(LabelHeader::read(&fixture), Some(header));
+
+        let pv = PvHeader {
+            uuid: *b"abcdefghijklmnopqrstuvwxyz012345",
+            device_size: 0x0102_0304_0506_0708,
+        };
+        let fixture = [
+            b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n',
+            b'o', b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y', b'z', b'0', b'1',
+            b'2', b'3', b'4', b'5', 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        ];
+        assert_eq!(pv.bytes(), fixture);
+        assert_eq!(PvHeader::read(&fixture), Some(pv));
+
+        let area = AreaEntry {
+            offset: 0x0102_0304_0506_0708,
+            size: 0x1112_1314_1516_1718,
+        };
+        let fixture = [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13,
+            0x12, 0x11,
+        ];
+        assert_eq!(area.bytes(), fixture);
+        assert_eq!(AreaEntry::read(&fixture), Some(area));
     }
 
     #[test]

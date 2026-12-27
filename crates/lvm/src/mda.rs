@@ -10,11 +10,13 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use thiserror::Error;
 
 use crate::crc;
-use crate::label::{SECTOR, le32, le64};
+use crate::label::SECTOR;
+use crate::wire::record;
 
 /// The metadata area header signature.
 pub const MDA_MAGIC: [u8; 16] = *b" LVM2 x[5A%r0N*>";
@@ -26,6 +28,37 @@ pub const RAW_LOCN_IGNORED: u32 = 1;
 pub const MAX_TEXT_LEN: u64 = 16 << 20;
 /// How many raw locations fit in the header (bytes 40..136).
 const RAW_LOCATIONS: usize = 4;
+
+record!(
+    /// The fixed first 40 bytes of a metadata area header.
+    MdaHeaderPrefix,
+    MdaHeaderPrefixWire,
+    40,
+    {
+        checksum: u32,
+        magic: [u8; 16],
+        version: u32,
+        start: u64,
+        size: u64,
+    }
+);
+
+record!(
+    /// One 24-byte raw location entry in a metadata area header.
+    RawLocationEntry,
+    RawLocationEntryWire,
+    24,
+    {
+        offset: u64,
+        size: u64,
+        checksum: u32,
+        flags: u32,
+    }
+);
+
+const _: () = assert!(
+    size_of::<MdaHeaderPrefixWire>() + RAW_LOCATIONS * size_of::<RawLocationEntryWire>() <= SECTOR
+);
 
 /// A parsed metadata area header.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,35 +100,37 @@ impl MdaHeader {
     ///
     /// An [`MdaError`] naming the first field that is not valid.
     pub fn parse(sector: &[u8; SECTOR], expected_start: u64) -> Result<Self, MdaError> {
-        if le32(sector, 0) != crc::checksum(&sector[4..]) {
+        let prefix = MdaHeaderPrefix::read(sector)
+            .expect("a 512-byte sector holds the metadata area header prefix");
+        if prefix.checksum != crc::checksum(&sector[4..]) {
             return Err(MdaError::Checksum);
         }
-        if sector[4..20] != MDA_MAGIC {
+        if prefix.magic != MDA_MAGIC {
             return Err(MdaError::Magic);
         }
-        let version = le32(sector, 20);
-        if version != 1 {
-            return Err(MdaError::Version(version));
+        if prefix.version != 1 {
+            return Err(MdaError::Version(prefix.version));
         }
-        let start = le64(sector, 24);
-        if start != expected_start {
+        if prefix.start != expected_start {
             return Err(MdaError::Misplaced {
                 expected: expected_start,
-                found: start,
+                found: prefix.start,
             });
         }
-        let size = le64(sector, 32);
-        if size <= MDA_HEADER_LEN || start.checked_add(size).is_none() {
+        let size = prefix.size;
+        if size <= MDA_HEADER_LEN || prefix.start.checked_add(size).is_none() {
             return Err(MdaError::Size(size));
         }
         let mut locations = Vec::new();
         for i in 0..RAW_LOCATIONS {
-            let at = 40 + i * 24;
+            let at = size_of::<MdaHeaderPrefixWire>() + i * size_of::<RawLocationEntryWire>();
+            let entry = RawLocationEntry::read(&sector[at..])
+                .expect("the raw location table fits inside the header sector");
             let location = RawLocation {
-                offset: le64(sector, at),
-                size: le64(sector, at + 8),
-                checksum: le32(sector, at + 16),
-                ignored: le32(sector, at + 20) & RAW_LOCN_IGNORED != 0,
+                offset: entry.offset,
+                size: entry.size,
+                checksum: entry.checksum,
+                ignored: entry.flags & RAW_LOCN_IGNORED != 0,
             };
             if location.offset == 0 && location.size == 0 {
                 break;
@@ -103,7 +138,7 @@ impl MdaHeader {
             locations.push(location);
         }
         Ok(Self {
-            start,
+            start: prefix.start,
             size,
             locations,
         })
@@ -240,22 +275,72 @@ pub enum TextReadError<E> {
 mod tests {
     use super::*;
 
+    const PREFIX_LEN: usize = size_of::<MdaHeaderPrefixWire>();
+    const ENTRY_LEN: usize = size_of::<RawLocationEntryWire>();
+
+    fn prefix(checksum: u32) -> MdaHeaderPrefix {
+        MdaHeaderPrefix {
+            checksum,
+            magic: MDA_MAGIC,
+            version: 1,
+            start: 4096,
+            size: 8192,
+        }
+    }
+
+    fn seal(s: &mut [u8; SECTOR]) {
+        let sum = crc::checksum(&s[4..]);
+        let mut prefix = MdaHeaderPrefix::read(s).expect("a sector holds the header prefix");
+        prefix.checksum = sum;
+        s[..PREFIX_LEN].copy_from_slice(&prefix.bytes());
+    }
+
     fn header(locations: &[RawLocation]) -> [u8; SECTOR] {
         let mut s = [0u8; SECTOR];
-        s[4..20].copy_from_slice(&MDA_MAGIC);
-        s[20..24].copy_from_slice(&1u32.to_le_bytes());
-        s[24..32].copy_from_slice(&4096u64.to_le_bytes());
-        s[32..40].copy_from_slice(&8192u64.to_le_bytes());
+        s[..PREFIX_LEN].copy_from_slice(&prefix(0).bytes());
         for (i, l) in locations.iter().enumerate() {
-            let at = 40 + i * 24;
-            s[at..at + 8].copy_from_slice(&l.offset.to_le_bytes());
-            s[at + 8..at + 16].copy_from_slice(&l.size.to_le_bytes());
-            s[at + 16..at + 20].copy_from_slice(&l.checksum.to_le_bytes());
-            s[at + 20..at + 24].copy_from_slice(&u32::from(l.ignored).to_le_bytes());
+            let entry = RawLocationEntry {
+                offset: l.offset,
+                size: l.size,
+                checksum: l.checksum,
+                flags: u32::from(l.ignored),
+            };
+            let at = PREFIX_LEN + i * ENTRY_LEN;
+            s[at..at + ENTRY_LEN].copy_from_slice(&entry.bytes());
         }
-        let sum = crc::checksum(&s[4..]);
-        s[..4].copy_from_slice(&sum.to_le_bytes());
+        seal(&mut s);
         s
+    }
+
+    #[test]
+    fn mda_wire_records_have_exact_little_endian_bytes() {
+        let prefix = MdaHeaderPrefix {
+            checksum: 0x1122_3344,
+            magic: MDA_MAGIC,
+            version: 1,
+            start: 0x0102_0304_0506_0708,
+            size: 0x1112_1314_1516_1718,
+        };
+        let fixture = [
+            0x44, 0x33, 0x22, 0x11, b' ', b'L', b'V', b'M', b'2', b' ', b'x', b'[', b'5', b'A',
+            b'%', b'r', b'0', b'N', b'*', b'>', 0x01, 0x00, 0x00, 0x00, 0x08, 0x07, 0x06, 0x05,
+            0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11,
+        ];
+        assert_eq!(prefix.bytes(), fixture);
+        assert_eq!(MdaHeaderPrefix::read(&fixture), Some(prefix));
+
+        let entry = RawLocationEntry {
+            offset: 0x0102_0304_0506_0708,
+            size: 0x1112_1314_1516_1718,
+            checksum: 0x2122_2324,
+            flags: 1,
+        };
+        let fixture = [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13,
+            0x12, 0x11, 0x24, 0x23, 0x22, 0x21, 0x01, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(entry.bytes(), fixture);
+        assert_eq!(RawLocationEntry::read(&fixture), Some(entry));
     }
 
     fn location(offset: u64, size: u64, checksum: u32) -> RawLocation {
@@ -337,8 +422,7 @@ mod tests {
             })
         );
         let reseal = |mut s: [u8; SECTOR]| {
-            let sum = crc::checksum(&s[4..]);
-            s[..4].copy_from_slice(&sum.to_le_bytes());
+            seal(&mut s);
             s
         };
         let mut s = good;
@@ -350,14 +434,19 @@ mod tests {
             MdaHeader::parse(&reseal(s), 4096),
             Err(MdaError::Version(2))
         );
-        let mut s = good;
-        s[32..40].copy_from_slice(&512u64.to_le_bytes());
-        assert_eq!(MdaHeader::parse(&reseal(s), 4096), Err(MdaError::Size(512)));
-        // A checksum-valid size whose end is past u64::MAX is refused, not wrapped.
-        let mut s = good;
-        s[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        let with_size = |mut s: [u8; SECTOR], size: u64| {
+            let mut prefix = MdaHeaderPrefix::read(&s).expect("header prefix");
+            prefix.size = size;
+            s[..PREFIX_LEN].copy_from_slice(&prefix.bytes());
+            s
+        };
         assert_eq!(
-            MdaHeader::parse(&reseal(s), 4096),
+            MdaHeader::parse(&reseal(with_size(good, 512)), 4096),
+            Err(MdaError::Size(512))
+        );
+        // A checksum-valid size whose end is past u64::MAX is refused, not wrapped.
+        assert_eq!(
+            MdaHeader::parse(&reseal(with_size(good, u64::MAX)), 4096),
             Err(MdaError::Size(u64::MAX))
         );
     }

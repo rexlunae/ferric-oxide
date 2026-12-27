@@ -1,9 +1,13 @@
 //! Reads the PVs that lvm2 2.03.16 wrote (see `fixtures/README`) and checks the metadata and
 //! the mappings against what `vgcfgbackup` reported for them.
 
+mod support;
+
 use std::convert::Infallible;
 
 use ferric_lvm::{MapError, Pv, ReadError, Uuid, VolumeGroup};
+use simple_endian::{FromSlice, LittleEndian};
+use support::encode;
 
 const MIB: u64 = 1 << 20;
 
@@ -192,19 +196,21 @@ fn a_blank_device_has_no_label() {
 fn relabel(image: &mut [u8], device_size: u64, metadata_areas: &[ferric_lvm::Area]) {
     let label = read(image).expect("valid PV").label;
     let sector = &mut image[usize::from(label.sector) * 512..][..512];
-    let header = u32::from_le_bytes(sector[20..24].try_into().unwrap()) as usize;
+    let header = LittleEndian::<u32>::read_from_slice(&sector[20..24])
+        .expect("pv header offset")
+        .to_native() as usize;
     let mut at = header + 32;
-    sector[at..at + 8].copy_from_slice(&device_size.to_le_bytes());
+    sector[at..at + 8].copy_from_slice(&encode(LittleEndian::from(device_size)));
     at += 8;
     let terminator = ferric_lvm::Area { offset: 0, size: 0 };
     let areas = label.data_areas.iter().chain([&terminator]);
     for area in areas.chain(metadata_areas).chain([&terminator]) {
-        sector[at..at + 8].copy_from_slice(&area.offset.to_le_bytes());
-        sector[at + 8..at + 16].copy_from_slice(&area.size.to_le_bytes());
+        sector[at..at + 8].copy_from_slice(&encode(LittleEndian::from(area.offset)));
+        sector[at + 8..at + 16].copy_from_slice(&encode(LittleEndian::from(area.size)));
         at += 16;
     }
     let sum = ferric_lvm::crc::checksum(&sector[20..]);
-    sector[16..20].copy_from_slice(&sum.to_le_bytes());
+    sector[16..20].copy_from_slice(&encode(LittleEndian::from(sum)));
 }
 
 #[test]
@@ -233,7 +239,7 @@ fn an_empty_area_does_not_hide_a_failed_one() {
     let header = &mut image[area.offset as usize..][..512];
     header[40..136].fill(0);
     let sum = ferric_lvm::crc::checksum(&header[4..]);
-    header[..4].copy_from_slice(&sum.to_le_bytes());
+    header[..4].copy_from_slice(&encode(LittleEndian::from(sum)));
     assert_eq!(read(&image).unwrap().vg, None);
     // A second area with no header at all (zeros, past the fixture's end) fails.
     let broken = ferric_lvm::Area {
