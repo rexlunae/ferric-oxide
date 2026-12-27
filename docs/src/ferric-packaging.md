@@ -869,7 +869,11 @@ has to be installed again, an archive for another target is refused
 (name a target, or use `--update`), as a different commit or archive is.
 A git
 source that is neither a git URL nor an existing directory is an error,
-not an unpinned entry. The lock's `format` is bumped (`fox-lock/2`, ...)
+not an unpinned entry. The build-request hash is BLAKE3 over a canonical byte
+stream whose fixed-width length and count prefixes are little-endian
+`simple_endian` `#[derive(Endianize)]` wire records in
+`tools/fox/src/sync.rs`, pinned by literal-byte fixtures. The lock's `format`
+is bumped (`fox-lock/2`, ...)
 on any incompatible change to its fields.
 
 On the next sync a locked package is kept while the lock still satisfies
