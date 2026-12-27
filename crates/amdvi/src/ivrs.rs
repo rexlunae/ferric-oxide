@@ -24,9 +24,15 @@
 //! [`Ivrs::parse`] checks the header and checksum; walking the structures and entries checks
 //! every length before using it, and unknown structure and entry types are skipped by their
 //! length so newer firmware does not stop the walk.
+//!
+//! All multi-byte fields are little-endian. Each fixed record layout is defined once with
+//! `simple_endian`'s `Endianize` derive and converted to native Rust values at the parser
+//! boundary.
 
 use core::fmt;
 use core::iter::FusedIterator;
+
+use simple_endian::{Endianize, FromSlice, LittleEndian};
 
 use crate::DeviceId;
 
@@ -88,31 +94,195 @@ impl fmt::Display for IvrsError {
 
 impl core::error::Error for IvrsError {}
 
-/// Reads a little-endian integer of `N` bytes at `offset`.
-fn le<const N: usize>(bytes: &[u8], offset: usize) -> Option<u64> {
-    let raw: [u8; N] = bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()?;
-    Some(
-        raw.iter()
-            .rev()
-            .fold(0u64, |acc, &b| (acc << 8) | u64::from(b)),
-    )
+/// A field of a wire record: raw bytes or a little-endian integer.
+trait Field: Sized {
+    /// Reads the field from the start of `bytes`, or `None` when `bytes` is too short.
+    fn read(bytes: &[u8]) -> Option<Self>;
 }
 
-fn u8_at(bytes: &[u8], offset: usize) -> Option<u8> {
-    bytes.get(offset).copied()
+impl Field for u8 {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.first().copied()
+    }
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
-    le::<2>(bytes, offset).map(|v| v as u16)
+impl<T: simple_endian::SpecificEndian<T>> Field for LittleEndian<T>
+where
+    Self: FromSlice,
+{
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Self::read_from_slice(bytes).ok()
+    }
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
-    le::<4>(bytes, offset).map(|v| v as u32)
+impl<T: Field + Copy + Default, const N: usize> Field for [T; N] {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut fields = [T::default(); N];
+        for (i, field) in fields.iter_mut().enumerate() {
+            *field = T::read(bytes.get(i * core::mem::size_of::<T>()..)?)?;
+        }
+        Some(fields)
+    }
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
-    le::<8>(bytes, offset)
+/// Fixed record sizes, checked against the generated wire layouts below.
+const STRUCTURE_HEADER_LEN: usize = 4;
+const IVHD_TYPE10_HEADER_LEN: usize = 24;
+const IVHD_TYPE11_HEADER_LEN: usize = 40;
+const IVMD_HEADER_LEN: usize = 32;
+const DEVICE_ENTRY4_LEN: usize = 4;
+const DEVICE_ENTRY8_LEN: usize = 8;
+const ACPI_ENTRY_HEADER_LEN: usize = 22;
+
+// Reserved fields below complete each specified layout but carry no meaning. Size assertions
+// inside `record!` check that each generated wire layout matches its specification length.
+macro_rules! record {
+    ($name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        record!(@layout #[repr(C)] $name, $wire, $size, { $($field: $ty),* });
+    };
+    (packed $name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        record!(@layout #[repr(C, packed)] $name, $wire, $size, { $($field: $ty),* });
+    };
+    (@layout #[$repr:meta] $name:ident, $wire:ident, $size:expr, { $($field:ident: $ty:tt),* $(,)? }) => {
+        #[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+        #[endian(le)]
+        #[$repr]
+        struct $name {
+            $($field: $ty,)*
+        }
+
+        const _: () = {
+            assert!(core::mem::size_of::<$wire>() == $size);
+            assert!(
+                core::mem::size_of::<$wire>() == 0 $(+ core::mem::size_of::<$ty>())*
+            );
+        };
+
+        impl $name {
+            fn read(bytes: &[u8]) -> Option<Self> {
+                let bytes = bytes.get(..core::mem::size_of::<$wire>())?;
+                let wire = $wire {
+                    $($field: Field::read(
+                        &bytes[core::mem::offset_of!($wire, $field)..]
+                    )?,)*
+                };
+                Some(wire.into())
+            }
+        }
+    };
 }
+
+// IVRS table header: the 36-byte ACPI header, the IVinfo word and 8 reserved bytes
+// (section 5.2.1).
+record!(IvrsHeader, IvrsHeaderWire, HEADER_LEN, {
+    signature: [u8; 4],
+    length: u32,
+    revision: u8,
+    checksum: u8,
+    oem_id: [u8; 6],
+    oem_table_id: [u8; 8],
+    oem_revision: u32,
+    creator_id: [u8; 4],
+    creator_revision: u32,
+    info: u32,
+    reserved: [u8; 8],
+});
+
+// Common header of the IVRS structures (sections 5.2.2 and 5.2.3).
+record!(StructureHeader, StructureHeaderWire, STRUCTURE_HEADER_LEN, {
+    kind: u8,
+    flags: u8,
+    length: u16,
+});
+
+// Fixed part of an IOMMU definition block of type 10h (section 5.2.2.1).
+record!(IvhdType10Header, IvhdType10HeaderWire, IVHD_TYPE10_HEADER_LEN, {
+    kind: u8,
+    flags: u8,
+    length: u16,
+    device_id: u16,
+    capability_offset: u16,
+    base: u64,
+    segment: u16,
+    info: u16,
+    attributes: u32,
+});
+
+// Fixed part of an IOMMU definition block of type 11h or 40h (section 5.2.2.2).
+record!(IvhdType11Header, IvhdType11HeaderWire, IVHD_TYPE11_HEADER_LEN, {
+    kind: u8,
+    flags: u8,
+    length: u16,
+    device_id: u16,
+    capability_offset: u16,
+    base: u64,
+    segment: u16,
+    info: u16,
+    attributes: u32,
+    efr: u64,
+    reserved: [u8; 8],
+});
+
+// A memory definition block (section 5.2.3).
+record!(IvmdHeader, IvmdHeaderWire, IVMD_HEADER_LEN, {
+    kind: u8,
+    flags: u8,
+    structure_length: u16,
+    device_id: u16,
+    auxiliary: u16,
+    reserved: [u8; 8],
+    start: u64,
+    length: u64,
+});
+
+// Device entries of types 00h-3Fh (section 5.2.2.3). The specification packs the device ID
+// and setting directly after the type byte.
+record!(packed DeviceEntry4, DeviceEntry4Wire, DEVICE_ENTRY4_LEN, {
+    kind: u8,
+    device_id: u16,
+    setting: u8,
+});
+
+// Alias device entries of types 42h and 43h (section 5.2.2.3): the 8-byte layout carries the
+// alias device ID at offset 5.
+record!(packed AliasEntry8, AliasEntry8Wire, DEVICE_ENTRY8_LEN, {
+    kind: u8,
+    device_id: u16,
+    setting: u8,
+    reserved: u8,
+    alias: u16,
+    reserved2: u8,
+});
+
+// Extended device entries of types 46h and 47h (section 5.2.2.3).
+record!(packed ExtendedEntry8, ExtendedEntry8Wire, DEVICE_ENTRY8_LEN, {
+    kind: u8,
+    device_id: u16,
+    setting: u8,
+    extended: u32,
+});
+
+// Special device entries of type 48h (section 5.2.2.3): an I/O APIC or HPET.
+record!(packed SpecialEntry8, SpecialEntry8Wire, DEVICE_ENTRY8_LEN, {
+    kind: u8,
+    device_id: u16,
+    setting: u8,
+    handle: u8,
+    special_device: u16,
+    variety: u8,
+});
+
+// Header of an ACPI device entry of type F0h (section 5.2.2.3); the UID bytes follow at
+// offset 22, `uid_length` of them.
+record!(packed AcpiEntryHeader, AcpiEntryHeaderWire, ACPI_ENTRY_HEADER_LEN, {
+    kind: u8,
+    device_id: u16,
+    setting: u8,
+    hid: [u8; 8],
+    cid: [u8; 8],
+    uid_format: u8,
+    uid_length: u8,
+});
 
 /// The IVinfo word (section 5.2.1): the platform's virtualization address sizes and whether
 /// the IVHDs of types 11h and 40h carry an extended feature register image.
@@ -156,6 +326,7 @@ impl IvInfo {
 #[derive(Clone, Copy, Debug)]
 pub struct Ivrs<'a> {
     bytes: &'a [u8],
+    header: IvrsHeader,
 }
 
 impl<'a> Ivrs<'a> {
@@ -171,11 +342,11 @@ impl<'a> Ivrs<'a> {
         if bytes.len() < HEADER_LEN {
             return Err(IvrsError::TooShort { len: bytes.len() });
         }
-        let sig = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        if sig != SIGNATURE {
-            return Err(IvrsError::BadSignature(sig));
+        let header = IvrsHeader::read(bytes).ok_or(IvrsError::TooShort { len: bytes.len() })?;
+        if header.signature != SIGNATURE {
+            return Err(IvrsError::BadSignature(header.signature));
         }
-        let claimed = u32_at(bytes, 4).ok_or(IvrsError::TooShort { len: bytes.len() })?;
+        let claimed = header.length;
         let bytes = usize::try_from(claimed)
             .ok()
             .filter(|&len| len >= HEADER_LEN)
@@ -188,7 +359,7 @@ impl<'a> Ivrs<'a> {
         if sum != 0 {
             return Err(IvrsError::BadChecksum { sum });
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, header })
     }
 
     /// The raw table, header included.
@@ -198,7 +369,7 @@ impl<'a> Ivrs<'a> {
 
     /// The IVinfo word.
     pub fn info(&self) -> IvInfo {
-        IvInfo(u32_at(self.bytes, 36).unwrap_or(0))
+        IvInfo(self.header.info)
     }
 
     /// Iterates over the structures in table order. The iterator stops after the first
@@ -272,11 +443,13 @@ impl<'a> Iterator for Structures<'a> {
             return None;
         }
         let offset = self.offset;
-        let kind = u8_at(self.bytes, offset)?;
+        let rest = self.bytes.get(offset..).filter(|b| !b.is_empty())?;
+        let header = StructureHeader::read(rest);
+        let kind = header.as_ref().map_or(rest[0], |h| h.kind);
         let bad = IvrsError::BadStructure { offset, kind };
-        let body = u16_at(self.bytes, offset + 2)
-            .map(usize::from)
-            .filter(|&len| len >= 4)
+        let body = header
+            .map(|h| usize::from(h.length))
+            .filter(|&len| len >= STRUCTURE_HEADER_LEN)
             .and_then(|len| self.bytes.get(offset..offset.checked_add(len)?));
         let parsed = body.and_then(|body| Structure::parse(kind, body).map(|s| (s, body.len())));
         match parsed {
@@ -323,14 +496,6 @@ impl IvhdType {
             Self::Type10 => 0x10,
             Self::Type11 => 0x11,
             Self::Type40 => 0x40,
-        }
-    }
-
-    /// Bytes before the first device entry.
-    const fn header_len(self) -> usize {
-        match self {
-            Self::Type10 => 24,
-            Self::Type11 | Self::Type40 => 40,
         }
     }
 }
@@ -414,22 +579,38 @@ impl<'a> Ivhd<'a> {
             0x11 => IvhdType::Type11,
             _ => IvhdType::Type40,
         };
-        let header = kind.header_len();
-        Some(Self {
-            kind,
-            flags: IvhdFlags(u8_at(body, 1)?),
-            device_id: DeviceId(u16_at(body, 4)?),
-            capability_offset: u16_at(body, 6)?,
-            base: u64_at(body, 8)?,
-            segment: u16_at(body, 16)?,
-            info: u16_at(body, 18)?,
-            attributes: u32_at(body, 20)?,
-            efr: match kind {
-                IvhdType::Type10 => None,
-                _ => Some(u64_at(body, 24)?),
-            },
-            entries: body.get(header..)?,
-        })
+        match kind {
+            IvhdType::Type10 => {
+                let header = IvhdType10Header::read(body)?;
+                Some(Self {
+                    kind,
+                    flags: IvhdFlags(header.flags),
+                    device_id: DeviceId(header.device_id),
+                    capability_offset: header.capability_offset,
+                    base: header.base,
+                    segment: header.segment,
+                    info: header.info,
+                    attributes: header.attributes,
+                    efr: None,
+                    entries: body.get(IVHD_TYPE10_HEADER_LEN..)?,
+                })
+            }
+            IvhdType::Type11 | IvhdType::Type40 => {
+                let header = IvhdType11Header::read(body)?;
+                Some(Self {
+                    kind,
+                    flags: IvhdFlags(header.flags),
+                    device_id: DeviceId(header.device_id),
+                    capability_offset: header.capability_offset,
+                    base: header.base,
+                    segment: header.segment,
+                    info: header.info,
+                    attributes: header.attributes,
+                    efr: Some(header.efr),
+                    entries: body.get(IVHD_TYPE11_HEADER_LEN..)?,
+                })
+            }
+        }
     }
 
     /// The raw device entries.
@@ -692,9 +873,11 @@ pub struct DeviceEntries<'a> {
 /// The length of a device entry of type `kind`, given its bytes (for type F0h).
 fn entry_len(kind: u8, entry: &[u8]) -> Option<usize> {
     match kind {
-        0xf0 => Some(22 + usize::from(u8_at(entry, 21)?)),
-        0x00..=0x3f => Some(4),
-        0x40..=0x7f => Some(8),
+        0xf0 => {
+            AcpiEntryHeader::read(entry).map(|h| ACPI_ENTRY_HEADER_LEN + usize::from(h.uid_length))
+        }
+        0x00..=0x3f => Some(DEVICE_ENTRY4_LEN),
+        0x40..=0x7f => Some(DEVICE_ENTRY8_LEN),
         0x80..=0xbf => Some(16),
         _ => Some(32),
     }
@@ -703,52 +886,87 @@ fn entry_len(kind: u8, entry: &[u8]) -> Option<usize> {
 impl<'a> DeviceEntry<'a> {
     /// Decodes one entry from exactly its bytes.
     fn parse(kind: u8, e: &'a [u8]) -> Option<Self> {
-        let device = DeviceId(u16_at(e, 1)?);
-        let setting = DteSetting(u8_at(e, 3)?);
         Some(match kind {
-            0x00 => Self::Pad,
-            0x01 => Self::All { setting },
-            0x02 => Self::Select { device, setting },
-            0x03 => Self::RangeStart { device, setting },
-            0x04 => Self::RangeEnd { device },
-            0x42 => Self::AliasSelect {
-                device,
-                setting,
-                alias: DeviceId(u16_at(e, 5)?),
+            0x00 => {
+                DeviceEntry4::read(e)?;
+                Self::Pad
+            }
+            0x01 => Self::All {
+                setting: DteSetting(DeviceEntry4::read(e)?.setting),
             },
-            0x43 => Self::AliasRangeStart {
-                device,
-                setting,
-                alias: DeviceId(u16_at(e, 5)?),
+            0x02 => {
+                let h = DeviceEntry4::read(e)?;
+                Self::Select {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                }
+            }
+            0x03 => {
+                let h = DeviceEntry4::read(e)?;
+                Self::RangeStart {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                }
+            }
+            0x04 => Self::RangeEnd {
+                device: DeviceId(DeviceEntry4::read(e)?.device_id),
             },
-            0x46 => Self::ExtendedSelect {
-                device,
-                setting,
-                extended: u32_at(e, 4)?,
-            },
-            0x47 => Self::ExtendedRangeStart {
-                device,
-                setting,
-                extended: u32_at(e, 4)?,
-            },
-            0x48 => Self::Special(SpecialDevice {
-                handle: u8_at(e, 4)?,
-                device: DeviceId(u16_at(e, 5)?),
-                setting,
-                variety: match u8_at(e, 7)? {
-                    1 => SpecialVariety::IoApic,
-                    2 => SpecialVariety::Hpet,
-                    other => SpecialVariety::Other(other),
-                },
-            }),
-            0xf0 => Self::Acpi(AcpiDevice {
-                device,
-                setting,
-                hid: e.get(4..12)?.try_into().ok()?,
-                cid: e.get(12..20)?.try_into().ok()?,
-                uid_format: u8_at(e, 20)?,
-                uid: e.get(22..)?,
-            }),
+            0x42 => {
+                let h = AliasEntry8::read(e)?;
+                Self::AliasSelect {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                    alias: DeviceId(h.alias),
+                }
+            }
+            0x43 => {
+                let h = AliasEntry8::read(e)?;
+                Self::AliasRangeStart {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                    alias: DeviceId(h.alias),
+                }
+            }
+            0x46 => {
+                let h = ExtendedEntry8::read(e)?;
+                Self::ExtendedSelect {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                    extended: h.extended,
+                }
+            }
+            0x47 => {
+                let h = ExtendedEntry8::read(e)?;
+                Self::ExtendedRangeStart {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                    extended: h.extended,
+                }
+            }
+            0x48 => {
+                let h = SpecialEntry8::read(e)?;
+                Self::Special(SpecialDevice {
+                    handle: h.handle,
+                    device: DeviceId(h.special_device),
+                    setting: DteSetting(h.setting),
+                    variety: match h.variety {
+                        1 => SpecialVariety::IoApic,
+                        2 => SpecialVariety::Hpet,
+                        other => SpecialVariety::Other(other),
+                    },
+                })
+            }
+            0xf0 => {
+                let h = AcpiEntryHeader::read(e)?;
+                Self::Acpi(AcpiDevice {
+                    device: DeviceId(h.device_id),
+                    setting: DteSetting(h.setting),
+                    hid: h.hid,
+                    cid: h.cid,
+                    uid_format: h.uid_format,
+                    uid: e.get(ACPI_ENTRY_HEADER_LEN..)?,
+                })
+            }
             _ => Self::Unknown { kind },
         })
     }
@@ -1015,19 +1233,20 @@ pub struct Ivmd {
 
 impl Ivmd {
     fn parse(kind: u8, body: &[u8]) -> Option<Self> {
-        let device = DeviceId(u16_at(body, 4)?);
+        let header = IvmdHeader::read(body)?;
+        let device = DeviceId(header.device_id);
         Some(Self {
             devices: match kind {
                 0x20 => IvmdDevices::All,
                 0x21 => IvmdDevices::One(device),
                 _ => IvmdDevices::Range {
                     first: device,
-                    last: DeviceId(u16_at(body, 6)?),
+                    last: DeviceId(header.auxiliary),
                 },
             },
-            flags: IvmdFlags(u8_at(body, 1)?),
-            start: u64_at(body, 16)?,
-            length: u64_at(body, 24)?,
+            flags: IvmdFlags(header.flags),
+            start: header.start,
+            length: header.length,
         })
     }
 
@@ -1062,6 +1281,178 @@ mod tests {
 
     use super::*;
 
+    use simple_endian::{FromSlice, LittleEndian};
+
+    fn put_le<T>(out: &mut Vec<u8>, value: T)
+    where
+        T: simple_endian::SpecificEndian<T>,
+        LittleEndian<T>: FromSlice,
+    {
+        LittleEndian::from(value)
+            .write_to_extend(out)
+            .expect("an integer field has a fixed little-endian encoding");
+    }
+
+    #[test]
+    fn wire_records_decode_literal_bytes() {
+        let header = IvrsHeader::read(&[
+            b'I', b'V', b'R', b'S', // signature
+            0x68, 0x00, 0x00, 0x00, // length, 104 bytes
+            0x02, 0x8b, // revision, checksum
+            b'B', b'O', b'C', b'H', b'S', b' ', // OEM ID
+            b'B', b'X', b'P', b'C', b'I', b'V', b'R', b'S', // OEM table ID
+            0x01, 0x00, 0x00, 0x00, // OEM revision
+            b'B', b'X', b'P', b'C', // creator ID
+            0x01, 0x00, 0x00, 0x00, // creator revision
+            0x01, 0x28, 0x00, 0x00, // IVinfo
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+        ])
+        .unwrap();
+        assert_eq!(header.signature, SIGNATURE);
+        assert_eq!(header.length, 0x68);
+        assert_eq!((header.revision, header.checksum), (2, 0x8b));
+        assert_eq!(header.oem_id, *b"BOCHS ");
+        assert_eq!(header.oem_table_id, *b"BXPCIVRS");
+        assert_eq!(header.oem_revision, 1);
+        assert_eq!(header.creator_id, *b"BXPC");
+        assert_eq!(header.creator_revision, 1);
+        assert_eq!(header.info, 0x2801);
+        assert_eq!(header.reserved, [0; 8]);
+
+        let structure = StructureHeader::read(&[0x10, 0x20, 0x18, 0x00]).unwrap();
+        assert_eq!(
+            (structure.kind, structure.flags, structure.length),
+            (0x10, 0x20, 24)
+        );
+
+        let ivhd10 = IvhdType10Header::read(&[
+            0x10, 0x20, 0x18, 0x00, // type, flags, length (24)
+            0x08, 0x00, // device ID
+            0x40, 0x00, // capability offset
+            0x00, 0x00, 0xd8, 0xfe, 0x00, 0x00, 0x00, 0x00, // base
+            0x00, 0x00, // segment
+            0x01, 0x1f, // IOMMU info
+            0x11, 0x22, 0x33, 0x44, // attributes
+        ])
+        .unwrap();
+        assert_eq!((ivhd10.kind, ivhd10.flags, ivhd10.length), (0x10, 0x20, 24));
+        assert_eq!(ivhd10.device_id, 0x0008);
+        assert_eq!(ivhd10.capability_offset, 0x40);
+        assert_eq!(ivhd10.base, 0xfed8_0000);
+        assert_eq!(ivhd10.segment, 0);
+        assert_eq!(ivhd10.info, 0x1f01);
+        assert_eq!(ivhd10.attributes, 0x4433_2211);
+
+        let ivhd11 = IvhdType11Header::read(&[
+            0x11, 0x00, 0x28, 0x00, // type, flags, length (40)
+            0x00, 0x02, // device ID
+            0x40, 0x00, // capability offset
+            0x00, 0x00, 0xd9, 0xfe, 0x00, 0x00, 0x00, 0x00, // base
+            0x02, 0x00, // segment
+            0x34, 0x12, // IOMMU info
+            0x05, 0x00, 0x00, 0x00, // attributes
+            0x44, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, // EFR image
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, // reserved
+        ])
+        .unwrap();
+        assert_eq!((ivhd11.kind, ivhd11.flags, ivhd11.length), (0x11, 0, 40));
+        assert_eq!(ivhd11.device_id, 0x0200);
+        assert_eq!(ivhd11.capability_offset, 0x40);
+        assert_eq!(ivhd11.base, 0xfed9_0000);
+        assert_eq!(ivhd11.segment, 2);
+        assert_eq!(ivhd11.info, 0x1234);
+        assert_eq!(ivhd11.attributes, 5);
+        assert_eq!(ivhd11.efr, 0x0000_0040_0000_0044);
+        assert_eq!(
+            ivhd11.reserved,
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02]
+        );
+
+        let ivmd = IvmdHeader::read(&[
+            0x22, 0x06, 0x20, 0x00, // type, flags, length (32)
+            0x00, 0x01, // first device
+            0xff, 0x01, // last device
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, // start
+            0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, // length
+        ])
+        .unwrap();
+        assert_eq!((ivmd.kind, ivmd.flags), (0x22, 0x06));
+        assert_eq!(ivmd.structure_length, 0x20);
+        assert_eq!(ivmd.device_id, 0x0100);
+        assert_eq!(ivmd.auxiliary, 0x01ff);
+        assert_eq!(ivmd.reserved, [0; 8]);
+        assert_eq!(ivmd.start, 0x7d00_0000);
+        assert_eq!(ivmd.length, 0x10_0000);
+
+        let entry4 = DeviceEntry4::read(&[0x02, 0x34, 0x12, 0x07]).unwrap();
+        assert_eq!(
+            (entry4.kind, entry4.device_id, entry4.setting),
+            (0x02, 0x1234, 0x07)
+        );
+
+        let alias = AliasEntry8::read(&[0x42, 0x10, 0x04, 0x07, 0x00, 0x08, 0x02, 0x00]).unwrap();
+        assert_eq!(
+            (
+                alias.kind,
+                alias.device_id,
+                alias.setting,
+                alias.reserved,
+                alias.alias,
+                alias.reserved2
+            ),
+            (0x42, 0x0410, 0x07, 0, 0x0208, 0)
+        );
+
+        let extended =
+            ExtendedEntry8::read(&[0x46, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80]).unwrap();
+        assert_eq!(
+            (
+                extended.kind,
+                extended.device_id,
+                extended.setting,
+                extended.extended
+            ),
+            (0x46, 0x0418, 0, 0x8000_0000)
+        );
+
+        let special =
+            SpecialEntry8::read(&[0x48, 0x00, 0x00, 0xd7, 0x21, 0xa0, 0x00, 0x02]).unwrap();
+        assert_eq!(
+            (
+                special.kind,
+                special.device_id,
+                special.setting,
+                special.handle,
+                special.special_device,
+                special.variety
+            ),
+            (0x48, 0, 0xd7, 0x21, 0x00a0, 2)
+        );
+
+        let acpi = AcpiEntryHeader::read(&[
+            0xf0, 0xa5, 0x00, 0x00, // type, device ID, setting
+            b'A', b'M', b'D', b'I', b'0', b'0', b'2', b'0', // _HID
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // _CID
+            0x02, // UID format
+            0x03, // UID length
+        ])
+        .unwrap();
+        assert_eq!((acpi.kind, acpi.device_id, acpi.setting), (0xf0, 0x00a5, 0));
+        assert_eq!(acpi.hid, *b"AMDI0020");
+        assert_eq!(acpi.cid, [0; 8]);
+        assert_eq!((acpi.uid_format, acpi.uid_length), (2, 3));
+
+        // Short buffers fail safely.
+        assert!(IvrsHeader::read(&[0; HEADER_LEN - 1]).is_none());
+        assert!(StructureHeader::read(&[0; STRUCTURE_HEADER_LEN - 1]).is_none());
+        assert!(IvhdType10Header::read(&[0; IVHD_TYPE10_HEADER_LEN - 1]).is_none());
+        assert!(IvhdType11Header::read(&[0; IVHD_TYPE11_HEADER_LEN - 1]).is_none());
+        assert!(IvmdHeader::read(&[0; IVMD_HEADER_LEN - 1]).is_none());
+        assert!(DeviceEntry4::read(&[0; DEVICE_ENTRY4_LEN - 1]).is_none());
+        assert!(AcpiEntryHeader::read(&[0; ACPI_ENTRY_HEADER_LEN - 1]).is_none());
+    }
+
     const QEMU_82_OFF: &[u8] = include_bytes!("../tests/fixtures/qemu-8.2-q35-intremap-off.ivrs");
     const QEMU_82_ON: &[u8] = include_bytes!("../tests/fixtures/qemu-8.2-q35-intremap-on.ivrs");
     const QEMU_102: &[u8] = include_bytes!("../tests/fixtures/qemu-10.2-q35-dma-remap.ivrs");
@@ -1080,13 +1471,15 @@ mod tests {
         t.extend(*b"FERRIC");
         t.extend(*b"TESTIVRS");
         t.extend([0; 12]);
-        t.extend(info.to_le_bytes());
+        put_le(&mut t, info);
         t.extend([0; 8]);
         for s in structures {
             t.extend(*s);
         }
-        let len = t.len() as u32;
-        t[4..8].copy_from_slice(&len.to_le_bytes());
+        let len = u32::try_from(t.len()).unwrap();
+        let mut encoded = Vec::new();
+        put_le(&mut encoded, len);
+        t[4..8].copy_from_slice(&encoded);
         reseal(&mut t);
         t
     }
@@ -1102,14 +1495,14 @@ mod tests {
     fn ivhd40(base: u64, entries: &[u8]) -> Vec<u8> {
         let mut h = Vec::new();
         h.extend([0x40, 0x20]);
-        h.extend(((40 + entries.len()) as u16).to_le_bytes());
-        h.extend(0x0002u16.to_le_bytes()); // IOMMU at 00:00.2
-        h.extend(0x40u16.to_le_bytes());
-        h.extend(base.to_le_bytes());
-        h.extend(1u16.to_le_bytes()); // segment 1
-        h.extend(0x1f00u16.to_le_bytes());
-        h.extend(0u32.to_le_bytes());
-        h.extend(0x0000_0040_0000_0044u64.to_le_bytes());
+        put_le(&mut h, u16::try_from(40 + entries.len()).unwrap());
+        put_le(&mut h, 0x0002u16); // IOMMU at 00:00.2
+        put_le(&mut h, 0x40u16);
+        put_le(&mut h, base);
+        put_le(&mut h, 1u16); // segment 1
+        put_le(&mut h, 0x1f00u16);
+        put_le(&mut h, 0u32);
+        put_le(&mut h, 0x0000_0040_0000_0044u64);
         h.extend([0; 8]);
         h.extend(entries);
         h
@@ -1191,7 +1584,7 @@ mod tests {
         entries.extend([0x04, 0xff, 0x03, 0x00]); // .. 03:1f.7
         entries.extend([0x42, 0x10, 0x04, 0x07, 0, 0x08, 0x02, 0]); // 04:02.0 alias 02:01.0
         entries.extend([0x46, 0x18, 0x04, 0x00]); // 04:03.0 extended
-        entries.extend((1u32 << 31).to_le_bytes());
+        put_le(&mut entries, 1u32 << 31);
         entries.extend([0x00, 0, 0, 0]); // pad
         entries.extend([0x48, 0, 0, 0xd7, 0x21, 0xa0, 0x00, 2]); // HPET 0x21 at 00:14.0
         entries.extend([0xf0, 0xa5, 0x00, 0x00]); // ACPI device at 00:14.5
@@ -1296,12 +1689,12 @@ mod tests {
     fn memory_definitions() {
         let ivmd = |kind: u8, flags: u8, id: u16, aux: u16, start: u64, len: u64| {
             let mut m = Vec::from([kind, flags]);
-            m.extend(32u16.to_le_bytes());
-            m.extend(id.to_le_bytes());
-            m.extend(aux.to_le_bytes());
+            put_le(&mut m, 32u16);
+            put_le(&mut m, id);
+            put_le(&mut m, aux);
             m.extend([0; 8]);
-            m.extend(start.to_le_bytes());
-            m.extend(len.to_le_bytes());
+            put_le(&mut m, start);
+            put_le(&mut m, len);
             m
         };
         let all = ivmd(0x20, 0x07, 0, 0, 0x7f00_0000, 0x10_0000);
