@@ -18,6 +18,18 @@ It sits behind the crate's optional `alloc` feature (off by default) and uses
 `alloc` for its ordered maps, matching the kernel's existing run queue; the
 accounting primitives themselves remain allocation-free.
 
+The same `alloc` feature enables the `topology` module: an immutable,
+epoch-stamped `TopologySnapshot` typed by logical CPU, physical core, package,
+die, cluster, cache level/id, SMT sibling set, core class, NUMA proximity
+domain and distance matrix, device and CPU/memory/device affinity edge. The
+`TopologyBuilder` validator returns typed `TopologyError` values instead of
+panicking and rejects empty topologies, duplicate ids, missing package/node
+placement, unknown references, inconsistent SMT siblings and malformed or
+asymmetric distance matrices. NUMA membership is independent of package, cache,
+core class and CPU-id order, so a node may span non-contiguous CPUs and one
+socket may contain two nodes. The model is host-tested and not yet wired into
+the kernel scheduler.
+
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.
 Charge a blocked owner before deactivating it. Direct scheme execution remains

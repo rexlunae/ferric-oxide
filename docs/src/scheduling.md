@@ -98,6 +98,37 @@ replies, without going through the run queue. Timed waits keep their deadlines
 across these switches (the per-CPU context-timer registry in `context/switch.rs`),
 so a blocked scheme handler still wakes on time.
 
+## Topology and capacity model
+
+The host-tested `topology` module in `crates/sched-core` (behind the crate's
+`alloc` feature) defines the vendor-neutral local model that topology-aware
+placement will use. A `TopologySnapshot` is an immutable record stamped with a
+`TopologyEpoch`: it maps each `LogicalCpuId` to its physical core, package,
+optional die and cluster, cache instances with a level and id, its SMT sibling
+set, and a descriptive `CoreClass` (`Performance`, `Efficiency`, `Unknown` or a
+vendor/firmware `Other` code). Separately, it holds NUMA proximity domains with
+a dense symmetric distance matrix, devices, and typed CPU/memory/device affinity
+edges. Lookups and package, node, core-class and sibling iteration allocate
+nothing after the snapshot is built.
+
+The relations stay independent: a NUMA node is not a socket, LLC, core class or
+contiguous CPU-id range. Nodes may span non-contiguous logical CPUs, and one
+package may contain several nodes. `TopologyBuilder::build` validates a
+description and returns typed `TopologyError` values instead of panicking. It
+rejects an empty CPU set, duplicate CPU/cache/node/device ids, a CPU without a
+package or node, unknown CPU/node/cache/device references, self-referential or
+non-reciprocal SMT siblings, and a distance matrix that is not square, symmetric
+or sized to the declared nodes. The snapshot sorts and de-duplicates its records
+for deterministic diagnostics and tests.
+
+Host tests cover single-socket SMT2, Intel hybrid P-core/E-core, AMD multi-CCX
+with two NUMA nodes, ARM big.LITTLE, non-contiguous NUMA membership, a socket
+containing two NUMA nodes, more than two core classes, and every validation
+error. The model is not yet wired into the kernel scheduler; discovery from
+CPUID/ACPI and placement decisions remain Phase S work
+([#191](https://github.com/rexlunae/ferric-oxide/issues/191),
+[#192](https://github.com/rexlunae/ferric-oxide/issues/192)).
+
 ### Watching the scheduler
 
 With [kernel tracing](./ferric-tracing.md) enabled, the `sched.switch`,

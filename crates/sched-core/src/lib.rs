@@ -14,6 +14,13 @@
 //! changes; it uses `alloc` only for its ordered maps, matching the kernel's
 //! existing run queue.
 //!
+//! Also behind the `alloc` feature, the `topology` module adds a validated,
+//! vendor-neutral local CPU topology and capacity model: logical CPUs,
+//! physical cores, packages, dies, clusters, caches, SMT sibling sets, core
+//! classes, NUMA proximity domains with a distance matrix, and CPU/memory/device
+//! affinity edges in an immutable epoch-stamped snapshot. It is host-tested and
+//! not yet wired into the kernel scheduler.
+//!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
@@ -51,6 +58,8 @@ extern crate alloc;
 pub mod clock;
 #[cfg(feature = "alloc")]
 pub mod runqueue;
+#[cfg(feature = "alloc")]
+pub mod topology;
 pub mod wakeup;
 
 pub use clock::{
@@ -58,6 +67,13 @@ pub use clock::{
 };
 #[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
+#[cfg(feature = "alloc")]
+pub use topology::{
+    AffinityEdge, AffinityEndpoint, CacheId, CacheKind, CacheLevel, CacheSpec, CacheTopology,
+    ClusterId, CoreClass, CpuSpec, CpuTopology, DeviceId, DeviceSpec, DeviceTopology, DieId,
+    LogicalCpuId, NumaDomain, NumaDomainSpec, NumaNodeId, PackageId, PhysicalCoreId,
+    TopologyBuilder, TopologyEpoch, TopologyError, TopologySnapshot,
+};
 
 use core::{num::NonZeroU64, time::Duration};
 
