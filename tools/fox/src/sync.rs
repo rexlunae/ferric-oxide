@@ -40,9 +40,16 @@
 //! replaced by hand are left alone. `--locked` refuses to resolve anything
 //! the lock does not already pin, and checks every package before it adds
 //! a registry or writes the policy; `--update` re-resolves every package.
+//!
+//! The build-request hash is BLAKE3 over a canonical byte stream whose
+//! fixed-width length and count prefixes are little-endian `simple_endian`
+//! wire records (`#[derive(Endianize)]` with `#[endian(le)]`), encoded
+//! through its allocation-free slice codec and pinned by literal-byte
+//! fixtures so `request-blake3` stays byte-compatible.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -54,6 +61,7 @@ use fox_core::{Blake3Digest, GitUrl, PackageName};
 use fox_store::{InstallOptions, Store};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use simple_endian::{Endianize, FromSlice};
 
 use crate::commands::{self, CliError, print_json};
 use crate::source::{SourceError, SourceSpec};
@@ -196,13 +204,90 @@ fn yes() -> bool {
     true
 }
 
+/// The little-endian wire layout of an 8-byte length or count written into
+/// the build-request hash.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct LengthPrefix {
+    value: u64,
+}
+
+/// The width of a [`LengthPrefix`] in bytes.
+const LENGTH_PREFIX_BYTES: usize = size_of::<u64>();
+
+const _: () = {
+    assert!(size_of::<LengthPrefixWire>() == LENGTH_PREFIX_BYTES);
+    assert!(offset_of!(LengthPrefixWire, value) == 0);
+};
+
+/// Reads one wire field from its offset in a fixed little-endian record.
+#[cfg(test)]
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one wire field at its offset in a fixed little-endian record.
+fn put_field<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = SliceSink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a wire field's little-endian bytes into a fixed record.
+struct SliceSink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for SliceSink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
+impl LengthPrefix {
+    /// The prefix's little-endian wire bytes.
+    fn bytes(self) -> [u8; LENGTH_PREFIX_BYTES] {
+        let wire = LengthPrefixWire::from(self);
+        let mut out = [0; LENGTH_PREFIX_BYTES];
+        put_field(&mut out, offset_of!(LengthPrefixWire, value), wire.value);
+        out
+    }
+
+    /// Reads a prefix from its little-endian wire bytes.
+    #[cfg(test)]
+    fn read(bytes: &[u8; LENGTH_PREFIX_BYTES]) -> Self {
+        Self::from(LengthPrefixWire {
+            value: read_field(bytes, offset_of!(LengthPrefixWire, value)),
+        })
+    }
+}
+
+/// Feeds a little-endian length or count to `hasher`.
+fn hash_length(hasher: &mut blake3::Hasher, value: u64) {
+    hasher.update(&LengthPrefix { value }.bytes());
+}
+
 /// Feeds an optional field to `hasher`, length-prefixed so that no two
 /// requests hash the same bytes.
 fn hash_field(hasher: &mut blake3::Hasher, field: Option<&[u8]>) {
     match field {
         Some(bytes) => {
             hasher.update(&[1]);
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hash_length(hasher, bytes.len() as u64);
             hasher.update(bytes);
         }
         None => {
@@ -320,7 +405,7 @@ impl Want {
                 .map(|path| path.as_os_str().as_encoded_bytes()),
         );
         hash_field(&mut hasher, self.package.as_deref().map(str::as_bytes));
-        hasher.update(&(features.len() as u64).to_le_bytes());
+        hash_length(&mut hasher, features.len() as u64);
         for feature in features {
             hash_field(&mut hasher, Some(feature.as_bytes()));
         }
@@ -741,6 +826,60 @@ mod tests {
             no_default_features: false,
             work_dir: None,
         }
+    }
+
+    #[test]
+    fn length_prefix_has_literal_little_endian_bytes() {
+        let prefix = LengthPrefix {
+            value: 0x0102_0304_0506_0708,
+        };
+        let fixture = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        assert_eq!(prefix.bytes(), fixture);
+        assert_eq!(LengthPrefix::read(&fixture), prefix);
+
+        let small = LengthPrefix { value: 2 };
+        let fixture = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(small.bytes(), fixture);
+        assert_eq!(LengthPrefix::read(&fixture), small);
+    }
+
+    #[test]
+    fn hash_field_hashes_literal_little_endian_length_prefixes() {
+        let mut hasher = blake3::Hasher::new();
+        hash_field(&mut hasher, Some(b"ab"));
+        let mut input = vec![1u8, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        input.extend_from_slice(b"ab");
+        assert_eq!(hasher.finalize(), blake3::hash(&input));
+
+        let mut hasher = blake3::Hasher::new();
+        hash_field(&mut hasher, None);
+        assert_eq!(hasher.finalize(), blake3::hash(&[0]));
+    }
+
+    #[test]
+    fn request_hashes_literal_little_endian_feature_count_and_fields() {
+        let name = PackageName::new("tiny").unwrap();
+        let want = Want {
+            features: vec!["b".into(), "a".into()],
+            default_features: true,
+            ..Want::default()
+        };
+        let request = want.request(&name, &base()).unwrap();
+        let mut input = Vec::new();
+        input.extend_from_slice(&[0]); // git: none
+        input.extend_from_slice(&[0]); // rev: none
+        input.extend_from_slice(&[0]); // path: none
+        input.extend_from_slice(&[0]); // package: none
+        input.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for feature in [b"a".as_slice(), b"b".as_slice()] {
+            input.push(1);
+            input.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            input.extend_from_slice(feature);
+        }
+        input.extend_from_slice(&[1]); // default-features: true
+        input.extend_from_slice(&[0]); // target: none
+        input.extend_from_slice(&[0]); // level: none
+        assert_eq!(request.digest, Blake3Digest::of(&input));
     }
 
     #[test]
