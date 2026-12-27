@@ -20,7 +20,6 @@
 //!
 //! The layout is the big-endian `SuperblockRecord` simple_endian record.
 
-use simple_endian::BigEndian;
 use thiserror::Error;
 
 use crate::MAGIC;
@@ -61,24 +60,24 @@ record!(
     SIZE,
     [],
     {
-        magic: u32 = BigEndian<u32>,
-        block_type: u32 = BigEndian<u32>,
-        header_sequence: u32 = BigEndian<u32>,
-        block_size: u32 = BigEndian<u32>,
-        max_len: u32 = BigEndian<u32>,
-        first: u32 = BigEndian<u32>,
-        sequence: u32 = BigEndian<u32>,
-        start: u32 = BigEndian<u32>,
-        errno: u32 = BigEndian<u32>,
-        compat: u32 = BigEndian<u32>,
-        incompat: u32 = BigEndian<u32>,
-        ro_compat: u32 = BigEndian<u32>,
-        uuid: [u8; 16] = [u8; 16],
-        reserved_0: [u8; 16] = [u8; 16],
-        checksum_type: u8 = u8,
-        reserved_1: [u8; 171] = [u8; 171],
-        checksum: u32 = BigEndian<u32>,
-        reserved_2: [u8; 768] = [u8; 768],
+        magic: u32,
+        block_type: u32,
+        header_sequence: u32,
+        block_size: u32,
+        max_len: u32,
+        first: u32,
+        sequence: u32,
+        start: u32,
+        errno: u32,
+        compat: u32,
+        incompat: u32,
+        ro_compat: u32,
+        uuid: [u8; 16],
+        reserved_0: [u8; 16],
+        checksum_type: u8,
+        reserved_1: [u8; 171],
+        checksum: u32,
+        reserved_2: [u8; 768],
     }
 );
 

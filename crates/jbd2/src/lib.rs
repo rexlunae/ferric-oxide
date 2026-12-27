@@ -39,15 +39,16 @@
 //!
 //! # Wire format
 //!
-//! Every fixed on-disk record is a native struct paired with a big-endian `simple_endian`
-//! wire type whose fields are `BigEndian<T>` (or raw bytes where the format stores bytes):
-//! the journal superblock (`SuperblockRecord`), the common block header (`BlockHeader`), the
-//! descriptor tags (`TagV3`, `TagCompact`, `TagCompact64`), the revoke header and records
-//! (`RevokeHeader`, `RevokeRecord32`, `RevokeRecord64`), and the commit block
-//! (`CommitBlock`). The private `wire` module reads and writes their fields through
-//! simple_endian's slice API, so byte order and field conversion belong to `BigEndian` and
-//! const assertions pin each record's size and field offsets. Data-block magic restoration
-//! uses `BigEndian<u32>` for the same reason.
+//! Every fixed on-disk record is a native struct with `#[derive(simple_endian::Endianize)]`
+//! and `#[endian(be)]`, which generates its big-endian `*Wire` type whose fields are
+//! `BigEndian<T>` (or raw bytes where the format stores bytes): the journal superblock
+//! (`SuperblockRecord`), the common block header (`BlockHeader`), the descriptor tags
+//! (`TagV3`, `TagCompact`, `TagCompact64`), the revoke header and records (`RevokeHeader`,
+//! `RevokeRecord32`, `RevokeRecord64`), and the commit block (`CommitBlock`). The private
+//! `wire` module reads and writes their fields through simple_endian's slice API, so byte
+//! order and field conversion belong to `Endianize` and const assertions pin each record's
+//! size and field offsets. Data-block magic restoration uses `BigEndian<u32>` for the same
+//! reason.
 //!
 //! Where that document is silent, the behaviour was settled by experiment against
 //! e2fsprogs 1.47, the reference tools: `debugfs` (`journal_open -c -v N`, `journal_write`)

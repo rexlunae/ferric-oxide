@@ -12,9 +12,8 @@ publish = false
 
 [workspace.dependencies]
 # Endian-aware on-disk records (#[derive(Endianize)]). Only what the records need:
-# little-endian integers and bytes, the derive, and the std::io reads and writes the derive
-# generates.
-simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "io-std", "little_endian", "both_endian", "integer_impls", "byte_impls"] }
+# little-endian integers and bytes, the derive, and the no_std slice read/write API.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "io-core", "little_endian", "both_endian", "integer_impls", "byte_impls"] }
 
 [lib]
 name = "ext4d"

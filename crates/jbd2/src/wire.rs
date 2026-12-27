@@ -1,14 +1,9 @@
 //! Byte-slice conversion for JBD2's big-endian on-disk records.
 //!
-//! Each record has a native struct with plain integer fields and a `*Wire` twin whose
-//! fields are `simple_endian::BigEndian<T>` (or raw bytes, where the format has bytes).
-//! `simple_endian` 0.4's `no_std` slice API reads and writes individual fields, so this
-//! adapter assembles a wire type from a byte slice and serialises one back without casts or
-//! allocation. Byte order and field conversion belong to `BigEndian`.
-//!
-//! The pairs are declared with [`record!`] rather than `#[derive(Endianize)]` because
-//! ext4d enables `simple_endian`'s `io-std` feature in the same build graph, which makes the
-//! derive expand `::std::io` implementations inside this `no_std` crate.
+//! Each record's native layout is defined once with `#[derive(Endianize)]` beside its
+//! parser. `simple_endian` 0.4's `no_std` slice API reads and writes individual fields, so
+//! this adapter assembles a generated `*Wire` type from a byte slice and serialises one
+//! back without casts or allocation. Byte order and field conversion belong to `Endianize`.
 
 use simple_endian::{BigEndian, FromSlice, SpecificEndian};
 
@@ -98,81 +93,8 @@ pub(crate) fn u32_bytes(value: u32) -> [u8; 4] {
     out
 }
 
-/// Converts a native field to and from its on-disk representation.
-pub(crate) trait ToWire: Copy {
-    /// The field's on-disk type.
-    type Wire;
-
-    /// Wraps the native value in its endian wrapper.
-    fn to_wire(self) -> Self::Wire;
-
-    /// Unwraps the on-disk value to its native integer or bytes.
-    fn from_wire(wire: Self::Wire) -> Self;
-}
-
-impl ToWire for u8 {
-    type Wire = u8;
-
-    fn to_wire(self) -> Self::Wire {
-        self
-    }
-
-    fn from_wire(wire: Self::Wire) -> Self {
-        wire
-    }
-}
-
-impl ToWire for u32 {
-    type Wire = BigEndian<u32>;
-
-    fn to_wire(self) -> Self::Wire {
-        BigEndian::from(self)
-    }
-
-    fn from_wire(wire: Self::Wire) -> Self {
-        wire.to_native()
-    }
-}
-
-impl ToWire for u64 {
-    type Wire = BigEndian<u64>;
-
-    fn to_wire(self) -> Self::Wire {
-        BigEndian::from(self)
-    }
-
-    fn from_wire(wire: Self::Wire) -> Self {
-        wire.to_native()
-    }
-}
-
-impl<const N: usize> ToWire for [u8; N] {
-    type Wire = [u8; N];
-
-    fn to_wire(self) -> Self::Wire {
-        self
-    }
-
-    fn from_wire(wire: Self::Wire) -> Self {
-        wire
-    }
-}
-
-impl<const N: usize> ToWire for [u32; N] {
-    type Wire = [BigEndian<u32>; N];
-
-    fn to_wire(self) -> Self::Wire {
-        self.map(BigEndian::from)
-    }
-
-    fn from_wire(wire: Self::Wire) -> Self {
-        wire.map(|value| value.to_native())
-    }
-}
-
-/// Defines a fixed big-endian on-disk record: its native layout, the wire type whose
-/// fields are `BigEndian` wrappers or raw bytes, and conversions between the record's
-/// bytes and its native fields.
+/// Defines a fixed big-endian on-disk record: its native layout, the generated wire type,
+/// and conversions between the record's bytes and its native fields.
 ///
 /// The bracketed attribute list is applied to the `bytes` encoder; records that are only
 /// written from tests pass `#[cfg(test)]` there so production builds do not carry an
@@ -184,41 +106,19 @@ macro_rules! record {
         $wire:ident,
         $size:expr,
         [$(#[$write:meta])*],
-        { $($field:ident: $native:ty = $wire_ty:ty),* $(,)? }
+        { $($field:ident: $ty:tt),* $(,)? }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(simple_endian::Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+        #[endian(be)]
         #[repr(C)]
         pub(crate) struct $name {
-            $(pub(crate) $field: $native,)*
-        }
-
-        /// The record's big-endian wire layout.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(C)]
-        pub(crate) struct $wire {
-            $(pub(crate) $field: $wire_ty,)*
-        }
-
-        impl From<$name> for $wire {
-            fn from(v: $name) -> Self {
-                Self {
-                    $($field: $crate::wire::ToWire::to_wire(v.$field),)*
-                }
-            }
-        }
-
-        impl From<$wire> for $name {
-            fn from(v: $wire) -> Self {
-                Self {
-                    $($field: $crate::wire::ToWire::from_wire(v.$field),)*
-                }
-            }
+            $(pub(crate) $field: $ty,)*
         }
 
         const _: () = {
             assert!(core::mem::size_of::<$wire>() == $size);
-            assert!(core::mem::size_of::<$wire>() == 0 $(+ core::mem::size_of::<$native>())*);
+            assert!(core::mem::size_of::<$wire>() == 0 $(+ core::mem::size_of::<$ty>())*);
         };
 
         impl $name {

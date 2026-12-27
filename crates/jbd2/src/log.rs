@@ -28,8 +28,6 @@
 
 use alloc::vec::Vec;
 
-use simple_endian::BigEndian;
-
 use crate::MAGIC;
 use crate::checksum::{crc32c, crc32c_without};
 use crate::superblock::{ChecksumKind, Superblock};
@@ -65,9 +63,9 @@ record!(
     12,
     [],
     {
-        magic: u32 = BigEndian<u32>,
-        block_type: u32 = BigEndian<u32>,
-        sequence: u32 = BigEndian<u32>,
+        magic: u32,
+        block_type: u32,
+        sequence: u32,
     }
 );
 
@@ -78,10 +76,10 @@ record!(
     16,
     [],
     {
-        blocknr: u32 = BigEndian<u32>,
-        flags: u32 = BigEndian<u32>,
-        blocknr_high: u32 = BigEndian<u32>,
-        checksum: u32 = BigEndian<u32>,
+        blocknr: u32,
+        flags: u32,
+        blocknr_high: u32,
+        checksum: u32,
     }
 );
 
@@ -92,8 +90,8 @@ record!(
     8,
     [],
     {
-        blocknr: u32 = BigEndian<u32>,
-        checksum_flags: u32 = BigEndian<u32>,
+        blocknr: u32,
+        checksum_flags: u32,
     }
 );
 
@@ -104,9 +102,9 @@ record!(
     12,
     [],
     {
-        blocknr: u32 = BigEndian<u32>,
-        checksum_flags: u32 = BigEndian<u32>,
-        blocknr_high: u32 = BigEndian<u32>,
+        blocknr: u32,
+        checksum_flags: u32,
+        blocknr_high: u32,
     }
 );
 
@@ -117,10 +115,10 @@ record!(
     16,
     [#[cfg(test)]],
     {
-        magic: u32 = BigEndian<u32>,
-        block_type: u32 = BigEndian<u32>,
-        sequence: u32 = BigEndian<u32>,
-        count: u32 = BigEndian<u32>,
+        magic: u32,
+        block_type: u32,
+        sequence: u32,
+        count: u32,
     }
 );
 
@@ -131,7 +129,7 @@ record!(
     4,
     [#[cfg(test)]],
     {
-        block: u32 = BigEndian<u32>,
+        block: u32,
     }
 );
 
@@ -142,7 +140,7 @@ record!(
     8,
     [#[cfg(test)]],
     {
-        block: u64 = BigEndian<u64>,
+        block: u64,
     }
 );
 
@@ -153,16 +151,16 @@ record!(
     64,
     [],
     {
-        magic: u32 = BigEndian<u32>,
-        block_type: u32 = BigEndian<u32>,
-        sequence: u32 = BigEndian<u32>,
-        checksum_type: u8 = u8,
-        checksum_size: u8 = u8,
-        padding: [u8; 2] = [u8; 2],
-        checksum: [u32; 8] = [BigEndian<u32>; 8],
-        commit_sec: u64 = BigEndian<u64>,
-        commit_nsec: u32 = BigEndian<u32>,
-        reserved: [u8; 4] = [u8; 4],
+        magic: u32,
+        block_type: u32,
+        sequence: u32,
+        checksum_type: u8,
+        checksum_size: u8,
+        padding: [u8; 2],
+        checksum: [u32; 8],
+        commit_sec: u64,
+        commit_nsec: u32,
+        reserved: [u8; 4],
     }
 );
 
