@@ -1,6 +1,7 @@
 use core::{marker::PhantomData, mem, ops, slice};
-use endian_num::Le;
+use simple_endian::LittleEndian;
 
+use crate::wire::{read_le, write_le};
 use crate::{BlockLevel, BlockPtr, BlockRaw, BlockTrait};
 
 // 1 << 8 = 256, this is the number of entries in a TreeList
@@ -59,7 +60,7 @@ pub struct TreeList<T> {
 
 impl<T> TreeList<T> {
     pub fn tree_list_is_full(&self) -> bool {
-        self.full_flags[1] == u128::MAX & !(3 << 126) && self.full_flags[0] == u128::MAX
+        self.full_flags[1] == !(3 << 126) && self.full_flags[0] == u128::MAX
     }
 
     pub fn tree_list_is_empty(&self) -> bool {
@@ -130,7 +131,7 @@ impl<T> ops::DerefMut for TreeList<T> {
 /// A pointer to an entry in a [`Tree`].
 #[repr(C, packed)]
 pub struct TreePtr<T> {
-    id: Le<u32>,
+    id: LittleEndian<u32>,
     phantom: PhantomData<T>,
 }
 
@@ -166,7 +167,7 @@ impl<T> TreePtr<T> {
     }
 
     pub fn id(&self) -> u32 {
-        self.id.to_ne()
+        u32::from(self.id)
     }
 
     pub fn is_null(&self) -> bool {
@@ -193,13 +194,15 @@ impl<T> TreePtr<T> {
     }
 
     pub fn to_bytes(&self) -> [u8; 4] {
-        self.id.to_le_bytes()
+        let mut bytes = [0; 4];
+        write_le(&mut bytes, self.id);
+        bytes
     }
 
     pub fn from_bytes(bytes: [u8; 4]) -> Self {
-        let val = u32::from_le_bytes(bytes);
+        let id = read_le::<u32>(&bytes).expect("four bytes decode a little-endian u32");
         Self {
-            id: Le(val),
+            id,
             phantom: PhantomData,
         }
     }
@@ -276,5 +279,15 @@ mod tests {
         let bytes = ptr.to_bytes();
         let ptr2: TreePtr<BlockRaw> = TreePtr::from_bytes(bytes);
         assert_eq!(ptr.id(), ptr2.id());
+    }
+
+    #[test]
+    fn tree_ptr_little_endian_fixture() {
+        let ptr: TreePtr<BlockRaw> = TreePtr::new(0x0403_0201);
+        assert_eq!(ptr.to_bytes(), [0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            TreePtr::<BlockRaw>::from_bytes([0x01, 0x02, 0x03, 0x04]).id(),
+            0x0403_0201
+        );
     }
 }

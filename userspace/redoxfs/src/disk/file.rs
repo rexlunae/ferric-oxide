@@ -56,6 +56,7 @@ impl DiskFile {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .or_eio()?;
         file.set_len(size).or_eio()?;

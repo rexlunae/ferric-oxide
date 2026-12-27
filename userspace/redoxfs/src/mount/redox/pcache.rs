@@ -234,7 +234,11 @@ struct RedoxPump {
 impl Pump for RedoxPump {
     fn forward(&mut self, records: &[u8]) -> Result<(), ClientError> {
         self.own
-            .call_wo(records, CallFlags::empty(), &[FORWARDED_RECORDS.to_native()])
+            .call_wo(
+                records,
+                CallFlags::empty(),
+                &[FORWARDED_RECORDS.to_native()],
+            )
             .map(drop)
             .map_err(|source| ClientError::Call {
                 call: Call::Forward,

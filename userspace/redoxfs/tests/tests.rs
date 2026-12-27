@@ -164,7 +164,7 @@ fn create_and_remove_directory() {
 
         // Create the directory
         fs::create_dir(&dir_path)
-            .unwrap_or_else(|_| panic!("cannot create dir {}", &dir_path.display()));
+            .unwrap_or_else(|_| panic!("cannot create dir {}", dir_path.display()));
         assert!(fs::exists(&dir_path).unwrap());
 
         // Check that the directory is empty

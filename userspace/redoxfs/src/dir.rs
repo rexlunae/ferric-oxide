@@ -72,7 +72,7 @@ impl DirEntry {
             TreePtr::from_bytes(buf[0..4].try_into().expect("Slice must be 4 bytes long"));
         let name_len = buf[4] as usize;
 
-        if name_len < 1 || name_len > DIR_ENTRY_MAX_LENGTH {
+        if !(1..=DIR_ENTRY_MAX_LENGTH).contains(&name_len) {
             return Err("Invalid name length");
         }
 

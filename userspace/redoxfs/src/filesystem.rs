@@ -250,7 +250,10 @@ impl<D: Disk> FileSystem<D> {
         &self.allocator
     }
 
-    /// Unsafe as it can corrupt the filesystem
+    /// # Safety
+    ///
+    /// The caller must keep the allocator consistent with the on-disk
+    /// allocation chains; changing it arbitrarily can corrupt the filesystem.
     pub unsafe fn allocator_mut(&mut self) -> &mut Allocator {
         &mut self.allocator
     }

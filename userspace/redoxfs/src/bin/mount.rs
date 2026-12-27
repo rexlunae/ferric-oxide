@@ -141,11 +141,13 @@ enum DiskId {
     Uuid(Uuid),
 }
 
+type OpenedFilesystem = (String, FileSystem<DiskCache<Box<dyn Disk>>>);
+
 fn filesystem_by_path(
     path: &str,
     block_opt: Option<u64>,
     log_errors: bool,
-) -> Option<(String, FileSystem<DiskCache<Box<dyn Disk>>>)> {
+) -> Option<OpenedFilesystem> {
     log::debug!("opening {}", path);
     let attempts = 10;
     for attempt in 0..=attempts {
@@ -235,18 +237,12 @@ fn filesystem_by_path(
 }
 
 #[cfg(not(target_os = "redox"))]
-fn filesystem_by_uuid(
-    _uuid: &Uuid,
-    _block_opt: Option<u64>,
-) -> Option<(String, FileSystem<DiskCache<Box<dyn Disk>>>)> {
+fn filesystem_by_uuid(_uuid: &Uuid, _block_opt: Option<u64>) -> Option<OpenedFilesystem> {
     None
 }
 
 #[cfg(target_os = "redox")]
-fn filesystem_by_uuid(
-    uuid: &Uuid,
-    block_opt: Option<u64>,
-) -> Option<(String, FileSystem<DiskCache<Box<dyn Disk>>>)> {
+fn filesystem_by_uuid(uuid: &Uuid, block_opt: Option<u64>) -> Option<OpenedFilesystem> {
     use std::fs;
 
     use redox_path::RedoxPath;

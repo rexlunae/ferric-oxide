@@ -119,7 +119,7 @@ fn many_create_remove_should_not_increase_size() {
 
         // Iterate over 255 times to prove deleted files don't retain space within the node tree
         // Iterate to an ALLOC_GC_THRESHOLD boundary to ensure the allocator GC reclaims space
-        let start = fs.header.generation.to_ne();
+        let start = u64::from(fs.header.generation);
         let end = start + ALLOC_GC_THRESHOLD;
         let end = end - (end % ALLOC_GC_THRESHOLD) + 1 + ALLOC_GC_THRESHOLD;
         for i in start..end {
@@ -715,7 +715,8 @@ fn split_htree_with_multiple_levels() {
                     assert!(!l2_node.data().ptrs[i].is_null());
                 } else {
                     assert!(l2_node.data().ptrs[i].is_null());
-                    l2_node.data_mut().ptrs[i] = HTreePtr::new(HTreeHash::MAX, BlockPtr::marker(15))
+                    l2_node.data_mut().ptrs[i] =
+                        HTreePtr::new(HTreeHash::max_value(), BlockPtr::marker(15))
                 }
             }
 
@@ -726,7 +727,8 @@ fn split_htree_with_multiple_levels() {
                     assert!(!l1_node.data().ptrs[i].is_null());
                 } else {
                     assert!(l1_node.data().ptrs[i].is_null());
-                    l1_node.data_mut().ptrs[i] = HTreePtr::new(HTreeHash::MAX, BlockPtr::marker(15))
+                    l1_node.data_mut().ptrs[i] =
+                        HTreePtr::new(HTreeHash::max_value(), BlockPtr::marker(15))
                 }
             }
 
@@ -771,7 +773,7 @@ fn split_htree_with_multiple_levels() {
                 HTreeHash::from_name(format!("child__{:0243}", 1015).as_str())
             );
             assert!(!htree_node.data().ptrs[1].is_null());
-            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[2].is_null());
 
             let l3_node = tx.read_block(htree_node.data().ptrs[0].ptr).unwrap();
@@ -813,7 +815,7 @@ fn split_htree_with_multiple_levels() {
                 HTreeHash::from_name(format!("child__{:0243}", 1014).as_str())
             );
             assert!(!htree_node.data().ptrs[1].is_null());
-            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[2].is_null());
 
             let l3_node = tx.read_block(htree_node.data().ptrs[0].ptr).unwrap();
@@ -860,7 +862,7 @@ fn split_htree_with_multiple_levels() {
                 HTreeHash::from_name(format!("child__{:0243}", 1006).as_str())
             );
             assert!(!htree_node.data().ptrs[1].is_null());
-            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[2].is_null());
 
             let l3_node = tx.read_block(htree_node.data().ptrs[0].ptr).unwrap();
@@ -905,7 +907,7 @@ fn split_htree_with_multiple_levels() {
             let htree_node = tx.read_block(htree_ptr).unwrap();
 
             assert!(!htree_node.data().ptrs[0].is_null());
-            assert_eq!(htree_node.data().ptrs[0].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[0].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[1].is_null());
 
             Ok(())
@@ -943,7 +945,8 @@ fn split_htree_with_multiple_levels_using_duplicates() {
                     assert!(!l2_node.data().ptrs[i].is_null());
                 } else {
                     assert!(l2_node.data().ptrs[i].is_null());
-                    l2_node.data_mut().ptrs[i] = HTreePtr::new(HTreeHash::MAX, BlockPtr::marker(15))
+                    l2_node.data_mut().ptrs[i] =
+                        HTreePtr::new(HTreeHash::max_value(), BlockPtr::marker(15))
                 }
             }
 
@@ -954,7 +957,8 @@ fn split_htree_with_multiple_levels_using_duplicates() {
                     assert!(!l1_node.data().ptrs[i].is_null());
                 } else {
                     assert!(l1_node.data().ptrs[i].is_null());
-                    l1_node.data_mut().ptrs[i] = HTreePtr::new(HTreeHash::MAX, BlockPtr::marker(15))
+                    l1_node.data_mut().ptrs[i] =
+                        HTreePtr::new(HTreeHash::max_value(), BlockPtr::marker(15))
                 }
             }
 
@@ -992,7 +996,7 @@ fn split_htree_with_multiple_levels_using_duplicates() {
                 HTreeHash::from_name("__0")
             );
             assert!(!htree_node.data().ptrs[1].is_null());
-            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[2].is_null());
 
             let l3_node = tx.read_block(htree_node.data().ptrs[0].ptr).unwrap();
@@ -1036,7 +1040,7 @@ fn split_htree_with_multiple_levels_using_duplicates() {
                 HTreeHash::from_name("__0")
             );
             assert!(!htree_node.data().ptrs[1].is_null());
-            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::MAX);
+            assert_eq!(htree_node.data().ptrs[1].htree_hash, HTreeHash::max_value());
             assert!(htree_node.data().ptrs[2].is_null());
 
             let l3_node = tx.read_block(htree_node.data().ptrs[0].ptr).unwrap();

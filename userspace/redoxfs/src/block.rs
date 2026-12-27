@@ -1,5 +1,5 @@
 use core::{fmt, marker::PhantomData, mem, ops, slice};
-use endian_num::Le;
+use simple_endian::LittleEndian;
 
 use crate::BLOCK_SIZE;
 
@@ -20,7 +20,10 @@ impl BlockAddr {
     const DECOMP_LEVEL_SHIFT: u64 = 4;
     const LEVEL_MASK: u64 = 0xF;
 
-    // Unsafe because this can create invalid blocks
+    /// # Safety
+    ///
+    /// The caller must ensure `index` and `meta` describe a valid block
+    /// address; constructing an arbitrary address can corrupt the filesystem.
     pub unsafe fn new(index: u64, meta: BlockMeta) -> Self {
         // Level must fit within LEVEL_MASK
         if meta.level.0 > Self::LEVEL_MASK as usize {
@@ -135,6 +138,10 @@ impl BlockLevel {
     }
 }
 
+/// # Safety
+///
+/// Implementations must return an empty block whose byte layout and size match
+/// `level`, because block data is cast to and from on-disk bytes.
 pub unsafe trait BlockTrait {
     /// Create an empty block of this type.
     fn empty(level: BlockLevel) -> Option<Self>
@@ -256,8 +263,8 @@ impl<T> ops::DerefMut for BlockList<T> {
 /// Also see [`BlockAddr`].
 #[repr(C, packed)]
 pub struct BlockPtr<T> {
-    addr: Le<u64>,
-    hash: Le<u64>,
+    addr: LittleEndian<u64>,
+    hash: LittleEndian<u64>,
     phantom: PhantomData<T>,
 }
 
@@ -271,11 +278,11 @@ impl<T> BlockPtr<T> {
     }
 
     pub fn addr(&self) -> BlockAddr {
-        BlockAddr(self.addr.to_ne())
+        BlockAddr(u64::from(self.addr))
     }
 
     pub fn hash(&self) -> u64 {
-        self.hash.to_ne()
+        u64::from(self.hash)
     }
 
     pub fn is_null(&self) -> bool {
@@ -292,7 +299,7 @@ impl<T> BlockPtr<T> {
     }
 
     pub fn is_marker(&self) -> bool {
-        (self.addr.to_ne() | 0xF) == u64::MAX && self.hash.to_ne() == u64::MAX
+        (u64::from(self.addr) | 0xF) == u64::MAX && u64::from(self.hash) == u64::MAX
     }
 
     /// Cast BlockPtr to another type
@@ -390,4 +397,27 @@ fn block_ptr_marker_test() {
     let ptr = BlockPtr::<BlockRaw>::marker(2);
     assert_eq!(ptr.addr().level().0, 2);
     assert!(ptr.is_marker());
+}
+
+#[test]
+fn block_ptr_little_endian_fixture() {
+    let mut list = BlockList::<BlockRaw>::empty(BlockLevel::default()).unwrap();
+    list.ptrs[0] = BlockPtr {
+        addr: 0x0102_0304_0506_0708u64.into(),
+        hash: 0x1112_1314_1516_1718u64.into(),
+        phantom: PhantomData,
+    };
+    assert_eq!(
+        &list[..16],
+        &[
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // addr, little-endian
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // hash, little-endian
+        ]
+    );
+
+    // Decode literal little-endian bytes through the accessors.
+    list[..8].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+    list[8..16].copy_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+    assert_eq!(list.ptrs[0].addr().0, 0x0807_0605_0403_0201);
+    assert_eq!(list.ptrs[0].hash(), 0x1817_1615_1413_1211);
 }

@@ -13,6 +13,7 @@ use syscall::error::{
 
 use crate::{
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
+    wire::CompressedLen,
     AllocEntry, AllocList, Allocator, BlockAddr, BlockData, BlockLevel, BlockMeta, BlockPtr,
     BlockTrait, DirEntry, DirList, Disk, FileSystem, Header, Node, NodeFlags, NodeLevel,
     NodeLevelData, RecordRaw, ReleaseList, TreeData, TreePtr, ALLOC_GC_THRESHOLD,
@@ -174,7 +175,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// This rebuild can be forced by setting `force_squash` to `true`.
     fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
         let mut prev_ptr = BlockPtr::default();
-        let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
+        let should_gc = self.header.generation().is_multiple_of(ALLOC_GC_THRESHOLD)
             && self.header.generation() >= ALLOC_GC_THRESHOLD
             && self.allocator.free() > 0;
         if force_squash || should_gc {
@@ -422,7 +423,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     return Err(Error::new(ENOENT));
                 }
             };
-            let comp_len = record.data()[0] as usize | ((record.data()[1] as usize) << 8);
+            let comp_len = CompressedLen::read(record.data())
+                .expect("compressed record starts with a two-byte length prefix")
+                as usize;
             let total_len = comp_len + 2;
             if let Err(err) = lz4_flex::decompress_into(&record.data()[2..total_len], &mut decomp) {
                 #[cfg(feature = "log")]
@@ -733,7 +736,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 let mut fake_htree_node =
                     BlockData::<HTreeNode<RecordRaw>>::empty(BlockAddr::default()).unwrap();
                 let dir_ptr = level_data(&parent)?.level0[1];
-                let htree_ptr = HTreePtr::new(HTreeHash::MAX, dir_ptr);
+                let htree_ptr = HTreePtr::new(HTreeHash::max_value(), dir_ptr);
                 fake_htree_node.data_mut().ptrs[0] = htree_ptr;
                 fake_htree_node
             } else {
@@ -787,7 +790,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let mut fake_htree_node =
                 BlockData::<HTreeNode<RecordRaw>>::empty(BlockAddr::default()).unwrap();
             let dir_ptr = level_data(&parent)?.level0[1];
-            let htree_ptr = HTreePtr::new(HTreeHash::MAX, dir_ptr);
+            let htree_ptr = HTreePtr::new(HTreeHash::max_value(), dir_ptr);
             fake_htree_node.data_mut().ptrs[0] = htree_ptr;
             fake_htree_node
         } else {
@@ -930,7 +933,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let mut fake_htree_node =
                 BlockData::<HTreeNode<RecordRaw>>::empty(BlockAddr::default()).unwrap();
             let dir_ptr = level_data(&parent)?.level0[1];
-            let htree_ptr = HTreePtr::new(HTreeHash::MAX, dir_ptr);
+            let htree_ptr = HTreePtr::new(HTreeHash::max_value(), dir_ptr);
             fake_htree_node.data_mut().ptrs[0] = htree_ptr;
             fake_htree_node
         } else {
@@ -1118,7 +1121,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let mut fake_htree_node =
                 BlockData::<HTreeNode<RecordRaw>>::empty(BlockAddr::default()).unwrap();
             let dir_ptr = level_data(&parent)?.level0[1];
-            let htree_ptr = HTreePtr::new(HTreeHash::MAX, dir_ptr);
+            let htree_ptr = HTreePtr::new(HTreeHash::max_value(), dir_ptr);
             fake_htree_node.data_mut().ptrs[0] = htree_ptr;
             fake_htree_node
         } else {
@@ -1171,10 +1174,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             htree_levels.max(1),
         )?;
 
-        htree_root
-            .data_mut()
-            .ptrs
-            .sort_by(|a, b| a.htree_hash.cmp(&b.htree_hash));
+        htree_root.data_mut().ptrs.sort_by_key(|a| a.htree_hash);
         if htree_root.data().ptrs[0].is_null() {
             // Dealocate the htree_root only if it was a real root node in the H-tree
             if htree_levels > 0 {
@@ -1430,10 +1430,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 result?;
 
                 // Sort entries, moving them to the start of the ptrs array in H-tree hash order
-                htree_node
-                    .data_mut()
-                    .ptrs
-                    .sort_by(|a, b| a.htree_hash.cmp(&b.htree_hash));
+                htree_node.data_mut().ptrs.sort_by_key(|a| a.htree_hash);
 
                 if let Some(new_htree_hash) = htree_node.data().find_max_htree_hash() {
                     // The entry_ptr needs to be updated in the parent_htree_node
@@ -1960,8 +1957,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
                                 if comp_level < decomp_level {
                                     if let Some(mut comp) = RecordRaw::empty(comp_level) {
                                         // First two bytes store compressed data length
-                                        comp[0] = comp_len as u8;
-                                        comp[1] = (comp_len >> 8) as u8;
+                                        CompressedLen {
+                                            len: u16::try_from(comp_len).expect(
+                                                "compressed record length fits its two-byte prefix",
+                                            ),
+                                        }
+                                        .write(&mut comp);
                                         comp[2..total_len]
                                             .copy_from_slice(&self.fs.compress_cache[..comp_len]);
                                         record = BlockData::new(
