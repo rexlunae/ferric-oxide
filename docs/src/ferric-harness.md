@@ -281,9 +281,13 @@ The report (`schema` 1) has these fields:
 - `scheduler`: the scheduler summary from the run's whole trace-mode captures
   (`captures`, `context_switches` from `sched.switch`, `wake_ups` from
   `sched.wake_run`, and `wake_latency` with `p50_ns`, `p90_ns`, `p99_ns`).
-  It is absent in normal mode, when no capture held scheduler events, when a
-  whole capture could not be decoded, or when any capture lost records (the
-  error is logged). A capture whose `clock` file has no tick length still
+  Captures are summed only when their record windows do not overlap: a later
+  capture whose first record on any CPU is at or before an earlier capture's
+  last record (as after `trace-stop` then `trace-start`, which re-reads the
+  ring's retained records) is refused. It is absent in normal mode, when no
+  capture held scheduler events, when a whole capture could not be decoded,
+  when any capture lost records, or when captures overlap (the error is
+  logged). A capture whose `clock` file has no tick length still
   counts switches and wake-ups but contributes no latency sample.
 - `scenario`: each step with its start time, duration and detail (scenario runs
   only). A `send-secret` step is described as `send <redacted N bytes>`.
@@ -330,7 +334,8 @@ binary, and `--mode` chooses between the two kernels:
   what is missing. After `follow` stops, the harness loads every whole capture
   and adds the `scheduler` summary described under [Run directory and
   report](#run-directory-and-report), omitting it with a logged error when a
-  capture lost records; the [baseline benchmark
+  capture lost records or when captures overlap (a restarted trace re-reads the
+  ring's retained records, so summing them would double-count); the [baseline benchmark
   protocol](ferric-benchmarks.md) defines how these metrics are compared. The
   trace events do not record a switch reason or the waking CPU, and
   `sched.wake_run` covers only contexts made runnable by `unblock`.

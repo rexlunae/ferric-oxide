@@ -16,8 +16,13 @@
 //! measure) still counts switches and wake-ups, but its wait ticks cannot be converted to
 //! nanoseconds, so it contributes no latency sample. A capture that lost records (its
 //! `stats.start` and `stats.end` snapshots report loss) is refused instead of summarized,
-//! because its counts would be undercounted and its wake latency biased.
+//! because its counts would be undercounted and its wake latency biased. Captures are summed
+//! only when their record windows do not overlap: `trace-stop` followed by `trace-start`
+//! starts a new follower at the ring's oldest retained record, which re-reads records an
+//! earlier capture already summarized while `stats.start`'s loss count stays 0, so
+//! [`summarize`] refuses overlapping captures instead of double-counting them.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ferric_iobench::latency::Histogram;
@@ -83,19 +88,59 @@ pub enum SchedulerError {
         /// Records lost while the capture ran.
         lost_during: u64,
     },
+    /// A later capture re-read records that an earlier capture also contains: a new follower
+    /// starts at the ring's oldest retained record, so after `trace-stop` and `trace-start`
+    /// the retained records are captured twice even when no records were lost. Summing the
+    /// captures would double-count scheduler events, so the summary is omitted instead.
+    #[error(
+        "{}: overlaps {} on CPU {cpu}: first record at timestamp {first} is not after the earlier capture's last record at {previous_last}; overlapping captures cannot be summed",
+        later.display(),
+        previous.display()
+    )]
+    Overlap {
+        /// The earlier capture directory.
+        previous: PathBuf,
+        /// The later capture directory whose retained records reach back into `previous`.
+        later: PathBuf,
+        /// The CPU whose records overlap.
+        cpu: u32,
+        /// The last timestamp `previous` recorded on `cpu`.
+        previous_last: u64,
+        /// The first timestamp `later` recorded on `cpu`.
+        first: u64,
+    },
+}
+
+/// The first and last timestamps of each CPU's records in `capture`.
+fn cpu_windows(capture: &Capture) -> BTreeMap<u32, (u64, u64)> {
+    let mut windows: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    for entry in capture.entries() {
+        windows
+            .entry(entry.cpu)
+            .and_modify(|(first, last)| {
+                *first = (*first).min(entry.timestamp);
+                *last = (*last).max(entry.timestamp);
+            })
+            .or_insert((entry.timestamp, entry.timestamp));
+    }
+    windows
 }
 
 /// Summarizes the scheduler events in capture directories `dirs`.
 ///
 /// Directories without `cpu<n>` files are skipped as empty; other capture errors are
 /// returned. Returns `Ok(None)` when no capture was read or none held a `sched.switch` or
-/// `sched.wake_run` record.
+/// `sched.wake_run` record. Captures are summed only when their record windows do not
+/// overlap; each CPU's first and last record timestamps are compared across the captures in
+/// `dirs` order.
 ///
 /// # Errors
 ///
-/// [`SchedulerError::Capture`] when a capture directory cannot be loaded or decoded, and
+/// [`SchedulerError::Capture`] when a capture directory cannot be loaded or decoded,
 /// [`SchedulerError::Lost`] when a capture's `stats.start`/`stats.end` snapshots report lost
-/// records.
+/// records, and [`SchedulerError::Overlap`] when a later capture's first record on any CPU is
+/// at or before an earlier capture's last record (for example after `trace-stop` then
+/// `trace-start`, which re-reads the ring's retained records).
 pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, SchedulerError> {
     let mut summary = SchedulerSummary {
         captures: 0,
@@ -105,6 +150,7 @@ pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, Scheduler
     };
     let mut latencies = Histogram::new();
     let mut latency_samples = 0u64;
+    let mut last_by_cpu: BTreeMap<u32, (PathBuf, u64)> = BTreeMap::new();
     for dir in dirs {
         let capture = match Capture::load(std::slice::from_ref(dir)) {
             Ok(capture) => capture,
@@ -123,6 +169,23 @@ pub fn summarize(dirs: &[PathBuf]) -> Result<Option<SchedulerSummary>, Scheduler
                 lost_before: files.lost_before,
                 lost_during: files.lost_during,
             });
+        }
+        let windows = cpu_windows(&capture);
+        for (&cpu, &(first, _)) in &windows {
+            if let Some((previous, previous_last)) = last_by_cpu.get(&cpu)
+                && first <= *previous_last
+            {
+                return Err(SchedulerError::Overlap {
+                    previous: previous.clone(),
+                    later: dir.clone(),
+                    cpu,
+                    previous_last: *previous_last,
+                    first,
+                });
+            }
+        }
+        for (cpu, (_, last)) in windows {
+            last_by_cpu.insert(cpu, (dir.clone(), last));
         }
         summary.captures += 1;
         let ticks_per_us = capture.clock().and_then(|line| line.ticks_per_us());
@@ -325,8 +388,8 @@ mod tests {
             &second,
             Some("clock kvmclock period_fs 1000000\n"),
             &[
-                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
-                (&SCHED_WAKE_RUN, 20, &[2, 4, 30]),
+                (&SCHED_SWITCH, 30, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 40, &[2, 4, 30]),
             ],
         );
         fs::create_dir_all(&empty).expect("mkdir");
@@ -339,6 +402,79 @@ mod tests {
         let latency = summary.wake_latency.expect("latency");
         assert_eq!(latency.p50_ns, 10);
         assert_eq!(latency.p99_ns, 30);
+    }
+
+    #[test]
+    fn refuses_overlapping_captures_instead_of_double_counting() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("trace.1");
+        let second = tmp.path().join("trace.2");
+        // A trace-stop followed by trace-start starts the new follower at the ring's oldest
+        // retained record, so trace.2 re-reads trace.1's records with zero losses.
+        let records: &[(&Event, u64, &[u64])] = &[
+            (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+            (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+        ];
+        for dir in [&first, &second] {
+            write_capture(dir, Some("clock kvmclock period_fs 1000000\n"), records);
+            write_stats(dir, "cpu 0 pending 0 lost 0\n", "cpu 0 pending 0 lost 0\n");
+        }
+        let error = summarize(&[first.clone(), second.clone()])
+            .expect_err("overlapping captures are refused");
+        match &error {
+            SchedulerError::Overlap {
+                previous,
+                later,
+                cpu,
+                previous_last,
+                first: first_timestamp,
+            } => {
+                assert_eq!(previous, &first);
+                assert_eq!(later, &second);
+                assert_eq!(*cpu, 0);
+                assert_eq!((*previous_last, *first_timestamp), (20, 10));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains("overlapping captures cannot be summed")
+                && message
+                    .contains("timestamp 10 is not after the earlier capture's last record at 20"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn refuses_captures_that_touch_at_a_record_timestamp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("trace.1");
+        let second = tmp.path().join("trace.2");
+        write_capture(
+            &first,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+            ],
+        );
+        write_capture(
+            &second,
+            Some("clock kvmclock period_fs 1000000\n"),
+            &[
+                (&SCHED_SWITCH, 20, &[1, 2, 3, 4]),
+                (&SCHED_WAKE_RUN, 30, &[2, 4, 10]),
+            ],
+        );
+        let error = summarize(&[first, second]).expect_err("shared timestamp overlaps");
+        match error {
+            SchedulerError::Overlap {
+                previous_last,
+                first: first_timestamp,
+                ..
+            } => assert_eq!((previous_last, first_timestamp), (20, 20)),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

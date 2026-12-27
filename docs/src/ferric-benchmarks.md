@@ -114,7 +114,11 @@ host-captured whole-run scheduler metrics come from a harness trace-mode run
 harness scenario can wrap a single workload with `trace-start` and `trace-stop`
 to bound its capture. The two views answer different questions: timestamps and
 per-window counts are guest-windowed, while the harness summary is the host's
-aggregate of all complete, lossless captures in the run.
+aggregate of all complete, lossless captures in the run whose record windows do
+not overlap. A `trace-stop` followed by `trace-start` starts a new follower at
+the ring's oldest retained record, so it re-reads records an earlier capture
+already summarized even when no records were lost; the harness detects that
+overlap and omits the summary rather than double-counting the retained records.
 
 ### Ring configurations
 
@@ -224,9 +228,11 @@ otherwise. Use `--trace-ring-kib 65536` only for system-call-heavy captures
 (see [Limits](ferric-harness.md#limits)); the scheduler events fit the default
 4096 KiB ring for these windows. The harness `trace` verdict check fails if a
 capture was not whole or its `stats.start`/`stats.end` snapshots report lost
-records, and a lossy capture is omitted from the scheduler summary. A scenario
-with `trace-start`/`trace-stop` around one workload bounds the host capture to
-that workload; without one the
+records, and a lossy capture is omitted from the scheduler summary. Captures are
+summed only when their record windows do not overlap; a restarted trace that
+re-reads retained records is detected and the summary is omitted rather than
+double-counted. A scenario with `trace-start`/`trace-stop` around a single
+workload bounds the host capture to that workload; without one the
 capture covers boot through power-off and its counters include boot services.
 Use the same capture mode, ring size, boot environment and image options for
 both sides of a pair.

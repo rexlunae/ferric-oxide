@@ -1128,6 +1128,86 @@ fn trace_mode_refuses_lost_records_in_the_scheduler_summary() {
     );
 }
 
+/// A `trace-stop` then `trace-start` whose second capture re-reads the retained records with
+/// no losses is refused rather than summarized with double-counted switches and wake-ups.
+#[test]
+fn trace_mode_refuses_overlapping_retained_captures_in_the_scheduler_summary() {
+    let fixture = Fixture::new();
+    let capture = scheduler_capture_fixture(&fixture);
+    let follow = fake_ferric_trace(
+        &fixture,
+        "ferric-trace-overlap",
+        &format!(
+            "out=$9\nmkdir -p \"$out\"\n: > \"$out/INCOMPLETE\"\n\
+             cp \"{0}/cpu0\" \"$out/cpu0\"\ncp \"{0}/clock\" \"$out/clock\"\n\
+             echo 'cpu 0 pending 0 lost 0' > \"$out/stats.start\"\n\
+             trap 'echo flushed; echo \"cpu 0 pending 0 lost 0\" > \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT TERM\n\
+             while :; do sleep 0.05; done",
+            capture.display()
+        ),
+    );
+    let script = json!({
+        "serial": [{"text": TRACE_KERNEL}, {"text": HOST_RINGS}]
+    });
+    let name = format!("trace-overlap-{}", std::process::id());
+    let mut config = fixture.config(&name, &script);
+    config.display = Display::None;
+    config.mode = Mode::Trace;
+    config.ferric_trace = Some(follow);
+    let session = Running::launch(config);
+    session
+        .expect("host rings", &Since::Start, Duration::from_secs(20))
+        .expect("rings");
+    let first = session.run().trace_dir(1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(first.join("cpu0").exists() && first.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "first follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.trace_stop().expect("stop");
+    let restarted = session.trace_start().expect("restart");
+    assert!(restarted.dir.ends_with("trace.2"));
+    let second = session.run().trace_dir(2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(second.join("cpu0").exists() && second.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "second follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.down(Some(Duration::from_millis(300)));
+    let report = Report::load(session.run().root()).expect("report");
+    assert_eq!(
+        report.verdict.result,
+        Outcome::Pass,
+        "{:#?}",
+        report.verdict
+    );
+    assert_eq!(
+        check(&report, "trace").detail,
+        "host rings at 0x7a000000, 4 CPUs x 4096 KiB; 2 complete capture(s)"
+    );
+    assert!(
+        report.scheduler.is_none(),
+        "overlapping retained records must not produce a double-counted summary"
+    );
+    let json = fs::read_to_string(session.run().root().join("report.json")).expect("report.json");
+    assert!(!json.contains("\"scheduler\""));
+    let error = ferric_harness::scheduler::summarize(&[first, second])
+        .expect_err("restarted trace overlaps the first capture");
+    assert!(
+        matches!(
+            error,
+            ferric_harness::scheduler::SchedulerError::Overlap { .. }
+        ),
+        "{error:?}"
+    );
+}
+
 /// A trace run passes only with a whole capture: not when the kernel announces no rings
 /// (it refused the ring size), not when `follow` fails, and not when it cannot start.
 #[test]
