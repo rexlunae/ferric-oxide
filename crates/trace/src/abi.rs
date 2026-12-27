@@ -72,8 +72,10 @@
 //! [`Peek::end`]: crate::ring::Peek::end
 
 use core::fmt;
+use core::mem::offset_of;
 use core::str::FromStr;
 
+use crate::wire::wire_record;
 use crate::{Event, EventId, Level};
 
 /// The scheme's number among the kernel's global schemes (`GlobalSchemes` in the kernel's
@@ -598,6 +600,26 @@ pub struct UserRecord {
     args: [u64; crate::MAX_ARGS],
 }
 
+wire_record!(
+    /// The fixed little-endian layout of a user-space record: its header word and arguments.
+    UserRecordFixed,
+    UserRecordFixedWire,
+    UserRecord::MAX_BYTES,
+    {
+        id: u16,
+        len: u8,
+        reserved: [u8; 5],
+        args: [u64; crate::MAX_ARGS],
+    }
+);
+
+const _: () = {
+    assert!(offset_of!(UserRecordFixedWire, id) == 0);
+    assert!(offset_of!(UserRecordFixedWire, len) == 2);
+    assert!(offset_of!(UserRecordFixedWire, reserved) == 3);
+    assert!(offset_of!(UserRecordFixedWire, args) == 8);
+};
+
 impl UserRecord {
     /// The longest record, in bytes.
     pub const MAX_BYTES: usize = (1 + crate::MAX_ARGS) * 8;
@@ -635,12 +657,16 @@ impl UserRecord {
 
     /// The record's bytes, written into `buf`; returns how many.
     pub fn encode(&self, buf: &mut [u8; Self::MAX_BYTES]) -> usize {
-        let header = u64::from(self.id.get()) | ((self.len as u64) << 16);
-        buf[..8].copy_from_slice(&header.to_le_bytes());
-        for (chunk, arg) in buf[8..].chunks_exact_mut(8).zip(self.args()) {
-            chunk.copy_from_slice(&arg.to_le_bytes());
-        }
-        8 * (1 + self.len)
+        let record = UserRecordFixed {
+            id: self.id.get(),
+            len: self.len as u8,
+            reserved: [0; 5],
+            args: self.args,
+        };
+        let bytes = record.write();
+        let len = 8 * (1 + self.len);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        len
     }
 
     /// The record `bytes` hold. It does not check that the id names an event; the reader
@@ -656,31 +682,24 @@ impl UserRecord {
         if bytes.is_empty() || bytes.len() > Self::MAX_BYTES || !bytes.len().is_multiple_of(8) {
             return Err(UserRecordError::Length { bytes: bytes.len() });
         }
-        let mut words = bytes.chunks_exact(8).map(|chunk| {
-            let mut word = [0; 8];
-            word.copy_from_slice(chunk);
-            u64::from_le_bytes(word)
-        });
-        let header = words.next().unwrap_or_default();
-        if header >> 24 != 0 {
+        let found = bytes.len() / 8 - 1;
+        let mut padded = [0u8; Self::MAX_BYTES];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        let record = UserRecordFixed::read(&padded).expect("MAX_BYTES holds a whole record");
+        if record.reserved != [0; 5] {
             return Err(UserRecordError::Reserved);
         }
-        let len = ((header >> 16) & 0xff) as usize;
-        let found = bytes.len() / 8 - 1;
+        let len = usize::from(record.len);
         if len != found {
             return Err(UserRecordError::ArgCount {
                 expected: len,
                 found,
             });
         }
-        let mut args = [0; crate::MAX_ARGS];
-        for (slot, word) in args.iter_mut().zip(words) {
-            *slot = word;
-        }
         Ok(Self {
-            id: EventId::new((header & 0xffff) as u16),
+            id: EventId::new(record.id),
             len,
-            args,
+            args: record.args,
         })
     }
 }
@@ -934,7 +953,7 @@ mod tests {
         let mut buf = [0; UserRecord::MAX_BYTES];
         let len = record.encode(&mut buf);
         assert_eq!(len, 32);
-        assert_eq!(buf[..8], (24u64 | (3 << 16)).to_le_bytes());
+        assert_eq!(&buf[..8], &[0x18, 0x00, 0x03, 0, 0, 0, 0, 0]);
         let back = UserRecord::decode(&buf[..len]).expect("valid");
         assert_eq!(back, record);
         assert_eq!(back.id(), SCHED_PROC_EXIT.id());

@@ -16,7 +16,9 @@
 //! after it.
 
 use core::fmt;
+use core::mem::offset_of;
 
+use crate::wire::read_word;
 use crate::{EventId, MAX_ARGS};
 
 /// Words in a record header (the header word and the timestamp).
@@ -27,6 +29,60 @@ pub const MAX_RECORD_WORDS: usize = HEADER_WORDS + MAX_ARGS;
 
 /// Bytes in a word.
 pub const WORD_BYTES: usize = 8;
+
+/// The fixed little-endian byte layout of a record's header word.
+#[derive(simple_endian::Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct RecordHeader {
+    words: u8,
+    nargs: u8,
+    event: u16,
+    reserved: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RecordHeaderWire>() == WORD_BYTES);
+    assert!(offset_of!(RecordHeaderWire, words) == 0);
+    assert!(offset_of!(RecordHeaderWire, nargs) == 1);
+    assert!(offset_of!(RecordHeaderWire, event) == 2);
+    assert!(offset_of!(RecordHeaderWire, reserved) == 4);
+};
+
+impl RecordHeader {
+    /// Reads the header from the start of `bytes`, or `None` when it is too short.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..core::mem::size_of::<RecordHeaderWire>())?;
+        Some(
+            RecordHeaderWire {
+                words: crate::wire::Field::read(&bytes[offset_of!(RecordHeaderWire, words)..])?,
+                nargs: crate::wire::Field::read(&bytes[offset_of!(RecordHeaderWire, nargs)..])?,
+                event: crate::wire::Field::read(&bytes[offset_of!(RecordHeaderWire, event)..])?,
+                reserved: crate::wire::Field::read(
+                    &bytes[offset_of!(RecordHeaderWire, reserved)..],
+                )?,
+            }
+            .into(),
+        )
+    }
+
+    /// The header's little-endian bytes.
+    #[cfg(test)]
+    fn write(self) -> [u8; WORD_BYTES] {
+        let wire = RecordHeaderWire::from(self);
+        let mut out = [0u8; WORD_BYTES];
+        let mut sink = crate::wire::Sink {
+            bytes: &mut out,
+            at: 0,
+        };
+        crate::wire::Field::write(&wire.words, &mut sink);
+        crate::wire::Field::write(&wire.nargs, &mut sink);
+        crate::wire::Field::write(&wire.event, &mut sink);
+        crate::wire::Field::write(&wire.reserved, &mut sink);
+        assert_eq!(sink.at, WORD_BYTES);
+        out
+    }
+}
 
 /// The first word of a record: its length, argument count and event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +121,37 @@ impl Header {
 
     /// The header word.
     pub const fn encode(self) -> u64 {
-        self.words() as u64 | (self.nargs as u64) << 8 | (self.event.get() as u64) << 16
+        Self::word_of(self.words() as u8, self.nargs, self.event.get(), 0)
+    }
+
+    /// The header word with the given fields.
+    const fn word_of(words: u8, nargs: u8, event: u16, reserved: u32) -> u64 {
+        words as u64 | (nargs as u64) << 8 | (event as u64) << 16 | (reserved as u64) << 32
+    }
+
+    /// A header from its wire fields, validated.
+    const fn from_parts(
+        words: u8,
+        nargs: u8,
+        event: u16,
+        reserved: u32,
+    ) -> Result<Self, DecodeError> {
+        if reserved != 0 {
+            return Err(DecodeError::Reserved {
+                word: Self::word_of(words, nargs, event, reserved),
+            });
+        }
+        let nargs = nargs as usize;
+        if nargs > MAX_ARGS || words as usize != HEADER_WORDS + nargs {
+            return Err(DecodeError::Length {
+                words: words as usize,
+                nargs,
+            });
+        }
+        Ok(Self {
+            nargs: nargs as u8,
+            event: EventId::new(event),
+        })
     }
 
     /// Reads a header word.
@@ -76,18 +162,36 @@ impl Header {
     /// [`DecodeError::Length`] when the length does not match the argument count or the
     /// argument count is above [`MAX_ARGS`].
     pub const fn decode(word: u64) -> Result<Self, DecodeError> {
-        if word >> 32 != 0 {
-            return Err(DecodeError::Reserved { word });
+        Self::from_parts(
+            word as u8,
+            (word >> 8) as u8,
+            (word >> 16) as u16,
+            (word >> 32) as u32,
+        )
+    }
+
+    /// The header's little-endian bytes.
+    #[cfg(test)]
+    fn to_bytes(self) -> [u8; WORD_BYTES] {
+        RecordHeader {
+            words: self.words() as u8,
+            nargs: self.nargs,
+            event: self.event.get(),
+            reserved: 0,
         }
-        let words = (word & 0xff) as usize;
-        let nargs = ((word >> 8) & 0xff) as usize;
-        if nargs > MAX_ARGS || words != HEADER_WORDS + nargs {
-            return Err(DecodeError::Length { words, nargs });
-        }
-        Ok(Self {
-            nargs: nargs as u8,
-            event: EventId::new((word >> 16) as u16),
-        })
+        .write()
+    }
+
+    /// Reads a header from its little-endian bytes.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let Some(bytes) = bytes.get(..WORD_BYTES) else {
+            return Err(DecodeError::Truncated {
+                needed: WORD_BYTES,
+                available: bytes.len(),
+            });
+        };
+        let header = RecordHeader::read(bytes).expect("WORD_BYTES bytes hold the header");
+        Self::from_parts(header.words, header.nargs, header.event, header.reserved)
     }
 }
 
@@ -192,9 +296,8 @@ impl<'a> Record<'a> {
 
 /// The little-endian word in `bytes`, which holds exactly [`WORD_BYTES`] bytes.
 fn word_at(bytes: &[u8]) -> u64 {
-    let mut word = [0; WORD_BYTES];
-    word.copy_from_slice(bytes);
-    u64::from_le_bytes(word)
+    assert_eq!(bytes.len(), WORD_BYTES, "a word is exactly eight bytes");
+    read_word(bytes).expect("a word is eight bytes")
 }
 
 /// The records in a buffer of whole records, as the trace scheme's `cpu/<n>` files return them.
@@ -220,14 +323,7 @@ impl<'a> Records<'a> {
         if self.bytes.is_empty() {
             return None;
         }
-        let header = match self.bytes.get(..WORD_BYTES) {
-            Some(word) => Header::decode(word_at(word)),
-            None => Err(DecodeError::Truncated {
-                needed: WORD_BYTES,
-                available: self.bytes.len(),
-            }),
-        };
-        let header = match header {
+        let header = match Header::from_bytes(self.bytes) {
             Ok(header) => header,
             Err(err) => return Some(Err(err)),
         };
@@ -269,7 +365,10 @@ mod tests {
     use std::vec::Vec;
 
     fn bytes(words: &[u64]) -> Vec<u8> {
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        words
+            .iter()
+            .flat_map(|&w| crate::wire::word_bytes(w))
+            .collect()
     }
 
     #[test]
@@ -286,6 +385,37 @@ mod tests {
     fn header_layout() {
         let header = Header::new(EventId::new(2), 4).expect("in range");
         assert_eq!(header.encode(), 0x0002_0406);
+    }
+
+    #[test]
+    fn header_and_record_have_literal_little_endian_bytes() {
+        let header = Header::new(EventId::new(2), 4).expect("in range");
+        let fixture = [0x06, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(header.to_bytes(), fixture);
+        assert_eq!(Header::from_bytes(&fixture), Ok(header));
+
+        let mut words = [0u64; 8];
+        let len = encode(
+            &mut words,
+            EventId::new(1),
+            0x1122_3344_5566_7788,
+            &[0x0102_0304_0506_0708],
+        )
+        .expect("fits");
+        assert_eq!(len, 3);
+        let record = [
+            0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // 3 words, 1 argument, event 1
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // timestamp
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // argument
+        ];
+        assert_eq!(bytes(&words[..len]), record);
+        let decoded = Records::new(&record)
+            .next()
+            .expect("one record")
+            .expect("valid");
+        assert_eq!(decoded.event(), EventId::new(1));
+        assert_eq!(decoded.timestamp(), 0x1122_3344_5566_7788);
+        assert_eq!(decoded.args().collect::<Vec<_>>(), [0x0102_0304_0506_0708]);
     }
 
     #[test]

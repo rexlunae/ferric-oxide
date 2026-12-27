@@ -86,7 +86,7 @@ use crate::ring::{SHARED_HEADER_WORDS, Words};
 
 /// The directory's first word: `b"FOTRDIR1"` read as a little-endian word, so the page
 /// starts with those bytes on the little-endian machines the kernel runs on.
-pub const DIRECTORY_MAGIC: u64 = u64::from_le_bytes(*b"FOTRDIR1");
+pub const DIRECTORY_MAGIC: u64 = 0x3152_4944_5254_4f46;
 
 /// The directory format's version, at word 1.
 pub const DIRECTORY_VERSION: u64 = 1;

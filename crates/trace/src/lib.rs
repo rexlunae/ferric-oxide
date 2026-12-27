@@ -81,6 +81,7 @@ pub mod record;
 pub mod ring;
 mod select;
 pub mod tlb;
+mod wire;
 
 pub use event::{Catalog, Event, EventId, MAX_ARGS, MAX_EVENTS, Subsystem};
 pub use level::{Level, ParseLevelError};

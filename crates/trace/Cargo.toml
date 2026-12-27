@@ -6,6 +6,12 @@ license = "MIT"
 description = "Typed kernel tracepoints, their binary record format and per-CPU SPSC rings"
 
 [dependencies]
+# Not inherited from the host workspace: the kernel, user space and recipe tests build this
+# crate as a path dependency outside that workspace, where `workspace = true` cannot be
+# resolved. Keep the version and features in step with the root Cargo.toml. `io-core` only:
+# `io-std` makes Endianize emit `::std::io` impls under feature unification, which breaks
+# this crate's `no_std` build.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde"], optional = true }
 
