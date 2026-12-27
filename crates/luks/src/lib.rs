@@ -65,6 +65,7 @@ pub mod hash;
 pub mod luks1;
 pub mod luks2;
 mod unlock;
+mod wire;
 
 use thiserror::Error;
 
@@ -148,7 +149,7 @@ where
 {
     let mut sector = [0u8; BINARY_HEADER_LEN];
     read_at(0, &mut sector).map_err(|source| ReadError::Io { offset: 0, source })?;
-    if sector[..6] == luks1::MAGIC && bytes::be16(&sector, 6) == 1 {
+    if sector[..6] == luks1::MAGIC && bytes::be16(&sector, 6) == Some(1) {
         let header = sector[..luks1::HEADER_LEN]
             .try_into()
             .expect("592 of 4096 bytes");

@@ -7,9 +7,11 @@
 
 use alloc::vec;
 
+use simple_endian::BigEndian;
 use zeroize::Zeroizing;
 
 use crate::hash::{HashAlg, MAX_DIGEST_LEN};
+use crate::wire;
 
 /// Recovers a `key_len`-byte key from `split`, which holds `stripes` blocks of `key_len` bytes
 /// (any bytes after them are ignored). Returns `None` when `hash` is not implemented, `key_len`
@@ -47,7 +49,7 @@ fn diffuse(hash: &HashAlg, value: &mut [u8]) -> Option<()> {
     let len = hash.output_len()?;
     let mut out = Zeroizing::new([0u8; MAX_DIGEST_LEN]);
     for (index, chunk) in value.chunks_mut(len).enumerate() {
-        let counter = (index as u32).to_be_bytes();
+        let counter: [u8; 4] = wire::encode(&BigEndian::from(index as u32));
         hash.digest(&[&counter, chunk], &mut out)?;
         let n = chunk.len();
         chunk.copy_from_slice(&out[..n]);

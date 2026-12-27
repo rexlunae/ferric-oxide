@@ -141,6 +141,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "simple_endian",
  "subtle",
  "thiserror",
  "xts-mode",

@@ -196,9 +196,15 @@ mod tests {
     use aes::Aes128;
     use aes::cipher::KeyInit;
     use alloc::vec::Vec;
+    use simple_endian::LittleEndian;
     use xts_mode::Xts128;
 
     use super::*;
+    use crate::wire;
+
+    fn tweak(iv: u128) -> [u8; 16] {
+        wire::encode(&LittleEndian::from(iv))
+    }
 
     fn decryptor(sector_size: u32, iv_tweak: u64) -> (Decryptor, Xts128<Aes128>) {
         decryptor_for(Cipher::AesXtsPlain64, sector_size, iv_tweak)
@@ -234,8 +240,8 @@ mod tests {
         let plain: Vec<u8> = (0..8192).map(|i| (i % 253) as u8).collect();
         let mut data = plain.clone();
         let (a, b) = data.split_at_mut(4096);
-        xts.encrypt_sector(a, u128::from(5u64 + 16).to_le_bytes());
-        xts.encrypt_sector(b, u128::from(5u64 + 24).to_le_bytes());
+        xts.encrypt_sector(a, tweak(u128::from(5u64 + 16)));
+        xts.encrypt_sector(b, tweak(u128::from(5u64 + 24)));
         d.decrypt(&mut data, 8192).unwrap();
         assert_eq!(data, plain);
     }
@@ -246,8 +252,8 @@ mod tests {
         let plain = [7u8; 1024];
         let mut data = plain;
         let (a, b) = data.split_at_mut(512);
-        xts.encrypt_sector(a, u128::from(u64::MAX).to_le_bytes());
-        xts.encrypt_sector(b, 0u128.to_le_bytes());
+        xts.encrypt_sector(a, tweak(u128::from(u64::MAX)));
+        xts.encrypt_sector(b, tweak(0));
         d.decrypt(&mut data, 0).unwrap();
         assert_eq!(data, plain);
     }
@@ -265,8 +271,8 @@ mod tests {
             let (d, xts) = decryptor_for(cipher, 512, 0);
             let mut data = plain;
             let (a, b) = data.split_at_mut(512);
-            xts.encrypt_sector(a, u128::from(first).to_le_bytes());
-            xts.encrypt_sector(b, u128::from(second).to_le_bytes());
+            xts.encrypt_sector(a, tweak(u128::from(first)));
+            xts.encrypt_sector(b, tweak(u128::from(second)));
             d.decrypt(&mut data, offset).unwrap();
             assert_eq!(data, plain, "{cipher:?}");
         }
@@ -274,7 +280,7 @@ mod tests {
         for cipher in [Cipher::AesXtsPlain, Cipher::AesXtsPlain64] {
             let (d, xts) = decryptor_for(cipher, 512, 0);
             let mut data = [3u8; 512];
-            xts.encrypt_sector(&mut data, u128::from(boundary - 1).to_le_bytes());
+            xts.encrypt_sector(&mut data, tweak(u128::from(boundary - 1)));
             d.decrypt(&mut data, offset - 512).unwrap();
             assert_eq!(data, [3u8; 512], "{cipher:?}");
         }

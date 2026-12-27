@@ -10,6 +10,7 @@ use ferric_luks::luks2::binary::{BinaryHeaderError, HeaderCopy};
 use ferric_luks::luks2::metadata::SegmentKind;
 use ferric_luks::{Header, Limits, ReadError, UnlockError, read};
 use sha2::{Digest, Sha256};
+use simple_endian::{BigEndian, FromSlice};
 
 const PASSPHRASE: &[u8] = b"correct horse";
 
@@ -23,6 +24,20 @@ fn hex(text: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
         .collect()
+}
+
+fn be_u64(bytes: &[u8]) -> u64 {
+    BigEndian::<u64>::read_from_slice(bytes)
+        .expect("eight big-endian bytes")
+        .to_native()
+}
+
+fn set_be_u64(bytes: &mut [u8], value: u64) {
+    let mut encoded = Vec::with_capacity(8);
+    BigEndian::<u64>::from(value)
+        .write_to_extend(&mut encoded)
+        .expect("a u64 fits eight big-endian bytes");
+    bytes.copy_from_slice(&encoded);
 }
 
 /// A read function over an in-memory image.
@@ -132,7 +147,7 @@ fn luks1_unlocks() {
 
 /// Rewrites the checksum of the copy at `offset` after a test edits it.
 fn reseal(image: &mut [u8], offset: usize) {
-    let size = u64::from_be_bytes(image[offset + 8..offset + 16].try_into().unwrap()) as usize;
+    let size = be_u64(&image[offset + 8..offset + 16]) as usize;
     let area = &mut image[offset..offset + size];
     area[0x1c0..0x200].fill(0);
     let sum = Sha256::digest(&area[..]);
@@ -175,8 +190,8 @@ fn a_damaged_copy_falls_back_to_the_other() {
 
     // A more recent secondary wins.
     let mut newer = image.clone();
-    let seqid = u64::from_be_bytes(newer[0x4010..0x4018].try_into().unwrap());
-    newer[0x4010..0x4018].copy_from_slice(&(seqid + 1).to_be_bytes());
+    let seqid = be_u64(&newer[0x4010..0x4018]);
+    set_be_u64(&mut newer[0x4010..0x4018], seqid + 1);
     reseal(&mut newer, 0x4000);
     assert_eq!(luks2(&newer).binary.seqid, seqid + 1);
     check(&newer, HeaderCopy::Secondary);
@@ -241,7 +256,7 @@ fn misplaced_and_mismatched_copies_are_refused() {
     let image = fixture("luks2-pbkdf2.img");
     // The secondary claims another offset.
     let mut moved = image.clone();
-    moved[0x4000 + 256..0x4000 + 264].copy_from_slice(&0x8000u64.to_be_bytes());
+    set_be_u64(&mut moved[0x4000 + 256..0x4000 + 264], 0x8000);
     reseal(&mut moved, 0x4000);
     let header = luks2(&moved);
     assert!(matches!(
