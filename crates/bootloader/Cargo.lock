@@ -165,6 +165,9 @@ dependencies = [
 [[package]]
 name = "ferric-elfreloc"
 version = "0.1.0"
+dependencies = [
+ "simple_endian",
+]
 
 [[package]]
 name = "ferric-fwcfg"
