@@ -6,6 +6,7 @@ license = "MIT"
 description = "The ferric:sys WebAssembly import ABI: import names and signatures, guest memory checks, flags, errors and the per-instance handle table"
 
 [dependencies]
+simple_endian.workspace = true
 
 [features]
 default = []

@@ -1622,6 +1622,9 @@ dependencies = [
 [[package]]
 name = "ferric-wasm-abi"
 version = "0.1.0"
+dependencies = [
+ "simple_endian",
+]
 
 [[package]]
 name = "ff"
