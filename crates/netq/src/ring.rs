@@ -33,7 +33,7 @@ pub struct FrameSlot([u64; 1]);
 
 impl FrameSlot {
     /// The entry for `frame`.
-    pub const fn new(frame: Frame) -> Self {
+    pub fn new(frame: Frame) -> Self {
         Self([u64::from_le_bytes(desc::encode_frame(frame))])
     }
 
@@ -42,7 +42,7 @@ impl FrameSlot {
     /// # Errors
     ///
     /// [`FrameError`] when the offset is not one of `umem`'s frames.
-    pub const fn frame(self, umem: &Umem) -> Result<Frame, FrameError> {
+    pub fn frame(self, umem: &Umem) -> Result<Frame, FrameError> {
         desc::decode_frame(self.0[0].to_le_bytes(), umem)
     }
 }

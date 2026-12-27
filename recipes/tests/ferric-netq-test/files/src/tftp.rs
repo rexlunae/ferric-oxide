@@ -10,7 +10,7 @@ use std::io;
 use std::net::Ipv4Addr;
 
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
-use simple_endian::{BigEndian, Endianize, read_native, write_native, write_specific};
+use simple_endian::{BigEndian, Endianize, FromSlice};
 
 /// The well-known TFTP port used for the initial read request.
 pub(crate) const SERVER_PORT: u16 = 69;
@@ -27,13 +27,27 @@ struct BlockHeader {
     block: u16,
 }
 
+/// Reads the common DATA/ACK header from the start of a payload.
+fn read_header(payload: &[u8]) -> Option<BlockHeader> {
+    let opcode = BigEndian::<u16>::read_from_slice(payload).ok()?;
+    let block = BigEndian::<u16>::read_from_slice(payload.get(2..)?).ok()?;
+    Some(BlockHeader::from(BlockHeaderWire { opcode, block }))
+}
+
+/// Appends one endian-wrapped field to a byte buffer.
+fn write_field<E: FromSlice>(bytes: &mut Vec<u8>, value: &E) -> io::Result<()> {
+    value
+        .write_to_extend(bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// An octet-mode read request for the fixture.
 ///
 /// # Errors
 /// Returns an I/O error if the endian codec cannot write the request header.
 pub(crate) fn request() -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    write_specific(&mut bytes, &BigEndian::from(1_u16))?;
+    write_field(&mut bytes, &BigEndian::from(1_u16))?;
     bytes.extend_from_slice(FILE_NAME);
     bytes.extend_from_slice(b"octet\0");
     Ok(bytes)
@@ -54,9 +68,10 @@ pub(crate) fn answer(frame: &[u8], server: Ipv4Addr, client: Ipv4Addr, port: u16
     if udp.destination_port() != port || udp.source_port() == 0 {
         return None;
     }
-    let mut payload = udp.payload();
-    let header: BlockHeader = read_native::<_, BlockHeaderWire, _>(&mut payload).ok()?;
-    (header.opcode == 3 && header.block == 1 && payload == CONTENTS).then_some(udp.source_port())
+    let payload = udp.payload();
+    let header = read_header(payload)?;
+    let contents = payload.get(4..)?;
+    (header.opcode == 3 && header.block == 1 && contents == CONTENTS).then_some(udp.source_port())
 }
 
 /// The final acknowledgment for DATA block 1.
@@ -64,14 +79,13 @@ pub(crate) fn answer(frame: &[u8], server: Ipv4Addr, client: Ipv4Addr, port: u16
 /// # Errors
 /// Returns an I/O error if the endian codec cannot write the acknowledgment header.
 pub(crate) fn acknowledgment() -> io::Result<Vec<u8>> {
+    let wire = BlockHeaderWire::from(BlockHeader {
+        opcode: 4,
+        block: 1,
+    });
     let mut bytes = Vec::new();
-    write_native::<_, BlockHeaderWire, _>(
-        &mut bytes,
-        BlockHeader {
-            opcode: 4,
-            block: 1,
-        },
-    )?;
+    write_field(&mut bytes, &wire.opcode)?;
+    write_field(&mut bytes, &wire.block)?;
     Ok(bytes)
 }
 
