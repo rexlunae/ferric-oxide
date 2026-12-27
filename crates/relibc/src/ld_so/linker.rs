@@ -1225,8 +1225,9 @@ pub(crate) unsafe fn release_deferred_exit_unloads() {
                 // Newly drained objects (dependencies released by this batch's
                 // local scopes or deferred closes from peer threads) still run
                 // their finalizers outside the loader lock while their link-map
-                // entries are still registered.
-                batch = run_batch_finalizers(linker_ptr, batch);
+                // entries are still registered, followed by any pthread key
+                // destructors those finalizers registered before unmapping.
+                batch = run_batch_finalizers(linker_ptr, batch, true);
                 if batch.is_empty() {
                     break;
                 }
@@ -1288,11 +1289,20 @@ extern "C" fn thread_exit_unload_cleanup(arg: *mut c_void) {
 /// Runs every finalizer in `batch` outside the loader lock while a thread-exit
 /// cleanup handler owns the batch.
 ///
-/// If a finalizer exits the thread through `pthread_exit`, the handler moves the
-/// already-finalized and unstarted objects to [`DEFERRED_EXIT_UNLOADS`] instead
-/// of stranding them on the exiting thread's stack. Returns the batch once all
-/// finalizers return normally.
-fn run_batch_finalizers(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Vec<Arc<DSO>> {
+/// If a finalizer (or, when `run_exit_key_dtors` is set, a pthread key
+/// destructor registered by a late dependency finalizer) exits the thread
+/// through `pthread_exit`, the handler moves the batch to
+/// [`DEFERRED_EXIT_UNLOADS`] instead of stranding it on the exiting thread's
+/// stack. When `run_exit_key_dtors` is `true`, any pending pthread key
+/// destructors registered by those finalizers run while the batch is still
+/// mapped and owned by the cleanup handler, sharing the thread's
+/// `PTHREAD_DESTRUCTOR_ITERATIONS` budget. Returns the batch once all
+/// finalizers (and any late key destructors) return normally.
+fn run_batch_finalizers(
+    linker: *const Mutex<Linker>,
+    batch: Vec<Arc<DSO>>,
+    run_exit_key_dtors: bool,
+) -> Vec<Arc<DSO>> {
     let mut state = UnloadBatchState {
         linker,
         batch,
@@ -1319,6 +1329,15 @@ fn run_batch_finalizers(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>) -> V
             let batch = &(*state_ptr).batch;
             let obj = Arc::as_ptr(&batch[index]);
             (*obj).run_fini_once();
+        }
+    }
+
+    if run_exit_key_dtors {
+        // Run any pthread key destructors registered by the late finalizers
+        // above while this batch is still mapped, registered in `_r_debug`, and
+        // owned by the cleanup handler.
+        unsafe {
+            crate::header::pthread::tls::run_pending_destructors();
         }
     }
 
@@ -1357,7 +1376,7 @@ pub fn complete_unload_batch(linker: &Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Ve
     if batch.is_empty() {
         return Vec::new();
     }
-    let batch = run_batch_finalizers(core::ptr::from_ref(linker), batch);
+    let batch = run_batch_finalizers(core::ptr::from_ref(linker), batch, false);
     if THREAD_IS_EXITING.get() {
         defer_exit_unload(core::ptr::from_ref(linker), batch);
         return Vec::new();

@@ -841,7 +841,9 @@ its library still mapped and registered while it runs, and the library is
 unmapped only after the destructor returns. When a deferred batch drops and releases local-scope references or drains
 newly unreferenced dependencies (including a library closed normally by a peer
 thread while this worker exited mid-finalizer), those newly drained libraries
-run their finalizers outside the loader lock before their link-map entries are
+run their finalizers outside the loader lock—along with any pthread key
+destructors those finalizers register within the shared
+`PTHREAD_DESTRUCTOR_ITERATIONS` budget—before their link-map entries are
 removed and their mappings are unmapped; only unstarted objects inside the
 interrupted batch itself are marked handled without running finalizers.
 Deferred exit batches are released one at a time from the shared thread-exit

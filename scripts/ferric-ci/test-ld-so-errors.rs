@@ -1433,6 +1433,24 @@ mod linker_tests {
         observe_fini("libshared.so");
     }
 
+    /// A dependency finalizer that registers a pthread key value whose
+    /// destructor lives in this library and returns normally.
+    unsafe extern "C" fn fini_helper_set_key() {
+        observe_fini("libhelper.so");
+        let key = KEY_PLUGIN_KEY.load(Ordering::SeqCst);
+        assert_ne!(key, usize::MAX, "the test must create a pthread key");
+        let sentinel = KEY_SENTINEL.load(Ordering::SeqCst) as *const c_void;
+        let result = unsafe { super::header::pthread::tls::pthread_setspecific(key, sentinel) };
+        assert_eq!(result, 0, "pthread_setspecific failed in helper finalizer");
+    }
+
+    /// A leaf dependency finalizer that exits the thread through `pthread_exit`
+    /// after an earlier dependency in the chain has already been unmapped.
+    unsafe extern "C" fn fini_leaf_exit() {
+        observe_fini("libleaf.so");
+        unsafe { exit_thread_without_unwinding() }
+    }
+
     unsafe extern "C" fn fini_second() {
         observe_fini("libsecond.so");
     }
@@ -3200,5 +3218,188 @@ mod linker_tests {
         assert!(_r_debug.lock().is_empty());
         assert!(global_scope_empty());
         assert_eq!(_loader.linker.lock().pending_drop_depth(), 0);
+    }
+
+    struct LateKeyDtorContext {
+        linker: &'static super::sync::Mutex<Linker>,
+        plugin_base: core::sync::atomic::AtomicUsize,
+        helper_base: core::sync::atomic::AtomicUsize,
+        leaf_base: core::sync::atomic::AtomicUsize,
+    }
+
+    /// Loads `libplugin.so` -> `libhelper.so` -> `libleaf.so` and closes the
+    /// plugin. The plugin finalizer exits via `pthread_exit`; `libhelper.so`'s
+    /// late finalizer registers a pthread key destructor in `libhelper.so` and
+    /// returns normally; `libleaf.so`'s finalizer then calls `pthread_exit`.
+    unsafe extern "C" fn late_key_dtor_worker(arg: *mut c_void) -> *mut c_void {
+        let ctx = unsafe { Arc::from_raw(arg.cast::<LateKeyDtorContext>()) };
+        let tcb = Box::leak(Box::new(Tcb::empty_for_test(ctx.linker as *const _)));
+        Tcb::set_current(tcb);
+        let plugin = open_library(c"libplugin.so", RTLD_NOW | RTLD_LOCAL);
+        assert!(!plugin.is_null(), "worker must load libplugin.so");
+        let plugin_base = unsafe { (*plugin.cast::<DSO>()).base as usize };
+        let helper_sym = unsafe { dlsym(plugin, c"helper_only".as_ptr()) };
+        assert!(!helper_sym.is_null(), "plugin must resolve helper_only");
+        let helper_base = helper_sym as usize - 0x40;
+        let leaf_handle = open_library(
+            c"libleaf.so",
+            crate::dlfcn::RTLD_LAZY | RTLD_LOCAL | crate::dlfcn::RTLD_NOLOAD,
+        );
+        assert!(!leaf_handle.is_null(), "libleaf.so must already be loaded");
+        let leaf_base = unsafe { (*leaf_handle.cast::<DSO>()).base as usize };
+        assert_eq!(unsafe { dlclose(leaf_handle) }, 0);
+        ctx.plugin_base.store(plugin_base, Ordering::SeqCst);
+        ctx.helper_base.store(helper_base, Ordering::SeqCst);
+        ctx.leaf_base.store(leaf_base, Ordering::SeqCst);
+        set_fini_base("libplugin.so", plugin_base);
+        set_fini_base("libhelper.so", helper_base);
+        set_fini_base("libleaf.so", leaf_base);
+        KEY_PLUGIN_BASE.store(helper_base, Ordering::SeqCst);
+        clear_debug_events();
+        clear_unload_timeline();
+        let _ = unsafe { dlclose(plugin) };
+        ptr::null_mut()
+    }
+
+    /// A dependency finalizer that runs during `release_deferred_exit_unloads`
+    /// may register a pthread key value whose destructor lives in that
+    /// dependency. That destructor must run before the dependency is detached
+    /// and unmapped, and a later dependency finalizer calling `pthread_exit`
+    /// must not invoke a destructor inside the already-unmapped dependency.
+    #[test]
+    fn late_dependency_finalizer_key_destructor_runs_before_unmap() {
+        let _lock = LOADER_TEST_LOCK.lock().unwrap();
+        let _loader = setup_loader(&[
+            (
+                "libleaf.so",
+                object_with_fini("libleaf.so", &[], &[("leaf_only", 0x50)], &[fini_leaf_exit]),
+            ),
+            (
+                "libhelper.so",
+                object_with_fini(
+                    "libhelper.so",
+                    &["libleaf.so"],
+                    &[("helper_only", 0x40)],
+                    &[fini_helper_set_key],
+                ),
+            ),
+            (
+                "libplugin.so",
+                object_with_fini(
+                    "libplugin.so",
+                    &["libhelper.so"],
+                    &[("plugin_only", 0x60)],
+                    &[fini_plugin_exit],
+                ),
+            ),
+        ]);
+        let _recorder = DebugRecorder::install();
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+
+        let mut key = 0usize;
+        let created = unsafe {
+            super::header::pthread::tls::pthread_key_create(
+                &mut key,
+                Some(key_destructor_in_plugin),
+            )
+        };
+        assert_eq!(created, 0, "pthread_key_create failed");
+        KEY_PLUGIN_KEY.store(key, Ordering::SeqCst);
+        KEY_SENTINEL.store(0x5A5A_9999, Ordering::SeqCst);
+        KEY_PLUGIN_BASE.store(0, Ordering::SeqCst);
+        DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.store(usize::MAX, Ordering::SeqCst);
+
+        let ctx = Arc::new(LateKeyDtorContext {
+            linker: _loader.linker,
+            plugin_base: core::sync::atomic::AtomicUsize::new(0),
+            helper_base: core::sync::atomic::AtomicUsize::new(0),
+            leaf_base: core::sync::atomic::AtomicUsize::new(0),
+        });
+        let arg = Arc::into_raw(Arc::clone(&ctx)).cast_mut().cast::<c_void>();
+        let mut thread = 0usize;
+        let created =
+            unsafe { pthread_create(&mut thread, ptr::null(), late_key_dtor_worker, arg) };
+        assert_eq!(created, 0, "pthread_create failed");
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) };
+        assert_eq!(joined, 0, "pthread_join failed");
+
+        assert_eq!(
+            unsafe { super::header::pthread::tls::pthread_key_delete(key) },
+            0,
+            "pthread_key_delete failed"
+        );
+        KEY_PLUGIN_KEY.store(usize::MAX, Ordering::SeqCst);
+
+        let plugin_base = ctx.plugin_base.load(Ordering::SeqCst);
+        let helper_base = ctx.helper_base.load(Ordering::SeqCst);
+        let leaf_base = ctx.leaf_base.load(Ordering::SeqCst);
+        assert_ne!(plugin_base, 0);
+        assert_ne!(helper_base, 0);
+        assert_ne!(leaf_base, 0);
+
+        let timeline = unload_timeline();
+        let key_dtors: Vec<_> = timeline
+            .iter()
+            .filter_map(|event| match *event {
+                UnloadEvent::KeyDtor {
+                    base,
+                    value,
+                    mapped,
+                    link_map_present,
+                } => Some((base, value, mapped, link_map_present)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            key_dtors.len(),
+            1,
+            "helper's key destructor must run exactly once: {timeline:?}"
+        );
+        assert_eq!(key_dtors[0].0, helper_base);
+        assert_eq!(key_dtors[0].1, 0x5A5A_9999);
+        assert!(
+            key_dtors[0].2,
+            "helper's key destructor ran after libhelper.so was unmapped: {timeline:?}"
+        );
+        assert!(
+            key_dtors[0].3,
+            "helper's key destructor ran after libhelper.so left _r_debug: {timeline:?}"
+        );
+
+        let key_dtor_idx = timeline
+            .iter()
+            .position(|event| matches!(event, UnloadEvent::KeyDtor { .. }))
+            .unwrap();
+        let helper_unmap_idx = timeline
+            .iter()
+            .position(|event| matches!(*event, UnloadEvent::Unmap { addr } if addr == helper_base))
+            .unwrap();
+        assert!(
+            key_dtor_idx < helper_unmap_idx,
+            "helper's key destructor must complete before libhelper.so is unmapped: {timeline:?}"
+        );
+
+        for (name, base) in [
+            ("libplugin.so", plugin_base),
+            ("libhelper.so", helper_base),
+            ("libleaf.so", leaf_base),
+        ] {
+            assert!(
+                !_r_debug.lock().contains(base),
+                "{name} is still in _r_debug"
+            );
+            assert!(
+                with_fs(|fs| !fs.is_mapped(base)).unwrap_or(false),
+                "{name} is still mapped"
+            );
+        }
+        assert!(_r_debug.lock().is_empty());
+        assert!(global_scope_empty());
+        assert_eq!(_loader.linker.lock().pending_drop_depth(), 0);
+        assert_eq!(
+            DEFERRED_QUEUE_CAPACITY_AFTER_RELEASE.load(Ordering::SeqCst),
+            0
+        );
     }
 }
