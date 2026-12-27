@@ -5,15 +5,105 @@ pub mod serial;
 #[cfg(dtb)]
 use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
-use core::slice;
+use core::{mem::offset_of, slice};
 use ferric_devicetree::{
     CellSizes, MemoryRegion, Node as FdtNode, Property as NodeProperty, Tree as Fdt,
 };
 use rmm::PhysicalAddress;
+use simple_endian::{BigEndian, Endianize, FromSlice};
 use spin::once::Once;
 
 /// Represents the in-memory DTB (DeviceTree) binary.
 pub static DTB_BINARY: Once<&'static [u8]> = Once::new();
+
+/// The big-endian flattened device-tree header (Devicetree Specification v0.4, section 5.2).
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(be)]
+#[repr(C)]
+struct FdtHeader {
+    magic: u32,
+    totalsize: u32,
+    off_dt_struct: u32,
+    off_dt_strings: u32,
+    off_mem_rsvmap: u32,
+    version: u32,
+    last_comp_version: u32,
+    boot_cpuid_phys: u32,
+    size_dt_strings: u32,
+    size_dt_struct: u32,
+}
+
+impl FdtHeader {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<FdtHeaderWire>())?;
+        Some(
+            FdtHeaderWire {
+                magic: wire_field(bytes, offset_of!(FdtHeaderWire, magic))?,
+                totalsize: wire_field(bytes, offset_of!(FdtHeaderWire, totalsize))?,
+                off_dt_struct: wire_field(bytes, offset_of!(FdtHeaderWire, off_dt_struct))?,
+                off_dt_strings: wire_field(bytes, offset_of!(FdtHeaderWire, off_dt_strings))?,
+                off_mem_rsvmap: wire_field(bytes, offset_of!(FdtHeaderWire, off_mem_rsvmap))?,
+                version: wire_field(bytes, offset_of!(FdtHeaderWire, version))?,
+                last_comp_version: wire_field(bytes, offset_of!(FdtHeaderWire, last_comp_version))?,
+                boot_cpuid_phys: wire_field(bytes, offset_of!(FdtHeaderWire, boot_cpuid_phys))?,
+                size_dt_strings: wire_field(bytes, offset_of!(FdtHeaderWire, size_dt_strings))?,
+                size_dt_struct: wire_field(bytes, offset_of!(FdtHeaderWire, size_dt_struct))?,
+            }
+            .into(),
+        )
+    }
+}
+
+/// One big-endian `(address, size)` entry of the memory reservation block.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(be)]
+#[repr(C)]
+struct MemoryReservation {
+    address: u64,
+    size: u64,
+}
+
+impl MemoryReservation {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..size_of::<MemoryReservationWire>())?;
+        Some(
+            MemoryReservationWire {
+                address: wire_field(bytes, offset_of!(MemoryReservationWire, address))?,
+                size: wire_field(bytes, offset_of!(MemoryReservationWire, size))?,
+            }
+            .into(),
+        )
+    }
+}
+
+fn wire_field<T: FromSlice>(bytes: &[u8], offset: usize) -> Option<T> {
+    T::read_from_slice(bytes.get(offset..)?).ok()
+}
+
+const _: () = {
+    assert!(size_of::<FdtHeaderWire>() == 10 * size_of::<u32>());
+    assert!(size_of::<MemoryReservationWire>() == 2 * size_of::<u64>());
+};
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    BigEndian::<u32>::read_from_slice(bytes)
+        .ok()
+        .map(|value| value.to_native())
+}
+
+fn be_u64(bytes: &[u8]) -> Option<u64> {
+    BigEndian::<u64>::read_from_slice(bytes)
+        .ok()
+        .map(|value| value.to_native())
+}
+
+fn be_cells(value: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|cell| BigEndian::<u32>::read_from_slice(cell).map_or(0, |value| value.to_native()))
+}
 
 /// Initializes the DTB from the provided base address and size.
 ///
@@ -78,8 +168,8 @@ pub fn travel_interrupt_ctrl(fdt: &Fdt) {
                     if let Some(intr_data) = _intr_data {
                         crate::debug!("interrupt-parent = 0x{:08x}", intr);
                         crate::debug!("interrupts begin:");
-                        for &chunk in intr_data.value.as_chunks::<4>().0 {
-                            crate::debug!("0x{:08x}, ", u32::from_be_bytes(chunk));
+                        for cell in be_cells(intr_data.value) {
+                            crate::debug!("0x{:08x}, ", cell);
                         }
                     }
                     crate::debug!("interrupts end");
@@ -91,8 +181,8 @@ pub fn travel_interrupt_ctrl(fdt: &Fdt) {
 
 fn cells_to_usize(bytes: &[u8], cells: usize) -> Option<usize> {
     let value = match cells {
-        1 => u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as u64,
-        2 => u64::from_be_bytes(bytes.get(..8)?.try_into().ok()?),
+        1 => u64::from(be_u32(bytes)?),
+        2 => be_u64(bytes)?,
         _ => return None,
     };
 
@@ -102,7 +192,7 @@ fn cells_to_usize(bytes: &[u8], cells: usize) -> Option<usize> {
 fn explicit_cell_sizes(node: FdtNode<'_>) -> Option<CellSizes> {
     fn cell_count(property: NodeProperty<'_>) -> Option<usize> {
         let bytes: [u8; 4] = property.value.try_into().ok()?;
-        usize::try_from(u32::from_be_bytes(bytes)).ok()
+        usize::try_from(be_u32(&bytes)?).ok()
     }
 
     Some(CellSizes {
@@ -160,24 +250,19 @@ fn visit_address_size_pairs(
 }
 
 fn visit_fdt_memory_reservations(dt: &Fdt, visit: &mut impl FnMut(usize, usize)) {
-    const FDT_HEADER_SIZE: usize = 10 * size_of::<u32>();
-    const STRUCTURE_BLOCK_OFFSET_FIELD: usize = 8;
-    const RESERVATION_MAP_OFFSET_FIELD: usize = 16;
-    const RESERVATION_ENTRY_SIZE: usize = 2 * size_of::<u64>();
+    const FDT_HEADER_SIZE: usize = size_of::<FdtHeaderWire>();
+    const RESERVATION_ENTRY_SIZE: usize = size_of::<MemoryReservationWire>();
 
     let data = &dt.raw_data()[..dt.total_size()];
-    let read_offset = |field: usize| -> Option<usize> {
-        let bytes: [u8; 4] = data
-            .get(field..field.checked_add(size_of::<u32>())?)?
-            .try_into()
-            .ok()?;
-        usize::try_from(u32::from_be_bytes(bytes)).ok()
-    };
-    let Some(mut offset) = read_offset(RESERVATION_MAP_OFFSET_FIELD) else {
+    let Some(header) = FdtHeader::read(data) else {
         crate::warn!("invalid FDT memory reservation map offset");
         return;
     };
-    let Some(structure_offset) = read_offset(STRUCTURE_BLOCK_OFFSET_FIELD) else {
+    let Some(mut offset) = usize::try_from(header.off_mem_rsvmap).ok() else {
+        crate::warn!("invalid FDT memory reservation map offset");
+        return;
+    };
+    let Some(structure_offset) = usize::try_from(header.off_dt_struct).ok() else {
         crate::warn!("invalid FDT structure block offset");
         return;
     };
@@ -207,8 +292,12 @@ fn visit_fdt_memory_reservations(dt: &Fdt, visit: &mut impl FnMut(usize, usize))
             crate::warn!("unterminated FDT memory reservation map");
             return;
         };
-        let address = u64::from_be_bytes(entry[..8].try_into().unwrap());
-        let size = u64::from_be_bytes(entry[8..].try_into().unwrap());
+        let Some(reservation) = MemoryReservation::read(entry) else {
+            crate::warn!("unterminated FDT memory reservation map");
+            return;
+        };
+        let address = reservation.address;
+        let size = reservation.size;
 
         if address == 0 && size == 0 {
             return;
@@ -523,13 +612,7 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: &FdtNode) -> Option<FdtNode<'a>
 pub fn get_interrupt(fdt: &Fdt, node: &FdtNode, idx: usize) -> Option<IrqCell> {
     let interrupts = node.property("interrupts")?;
     let parent_interrupt_cells = interrupt_parent(fdt, node)?.interrupt_cells()?;
-    let mut intr = interrupts
-        .value
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&f| u32::from_be_bytes(f))
-        .skip(parent_interrupt_cells * idx);
+    let mut intr = be_cells(interrupts.value).skip(parent_interrupt_cells * idx);
     match parent_interrupt_cells {
         1 => Some(IrqCell::L1(intr.next()?)),
         2 if let Ok([a, b]) = intr.next_chunk() => Some(IrqCell::L2(a, b)),
@@ -585,14 +668,86 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicit_cell_sizes, translate_mmio_address, visit_address_size_pairs,
-        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges,
+        be_cells, explicit_cell_sizes, translate_mmio_address, visit_address_size_pairs,
+        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges, FdtHeader,
+        MemoryReservation,
     };
     use ferric_devicetree::{CellSizes, Property as NodeProperty, Tree as Fdt};
+    use simple_endian::{BigEndian, FromSlice};
 
     static MMIO_DTB: &[u8] = include_bytes!("testdata/mmio.dtb");
     static INVALID_RESERVED_MEMORY_DTB: &[u8] =
         include_bytes!("testdata/invalid-reserved-memory.dtb");
+
+    // Literal big-endian FDT fixture:
+    //   header (40 bytes), memory reservation map at 40 (one entry + terminator),
+    //   structure block at 72 (272 bytes), strings block at 344 (111 bytes).
+    const FIXTURE_HEADER: &[u8] = &[
+        0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x01, 0xc7, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x01,
+        0x58, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x6f, 0x00, 0x00, 0x01, 0x10,
+    ];
+    const FIXTURE_RSVMAP: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    const FIXTURE_STRUCT: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x00, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x63, 0x6c, 0x6f, 0x63, 0x6b, 0x2d, 0x63, 0x6f, 0x6e, 0x74, 0x72, 0x6f, 0x6c,
+        0x6c, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04,
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x00, 0x1b, 0x01, 0x6e, 0x36, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x01, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x72, 0x75, 0x70, 0x74, 0x2d, 0x63, 0x6f,
+        0x6e, 0x74, 0x72, 0x6f, 0x6c, 0x6c, 0x65, 0x72, 0x40, 0x31, 0x30, 0x30, 0x30, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x53, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x73, 0x65, 0x72, 0x69, 0x61, 0x6c, 0x40,
+        0x32, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00,
+        0x00, 0x2b, 0x62, 0x61, 0x75, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        0x05, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x09,
+    ];
+    const FIXTURE_STRINGS: &[u8] = &[
+        0x6d, 0x6f, 0x64, 0x65, 0x6c, 0x00, 0x70, 0x68, 0x61, 0x6e, 0x64, 0x6c, 0x65, 0x00, 0x23,
+        0x63, 0x6c, 0x6f, 0x63, 0x6b, 0x2d, 0x63, 0x65, 0x6c, 0x6c, 0x73, 0x00, 0x63, 0x6c, 0x6f,
+        0x63, 0x6b, 0x2d, 0x66, 0x72, 0x65, 0x71, 0x75, 0x65, 0x6e, 0x63, 0x79, 0x00, 0x63, 0x6c,
+        0x6f, 0x63, 0x6b, 0x2d, 0x6e, 0x61, 0x6d, 0x65, 0x73, 0x00, 0x63, 0x6c, 0x6f, 0x63, 0x6b,
+        0x73, 0x00, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x72, 0x75, 0x70, 0x74, 0x2d, 0x63, 0x6f, 0x6e,
+        0x74, 0x72, 0x6f, 0x6c, 0x6c, 0x65, 0x72, 0x00, 0x23, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x72,
+        0x75, 0x70, 0x74, 0x2d, 0x63, 0x65, 0x6c, 0x6c, 0x73, 0x00, 0x69, 0x6e, 0x74, 0x65, 0x72,
+        0x72, 0x75, 0x70, 0x74, 0x73, 0x00,
+    ];
+    const FIXTURE_TOTAL_SIZE: usize = 455;
+    const FIXTURE_OFF_MEM_RSVMAP: usize = 40;
+    const FIXTURE_OFF_DT_STRUCT: usize = 72;
+    const FIXTURE_OFF_DT_STRINGS: usize = 344;
+
+    fn fixture() -> Vec<u8> {
+        let mut data = Vec::with_capacity(FIXTURE_TOTAL_SIZE);
+        data.extend_from_slice(FIXTURE_HEADER);
+        data.extend_from_slice(FIXTURE_RSVMAP);
+        data.extend_from_slice(FIXTURE_STRUCT);
+        data.extend_from_slice(FIXTURE_STRINGS);
+        data
+    }
+
+    fn encode_be<T>(value: T) -> Vec<u8>
+    where
+        T: simple_endian::SpecificEndian<T>,
+        BigEndian<T>: FromSlice,
+    {
+        let mut bytes = Vec::new();
+        BigEndian::from(value)
+            .write_to_extend(&mut bytes)
+            .expect("a big-endian integer fits its encoding");
+        bytes
+    }
 
     fn translated(path: &str) -> Option<usize> {
         let fdt = Fdt::new(MMIO_DTB).unwrap();
@@ -647,7 +802,7 @@ mod tests {
         for offset in [0, u32::MAX.wrapping_sub(7)] {
             let mut data = MMIO_DTB.to_vec();
             data[RESERVATION_MAP_OFFSET_FIELD..RESERVATION_MAP_OFFSET_FIELD + 4]
-                .copy_from_slice(&offset.to_be_bytes());
+                .copy_from_slice(&encode_be(offset));
             let fdt = Fdt::new(&data).unwrap();
             let mut ranges = Vec::new();
 
@@ -661,20 +816,12 @@ mod tests {
 
     #[test]
     fn rejects_an_unterminated_fdt_reservation_map() {
-        const STRUCTURE_BLOCK_OFFSET_FIELD: usize = 8;
         const RESERVATION_MAP_OFFSET_FIELD: usize = 16;
 
         let mut data = MMIO_DTB.to_vec();
-        let off_mem_rsvmap = u32::from_be_bytes(
-            data[RESERVATION_MAP_OFFSET_FIELD..RESERVATION_MAP_OFFSET_FIELD + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let off_dt_struct = u32::from_be_bytes(
-            data[STRUCTURE_BLOCK_OFFSET_FIELD..STRUCTURE_BLOCK_OFFSET_FIELD + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize;
+        let header = FdtHeader::read(&data).unwrap();
+        let off_mem_rsvmap = header.off_mem_rsvmap as usize;
+        let off_dt_struct = header.off_dt_struct as usize;
         // Keep the structure valid: move the map to its final 16-byte slot and
         // replace the terminator with the real entry, leaving no room for zero.
         let entry: [u8; 16] = data[off_mem_rsvmap..off_mem_rsvmap + 16]
@@ -683,7 +830,7 @@ mod tests {
         let truncated_map_offset = off_dt_struct - 16;
         data[truncated_map_offset..off_dt_struct].copy_from_slice(&entry);
         data[RESERVATION_MAP_OFFSET_FIELD..RESERVATION_MAP_OFFSET_FIELD + 4]
-            .copy_from_slice(&(truncated_map_offset as u32).to_be_bytes());
+            .copy_from_slice(&encode_be(truncated_map_offset as u32));
         let fdt = Fdt::new(&data).unwrap();
         let mut ranges = Vec::new();
 
@@ -754,15 +901,15 @@ mod tests {
         let size = 0x20_usize;
         let mut value = Vec::new();
         let cell_sizes = if usize::BITS == 64 {
-            value.extend_from_slice(&(address as u64).to_be_bytes());
-            value.extend_from_slice(&(size as u64).to_be_bytes());
+            value.extend_from_slice(&encode_be(address as u64));
+            value.extend_from_slice(&encode_be(size as u64));
             CellSizes {
                 address_cells: 2,
                 size_cells: 2,
             }
         } else {
-            value.extend_from_slice(&(address as u32).to_be_bytes());
-            value.extend_from_slice(&(size as u32).to_be_bytes());
+            value.extend_from_slice(&encode_be(address as u32));
+            value.extend_from_slice(&encode_be(size as u32));
             CellSizes {
                 address_cells: 1,
                 size_cells: 1,
@@ -797,5 +944,65 @@ mod tests {
         visit_fixed_reserved_memory_ranges(&fdt, |address, size| ranges.push((address, size)));
 
         assert_eq!(ranges, alloc::vec![(0x1000, 0x100)]);
+    }
+
+    #[test]
+    fn parses_literal_fdt_header_and_memory_reservation() {
+        let header = FdtHeader::read(FIXTURE_HEADER).unwrap();
+        assert_eq!(header.magic, 0xd00d_feed);
+        assert_eq!(header.totalsize as usize, FIXTURE_TOTAL_SIZE);
+        assert_eq!(header.off_dt_struct as usize, FIXTURE_OFF_DT_STRUCT);
+        assert_eq!(header.off_dt_strings as usize, FIXTURE_OFF_DT_STRINGS);
+        assert_eq!(header.off_mem_rsvmap as usize, FIXTURE_OFF_MEM_RSVMAP);
+        assert_eq!(header.version, 17);
+        assert_eq!(header.last_comp_version, 16);
+
+        assert_eq!(
+            MemoryReservation::read(&FIXTURE_RSVMAP[..16]),
+            Some(MemoryReservation {
+                address: 0x1000,
+                size: 0x100,
+            })
+        );
+
+        let data = fixture();
+        assert_eq!(data.len(), FIXTURE_TOTAL_SIZE);
+        let fdt = Fdt::new(&data).unwrap();
+        let mut ranges = Vec::new();
+        visit_fdt_memory_reservations(&fdt, &mut |address, size| {
+            ranges.push((address, size));
+        });
+        assert_eq!(ranges, alloc::vec![(0x1000, 0x100)]);
+    }
+
+    #[test]
+    fn parses_literal_fdt_node_properties_and_cells() {
+        let data = fixture();
+        let fdt = Fdt::new(&data).unwrap();
+        assert_eq!(
+            fdt.root().property("model").and_then(NodeProperty::as_str),
+            Some("fixture")
+        );
+
+        let serial = fdt.find_node("/serial@2000").unwrap();
+        assert_eq!(
+            serial
+                .property("clock-names")
+                .and_then(NodeProperty::as_str),
+            Some("baud")
+        );
+        let interrupts = serial.property("interrupts").unwrap();
+        assert_eq!(
+            be_cells(interrupts.value).collect::<Vec<_>>(),
+            alloc::vec![5, 0x2a]
+        );
+        assert_eq!(
+            be_cells(&[0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x2a, 0x12]).collect::<Vec<_>>(),
+            alloc::vec![5, 0x2a]
+        );
+        assert_eq!(
+            super::serial::named_clock_rate(&fdt, serial, "baud"),
+            Some(24_000_000)
+        );
     }
 }

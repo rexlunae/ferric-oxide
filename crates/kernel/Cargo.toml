@@ -38,8 +38,9 @@ ferric-vtd = { path = "../vtd" }
 hashbrown = { version = "0.14.3", default-features = false, features = ["ahash", "inline-more"] }
 redox_syscall = { path = "syscall" }
 rmm = { path = "rmm", default-features = false }
-# Little-endian ACPI SRAT records; no_std, slice API only.
-simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "byte_impls", "io-core"] }
+# Little-endian ACPI SRAT records and big-endian device-tree header and
+# memory-reservation records; no_std, slice API only.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 slab = { version = "0.4", default-features = false }
 smallvec = { version = "1.15.1", default-features = false }
 spin = { version = "0.9.8" }
