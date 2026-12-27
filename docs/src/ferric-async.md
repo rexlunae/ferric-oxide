@@ -7,7 +7,11 @@ real-time class ([#189], [#190]). This page records the architecture
 decisions, the reuse audit, the task state machine and the invariants that
 host tests must hold. The executor remains planned: no async executor is running
 in the kernel yet, and no async performance claim is made. The host-testable core
-([#180], `crates/exec-core`) implements the state machine beside this page.
+([#180], `crates/exec-core`) implements the state machine beside this page. The
+scheduler-side contract this runtime binds to — clocksource/clockevent/deadline-
+service/policy split, partitioned EDF/CBS reservations and topology/NUMA
+placement — is in [Tickless scheduler, real-time reservations and topology:
+design](./ferric-scheduler.md).
 
 Completing this migration is now the
 [next platform priority](./ferric-roadmap.md#completion-priority-and-order),
@@ -182,7 +186,8 @@ explicit owner even when a future is dropped.
 - New catalog option `kernel.async` (Cargo feature `kernel_async`),
   **default off**; without a `ferric.toml` the kernel behaves exactly as
   upstream. The pilot ring backend ([#183]) gets its own catalog option
-  defaulting to legacy.
+  defaulting to legacy. The scheduler-mode, RT and placement options are in
+  [Feature catalog and coexistence](./ferric-scheduler.md#feature-catalog-and-coexistence).
 - Backend choice is fixed at ring creation. Same-boot A/B of paired
   backends is not assumed safe; the benchmark matrix ([#185]) uses
   interleaved boots where pairing is unsafe, and marks psync/thread numbers
@@ -204,8 +209,11 @@ explicit owner even when a future is dropped.
   poll cannot delay an urgent future queued behind it.
 - The core accepts a stable executor home/placement descriptor from
   [#191]/[#192] without tying the state machine to Intel labels or firmware
-  parsing; an epoch/capacity hint does not authorize migrating a pinned or
-  non-`Send` future.
+  parsing; the host-tested `TopologySnapshot` model is prepared in PR [#475].
+  An epoch/capacity hint does not authorize migrating a pinned or non-`Send`
+  future. The full scheduler-side contract, including placement policy, is in
+  [Tickless scheduler, real-time reservations and topology:
+  design](./ferric-scheduler.md).
 
 ## Failure semantics
 
@@ -256,3 +264,4 @@ automatic page migration, cluster-wide placement, per-executor heartbeats.
 [#190]: https://github.com/rexlunae/ferric-oxide/issues/190
 [#191]: https://github.com/rexlunae/ferric-oxide/issues/191
 [#192]: https://github.com/rexlunae/ferric-oxide/issues/192
+[#475]: https://github.com/rexlunae/ferric-oxide/pull/475

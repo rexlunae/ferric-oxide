@@ -108,9 +108,11 @@ into a Perfetto timeline.
 ## Planned: tickless, asynchronous and real-time scheduling
 
 Issue [#177](https://github.com/rexlunae/ferric-oxide/issues/177) proposes the
-remaining migration. Measured accounting is active; the continuous-clock and
-one-shot hardware groundwork, ordered time-scheme queue and portable executor
-core also exist. Context waits and time-scheme/async timers still lack unified
+remaining migration; the scheduler and async runtime architecture is specified
+in [Tickless scheduler, real-time reservations and topology: design](./ferric-scheduler.md)
+and [Kernel async executor design](./ferric-async.md). Measured accounting is
+active; the continuous-clock and one-shot hardware groundwork, ordered
+time-scheme queue and portable executor core also exist. Context waits and time-scheme/async timers still lack unified
 rearming, and the executor is not bound to kernel workers. The remaining plan
 has these parts, each tracked in its own issue:
 
