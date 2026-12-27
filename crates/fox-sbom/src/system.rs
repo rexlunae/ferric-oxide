@@ -26,6 +26,7 @@ use cyclonedx_bom::models::property::{Properties, Property};
 use cyclonedx_bom::prelude::*;
 use fox_core::{Blake3Digest, FileRecord, KeyId, PackageName};
 
+use crate::wire::{FileMetadata, hash_length, hash_text};
 use crate::{SbomError, blake3_hashes, file_component, property, serial_number, tool_list};
 
 /// Domain separation for the system SBOM's serial number.
@@ -188,33 +189,32 @@ impl<'a> SystemSbom<'a> {
     fn identity(&self) -> Blake3Digest {
         let mut hasher = blake3::Hasher::new();
         hasher.update(SERIAL_CONTEXT);
-        let text = |hasher: &mut blake3::Hasher, part: &str| {
-            hasher.update(&(part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
-        };
-        text(&mut hasher, self.name);
-        hasher.update(&(self.packages.len() as u64).to_le_bytes());
+        hash_text(&mut hasher, self.name);
+        hash_length(&mut hasher, self.packages.len() as u64);
         for package in &self.packages {
-            text(&mut hasher, package.name.as_str());
-            text(&mut hasher, package.version);
-            text(&mut hasher, package.target.unwrap_or(""));
+            hash_text(&mut hasher, package.name.as_str());
+            hash_text(&mut hasher, package.version);
+            hash_text(&mut hasher, package.target.unwrap_or(""));
             hasher.update(&[u8::from(package.archive_blake3.is_some())]);
             if let Some(archive) = package.archive_blake3 {
                 hasher.update(archive.as_bytes());
             }
             hasher.update(package.entries_blake3.as_bytes());
             hasher.update(package.signer.as_bytes());
-            text(&mut hasher, package.signer_label);
-            hasher.update(&(package.depends.len() as u64).to_le_bytes());
+            hash_text(&mut hasher, package.signer_label);
+            hash_length(&mut hasher, package.depends.len() as u64);
             for depend in package.depends {
-                text(&mut hasher, depend.as_str());
+                hash_text(&mut hasher, depend.as_str());
             }
-            hasher.update(&(package.files.len() as u64).to_le_bytes());
+            hash_length(&mut hasher, package.files.len() as u64);
             for file in package.files {
-                text(&mut hasher, &file.path);
+                hash_text(&mut hasher, &file.path);
                 hasher.update(&[u8::from(file.kind == fox_core::FileKind::Symlink)]);
-                hasher.update(&file.mode.to_le_bytes());
-                hasher.update(&file.size.to_le_bytes());
+                let metadata = FileMetadata {
+                    mode: file.mode,
+                    size: file.size,
+                };
+                hasher.update(&metadata.bytes());
                 hasher.update(file.blake3.as_bytes());
             }
         }

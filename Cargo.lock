@@ -1849,6 +1849,7 @@ dependencies = [
  "cyclonedx-bom",
  "fox-core",
  "serde_json",
+ "simple_endian",
  "thiserror 2.0.17",
 ]
 

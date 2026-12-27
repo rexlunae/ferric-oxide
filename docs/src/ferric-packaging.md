@@ -406,6 +406,15 @@ hash, toolchain and profile. It has no timestamp, and its serial number is
 derived from the build identity, so it is reproducible. It cannot cite the
 hash of the archive it is packed into; the attestation binds the two.
 
+The serial number is a version 8 UUID taken from BLAKE3 over a canonical
+identity byte stream: the build SBOM's package name, version, target, CPU
+level, toolchain and profile as little-endian length-prefixed strings followed
+by the source-tree and feature-set hashes; a system SBOM's name, package
+metadata, signer labels, dependencies and files. Fixed-width values in that
+stream (length and count prefixes, and a file's mode and size) are little-endian
+`simple_endian` `#[derive(Endianize)]` wire records in
+`crates/fox-sbom/src/wire.rs`, pinned by literal-byte fixtures.
+
 ### Attestations
 
 A `fox-attestation/1` file (`fox_core::attestation`) records:

@@ -12,6 +12,7 @@ use cyclonedx_bom::models::property::{Properties, Property};
 use cyclonedx_bom::prelude::*;
 use fox_core::{Blake3Digest, CpuLevel, FileRecord, Manifest, Profile};
 
+use crate::wire::hash_text;
 use crate::{
     SbomError, file_component, package_component, package_ref, property, serial_number, tool_list,
     vcs_reference,
@@ -224,8 +225,7 @@ impl<'a> BuildSbom<'a> {
             info.toolchain_id,
             info.profile.as_str(),
         ] {
-            hasher.update(&(part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
+            hash_text(&mut hasher, part);
         }
         hasher.update(info.tree_blake3.as_bytes());
         hasher.update(info.feature_set_hash.as_bytes());
