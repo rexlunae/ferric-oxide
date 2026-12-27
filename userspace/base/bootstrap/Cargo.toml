@@ -21,6 +21,15 @@ redox-scheme = { version = "0.11.2", default-features = false }
 redox-path = "0.4.0"
 slab = { version = "0.4.9", default-features = false }
 arrayvec = { version = "0.7.6", default-features = false }
+# Ferric Oxide: bootstrap is excluded from the userspace/base workspace (it has its own
+# profile configuration), so it mirrors the workspace simple_endian version and features
+# instead of inheriting them.
+simple_endian = { version = "0.4.11", default-features = false, features = [
+    "derive",
+    "integer_impls",
+    "little_endian",
+    "byte_impls",
+] }
 # Ferric Oxide: the size of the boot environment bootstrap reads (ferric_abi::boot_env).
 ferric-abi = { path = "../../../crates/abi" }
 # Ferric Oxide: the kernel iommu scheme's number and name.

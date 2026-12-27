@@ -3,7 +3,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::fmt::Debug;
 use core::mem;
 
 use hashbrown::HashMap;
@@ -15,6 +14,7 @@ use redox_scheme::scheme::{SchemeState, SchemeSync};
 use redox_scheme::{
     CallerCtx, OpenResult, RequestKind, Response, SendFdRequest, SignalBehavior, Socket,
 };
+use simple_endian::LittleEndian;
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::error::*;
 use syscall::schemev2::NewFdFlags;
@@ -30,7 +30,7 @@ impl Namespace {
         let mut schemes = HashMap::new();
         let mut cursor = 0;
         while cursor < buf.len() {
-            let len = read_num::<usize>(&buf[cursor..])?;
+            let len = read_le_usize(&buf[cursor..])?;
             cursor += mem::size_of::<usize>();
             let name = String::from_utf8(Vec::from(&buf[cursor..cursor + len]))
                 .map_err(|_| Error::new(EINVAL))?;
@@ -337,7 +337,7 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
             Error::new(ENOENT)
         })?;
 
-        let raw_kind = read_num::<usize>(buf)?;
+        let raw_kind = read_le_usize(buf)?;
         let Some(kind) = NsDup::try_from_raw(raw_kind) else {
             error!("Unknown dup kind: {}", raw_kind);
             return Err(Error::new(EINVAL));
@@ -350,7 +350,7 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
             }
             NsDup::ShrinkPermissions => self.shrink_permissions(
                 ns_access.clone(),
-                NsPermissions::from_bits_truncate(read_num::<usize>(payload)?),
+                NsPermissions::from_bits_truncate(read_le_usize(payload)?),
             )?,
             NsDup::IssueRegister => {
                 let name = core::str::from_utf8(payload).map_err(|_| Error::new(EINVAL))?;
@@ -505,40 +505,23 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
     }
 }
 
-trait NumFromBytes: Sized + Debug {
-    fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self, Error>;
-}
-
-macro_rules! num_from_bytes_impl {
-    ($($t:ty),*) => {
-        $(
-            impl NumFromBytes for $t {
-                fn from_le_bytes_slice(buffer: &[u8]) -> Result<Self, Error> {
-                    let size = mem::size_of::<Self>();
-                    let buffer_slice = buffer.get(..size).and_then(|s| s.try_into().ok());
-
-                    if let Some(slice) = buffer_slice {
-                        Ok(Self::from_le_bytes(slice))
-                    } else {
-                        error!(
-                            "read_num: buffer is too short to read num of size {} (buffer len: {})",
-                            size, buffer.len()
-                        );
-                        Err(Error::new(EINVAL))
-                    }
-                }
-            }
-        )*
+/// Reads one little-endian native-width word from the start of `buffer`.
+///
+/// The namespace scheme's payloads encode lengths, dup kinds and permission bits as
+/// `usize` words in little-endian wire order. `from_ne_bytes` only loads the raw bytes
+/// into the wrapper's storage; [`LittleEndian`] decides their byte order, so the result
+/// is the little-endian word on every target.
+fn read_le_usize(buffer: &[u8]) -> Result<usize, Error> {
+    let size = mem::size_of::<usize>();
+    let Some(bytes) = buffer.get(..size).and_then(|slice| slice.try_into().ok()) else {
+        error!(
+            "read_le_usize: buffer is too short to read num of size {} (buffer len: {})",
+            size,
+            buffer.len()
+        );
+        return Err(Error::new(EINVAL));
     };
-}
-
-num_from_bytes_impl!(usize);
-
-fn read_num<T>(buffer: &[u8]) -> Result<T, Error>
-where
-    T: NumFromBytes,
-{
-    T::from_le_bytes_slice(buffer)
+    Ok(LittleEndian::<usize>::from_bits(usize::from_ne_bytes(bytes)).to_native())
 }
 
 pub fn run(
@@ -601,4 +584,129 @@ pub fn run(
     }
 
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Literal little-endian fixtures for the namespace scheme's `usize` words, which
+    /// carry a length, a [`NsDup`] kind or [`NsPermissions`] bits.
+    #[test]
+    fn fork_length_word_has_literal_little_endian_bytes() {
+        let fixture = [0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            read_le_usize(&fixture).map_err(|err| err.errno),
+            Ok(0x1234_5678)
+        );
+        assert_eq!(read_le_usize(&[0; 8]).map_err(|err| err.errno), Ok(0));
+        assert_eq!(
+            read_le_usize(&[0x05, 0, 0, 0, 0, 0, 0, 0]).map_err(|err| err.errno),
+            Ok(5)
+        );
+        assert_eq!(
+            read_le_usize(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+                .map_err(|err| err.errno),
+            Ok(usize::MAX)
+        );
+        assert_eq!(
+            read_le_usize(&fixture[..mem::size_of::<usize>() - 1]).map_err(|err| err.errno),
+            Err(EINVAL)
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn fork_length_word_uses_all_eight_little_endian_bytes() {
+        let fixture = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        assert_eq!(
+            read_le_usize(&fixture).map_err(|err| err.errno),
+            Ok(0x0102_0304_0506_0708)
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn fork_payload_reads_length_then_name_bytes() {
+        let fixture = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'f', b'o', b'o',
+        ];
+        let len = read_le_usize(&fixture).map_err(|err| err.errno).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(
+            &fixture[mem::size_of::<usize>()..mem::size_of::<usize>() + len],
+            b"foo"
+        );
+    }
+
+    #[test]
+    fn dup_kind_word_has_literal_little_endian_bytes() {
+        let fork_ns = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let shrink_permissions = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let issue_register = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let unknown = [0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+        assert_eq!(
+            read_le_usize(&fork_ns).ok().and_then(NsDup::try_from_raw),
+            Some(NsDup::ForkNs)
+        );
+        assert_eq!(
+            read_le_usize(&shrink_permissions)
+                .ok()
+                .and_then(NsDup::try_from_raw),
+            Some(NsDup::ShrinkPermissions)
+        );
+        assert_eq!(
+            read_le_usize(&issue_register)
+                .ok()
+                .and_then(NsDup::try_from_raw),
+            Some(NsDup::IssueRegister)
+        );
+        assert_eq!(
+            read_le_usize(&unknown).ok().and_then(NsDup::try_from_raw),
+            None
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn dup_payload_slices_after_the_literal_kind_word() {
+        let fixture = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let kind = NsDup::try_from_raw(read_le_usize(&fixture).map_err(|err| err.errno).unwrap());
+        assert_eq!(kind, Some(NsDup::ShrinkPermissions));
+        let payload = &fixture[mem::size_of::<NsDup>()..];
+        let permissions = NsPermissions::from_bits_truncate(
+            read_le_usize(payload).map_err(|err| err.errno).unwrap(),
+        );
+        assert_eq!(permissions, NsPermissions::LIST | NsPermissions::INSERT);
+    }
+
+    #[test]
+    fn shrink_permissions_word_has_literal_little_endian_bytes() {
+        let list_insert = [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let scheme_create = [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let all = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+        assert_eq!(
+            read_le_usize(&list_insert)
+                .ok()
+                .map(NsPermissions::from_bits_truncate),
+            Some(NsPermissions::LIST | NsPermissions::INSERT)
+        );
+        assert_eq!(
+            read_le_usize(&scheme_create)
+                .ok()
+                .map(NsPermissions::from_bits_truncate),
+            Some(NsPermissions::SCHEME_CREATE)
+        );
+        assert_eq!(
+            read_le_usize(&all)
+                .ok()
+                .map(NsPermissions::from_bits_truncate),
+            Some(NsPermissions::all())
+        );
+    }
 }
