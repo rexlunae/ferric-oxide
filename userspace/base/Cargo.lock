@@ -3181,6 +3181,7 @@ dependencies = [
  "scheme-utils",
  "serde",
  "serde_json",
+ "simple_endian",
  "smallvec 1.16.0",
  "thiserror 2.0.20",
  "toml",

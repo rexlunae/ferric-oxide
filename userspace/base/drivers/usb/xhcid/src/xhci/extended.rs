@@ -1,8 +1,14 @@
+//! xHCI extended capability records and their accessors.
+//!
+//! The Supported Protocol capability (xHCI 1.2, section 7.2.1) holds its name string in a
+//! little-endian dword, so the wire bytes come out in reading order.
+
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::{fmt, mem, ptr, slice};
 
 use common::io::{Io, Mmio};
+use simple_endian::{Endianize, FromSlice, LittleEndian};
 
 pub struct ExtendedCapabilitiesIter {
     base: *const u8,
@@ -222,6 +228,76 @@ pub const SUPP_PROTO_CAP_PSIC_SHIFT: u8 = 28;
 pub const SUPP_PROTO_CAP_PORT_SLOT_TYPE_MASK: u32 = 0x0000_001F;
 pub const SUPP_PROTO_CAP_PORT_SLOT_TYPE_SHIFT: u8 = 0;
 
+/// The little-endian Name String dword of a Supported Protocol capability (xHCI 1.2, 7.2.1).
+///
+/// The capability's four ASCII name octets are stored in little-endian byte order, so the
+/// dword's wire bytes read as the string in order.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct ProtocolNameString {
+    name: u32,
+}
+
+const _: () = {
+    assert!(mem::size_of::<ProtocolNameStringWire>() == 4);
+    assert!(mem::offset_of!(ProtocolNameStringWire, name) == 0);
+    assert!(mem::offset_of!(SupportedProtoCap, b) == 4);
+};
+
+impl ProtocolNameString {
+    /// Decodes the name string from the capability's raw register value.
+    fn from_register(value: u32) -> Self {
+        Self::from(ProtocolNameStringWire {
+            name: LittleEndian::from(value),
+        })
+    }
+
+    /// The four octets in string order.
+    fn octets(self) -> [u8; 4] {
+        let wire = ProtocolNameStringWire::from(self);
+        let mut out = [0; 4];
+        let mut sink = SliceSink {
+            bytes: &mut out,
+            written: 0,
+        };
+        wire.name
+            .write_to_extend(&mut sink)
+            .expect("a u32 field writes its fixed width");
+        assert_eq!(sink.written, mem::size_of::<u32>());
+        out
+    }
+
+    /// Reads the name string from its four little-endian wire bytes.
+    #[cfg(test)]
+    fn read(bytes: &[u8; 4]) -> Self {
+        Self::from(ProtocolNameStringWire {
+            name: read_field(bytes, mem::offset_of!(ProtocolNameStringWire, name)),
+        })
+    }
+}
+
+/// Reads one endian-wrapped field from its offset in a fixed record.
+#[cfg(test)]
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Collects a field's little-endian bytes into a fixed record.
+struct SliceSink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for SliceSink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
 impl SupportedProtoCap {
     pub unsafe fn protocol_speeds(&self) -> &[ProtocolSpeed] {
         slice::from_raw_parts(
@@ -243,8 +319,7 @@ impl SupportedProtoCap {
         ((self.a.read() & SUPP_PROTO_CAP_REV_MAJ_MASK) >> SUPP_PROTO_CAP_REV_MAJ_SHIFT) as u8
     }
     pub fn name_string(&self) -> [u8; 4] {
-        // TODO: Little endian, right?
-        u32::to_le_bytes(self.b.read())
+        ProtocolNameString::from_register(self.b.read()).octets()
     }
     pub fn compat_port_offset(&self) -> u8 {
         ((self.c.read() & SUPP_PROTO_CAP_COMPAT_PORT_OFF_MASK)
@@ -284,5 +359,27 @@ impl fmt::Debug for SupportedProtoCap {
                 &self.protocol_speeds().to_owned()
             })
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_name_string_has_literal_little_endian_bytes() {
+        assert_eq!(mem::size_of::<ProtocolNameStringWire>(), 4);
+        assert_eq!(mem::offset_of!(ProtocolNameStringWire, name), 0);
+        assert_eq!(mem::offset_of!(SupportedProtoCap, b), 4);
+
+        // "xHCI" stored little-endian in the capability's Name String dword.
+        let fixture = [0x78, 0x48, 0x43, 0x49];
+        let record = ProtocolNameString::read(&fixture);
+        assert_eq!(record, ProtocolNameString { name: 0x4943_4878 });
+        assert_eq!(record.octets(), fixture);
+        assert_eq!(
+            ProtocolNameString::from_register(0x4943_4878).octets(),
+            fixture
+        );
     }
 }

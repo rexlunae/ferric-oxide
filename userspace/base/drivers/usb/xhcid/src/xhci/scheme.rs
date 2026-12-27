@@ -18,6 +18,7 @@
 //! port<n>/endpoints/<n>/data
 use std::convert::TryFrom;
 use std::io::prelude::*;
+use std::mem::{offset_of, size_of};
 use std::ops::{Add, Deref, Div, Rem};
 use std::sync::{atomic, LazyLock};
 use std::{cmp, fmt, io, str};
@@ -30,6 +31,7 @@ use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
 use regex::Regex;
 use scheme_utils::FpathWriter;
+use simple_endian::{Endianize, FromSlice};
 use smallvec::SmallVec;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
@@ -549,6 +551,37 @@ impl AnyDescriptor {
             len.into(),
         ))
     }
+}
+
+/// The little-endian Immediate Data field of a Normal TRB (xHCI 1.2, section 6.4.1.1).
+///
+/// When a transfer sets the Immediate Data flag, the 64-bit parameter field carries up to
+/// eight bytes inline, zero-padded, instead of a buffer address. Its wire bytes are the data
+/// in memory order, little-endian.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct ImmediateData {
+    data: u64,
+}
+
+const _: () = {
+    assert!(size_of::<ImmediateDataWire>() == 8);
+    assert!(offset_of!(ImmediateDataWire, data) == 0);
+};
+
+impl ImmediateData {
+    /// Reads the field from its eight little-endian wire bytes.
+    fn read(bytes: &[u8; 8]) -> Self {
+        Self::from(ImmediateDataWire {
+            data: read_field(bytes, offset_of!(ImmediateDataWire, data)),
+        })
+    }
+}
+
+/// Reads one endian-wrapped field from its offset in a fixed record.
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
 }
 
 impl<const N: usize> Xhci<N> {
@@ -1348,7 +1381,7 @@ impl<const N: usize> Xhci<N> {
                     .map(|sbuf| {
                         let mut bytes = [0u8; 8];
                         bytes[..sbuf.len()].copy_from_slice(&sbuf);
-                        (u64::from_le_bytes(bytes), true)
+                        (ImmediateData::read(&bytes).data, true)
                     })
                     .unwrap_or((0, false))
             } else {
@@ -2873,5 +2906,33 @@ where
         a / b + T::from(1u8)
     } else {
         a / b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use simple_endian::LittleEndian;
+
+    use super::*;
+
+    #[test]
+    fn immediate_data_record_has_literal_little_endian_bytes() {
+        assert_eq!(size_of::<ImmediateDataWire>(), 8);
+        assert_eq!(offset_of!(ImmediateDataWire, data), 0);
+
+        let fixture = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        let record = ImmediateData::read(&fixture);
+        assert_eq!(
+            record,
+            ImmediateData {
+                data: 0x0102_0304_0506_0708
+            }
+        );
+
+        let mut encoded = Vec::new();
+        LittleEndian::<u64>::from(record.data)
+            .write_to_extend(&mut encoded)
+            .expect("a u64 field writes its fixed width");
+        assert_eq!(encoded, fixture);
     }
 }
