@@ -14,8 +14,9 @@
 //! | 5 | SoC Integrated Address Translation Cache (SATC) | 8.8 |
 //! | 6 | SoC Integrated Device Property Reporting (SIDP) | 8.9 |
 //!
-//! DRHD, RMRR, ATSR and SATC end in a list of device scopes (section 8.3.1), each naming a PCI
-//! endpoint, a bridge and everything below it, an I/O APIC, an HPET or an ACPI namespace device.
+//! DRHD, RMRR, ATSR, SATC and SIDP end in a list of device scopes (section 8.3.1), each naming a
+//! PCI endpoint, a bridge and everything below it, an I/O APIC, an HPET or an ACPI namespace
+//! device. In SIDP, each scope's flags report the device's properties (section 8.9).
 //!
 //! [`Dmar::parse`] checks the header and checksum; [`Dmar::structures`] walks the list without
 //! copying, checking each length before using it. Unknown structure types are returned as
@@ -437,8 +438,8 @@ pub enum Structure<'a> {
     Andd(Andd<'a>),
     /// SoC-integrated devices with an address translation cache.
     Satc(Satc<'a>),
-    /// SoC-integrated device properties.
-    Sidp(Sidp),
+    /// SoC-integrated device properties, with per-device flags on each scope.
+    Sidp(Sidp<'a>),
     /// A structure type this crate does not know.
     Unknown {
         /// Its type field.
@@ -530,6 +531,7 @@ impl<'a> Structure<'a> {
                 }
                 Self::Sidp(Sidp {
                     segment: header.segment,
+                    scopes: DeviceScopes::new(body.get(SIDP_HEADER_LEN..)?),
                 })
             }
             _ => Self::Unknown { kind, bytes: body },
@@ -698,11 +700,32 @@ pub struct Satc<'a> {
     pub scopes: DeviceScopes<'a>,
 }
 
-/// SoC Integrated Device Property Reporting structure (section 8.9).
+/// SoC Integrated Device Property Reporting structure (section 8.9): SoC-integrated devices
+/// with properties that restrict how system software configures remapping, such as a device
+/// that requires its address translation cache to be enabled.
+///
+/// Each device scope in [`Sidp::scopes`] carries the property flags from section 8.3.1 in
+/// [`DeviceScope::flags`]. The flags are defined for type 1 (PCI endpoint) and type 5 (ACPI
+/// namespace device) scopes in an SIDP structure:
+///
+/// - Bit 0, `REQ_WO_PASID_NESTED_NOTALLOWED`: requests without a PASID should not use nested
+///   translation (`PGTT = 011b`) for `RID_PASID`.
+/// - Bit 1, `REQ_WO_PASID_PWSNP_NOTALLOWED`: requests without a PASID must not set `PWSNP` in
+///   the `RID_PASID` PASID-table entry.
+/// - Bit 2, `REQ_WO_PASID_PGSNP_NOTALLOWED`: requests without a PASID must not set `PGSNP` in
+///   the `RID_PASID` PASID-table entry or `SNP` in leaf second-stage entries.
+/// - Bit 3, `ATC_HARDENED`: the device's ATC is validated as section 4.4 requires; enabling
+///   ATC is recommended.
+/// - Bit 4, `ATC_REQUIRED`: the device needs its ATC enabled through the ATS capability to
+///   operate.
+///
+/// Bits 5-7 and the flags of device scopes outside SIDP are reserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sidp {
+pub struct Sidp<'a> {
     /// PCI segment the properties apply to.
     pub segment: u16,
+    /// The devices with properties; each scope's flags are in [`DeviceScope::flags`].
+    pub scopes: DeviceScopes<'a>,
 }
 
 /// The kind of device a [`DeviceScope`] names (section 8.3.1).
@@ -811,8 +834,9 @@ impl<'a> Iterator for DeviceScopeIter<'a> {
 pub struct DeviceScope<'a> {
     /// What the scope names.
     pub kind: ScopeKind,
-    /// Flags (revision 4: bit 0 marks a device that requires the ATS capability). Zero in
-    /// older tables.
+    /// Property flags (section 8.3.1). Defined for type 1 (PCI endpoint) and type 5 (ACPI
+    /// namespace device) scopes in an [`Sidp`] structure; see [`Sidp`] for the bit meanings.
+    /// Reserved (zero) for scopes in other structures.
     pub flags: u8,
     /// APIC ID, HPET number or ACPI device number, depending on [`DeviceScope::kind`].
     pub enumeration_id: u8,
@@ -1264,8 +1288,60 @@ mod tests {
         };
         assert_eq!(andd.device_number, 7);
         assert!(andd.name.starts_with(b"\\_SB.PCI0.I2C0"));
-        assert_eq!(s[7], Structure::Sidp(Sidp { segment: 2 }));
+        let Structure::Sidp(sidp) = s[7] else {
+            panic!()
+        };
+        assert_eq!(sidp.segment, 2);
+        assert_eq!(sidp.scopes.iter().count(), 0);
         assert!(matches!(s[8], Structure::Unknown { kind: 0x7f, bytes } if bytes.len() == 8));
+    }
+
+    #[test]
+    fn sidp_record_exposes_device_scopes_and_property_flags() {
+        // A complete 72-byte DMAR table with one type-6 SIDP structure (section 8.9)
+        // carrying a PCI endpoint with ATC_REQUIRED and an ACPI namespace device with
+        // ATC_HARDENED (section 8.3.1).
+        let bytes: &[u8] = &[
+            b'D', b'M', b'A', b'R', // signature
+            0x48, 0x00, 0x00, 0x00, // table length, 72 bytes
+            0x01, 0xac, // revision, checksum
+            b'F', b'E', b'R', b'R', b'I', b'C', // OEM ID
+            b'T', b'E', b'S', b'T', b'D', b'M', b'A', b'R', // OEM table ID
+            0x01, 0x00, 0x00, 0x00, // OEM revision
+            b'F', b'E', b'R', b'C', // creator ID
+            0x01, 0x00, 0x00, 0x00, // creator revision
+            0x2d, 0x00, // host address width (46 bits), flags
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved
+            // SIDP structure: type 6, length 24 (8-byte header + two 8-byte scopes).
+            0x06, 0x00, 0x18, 0x00, // type, length
+            0x00, 0x00, // reserved
+            0x02, 0x00, // PCI segment 2
+            // Scope 1: PCI endpoint, length 8, flags 0x10 (ATC_REQUIRED), reserved 0,
+            // enumeration ID 0, bus 0, path 02:00.0.
+            0x01, 0x08, 0x10, 0x00, 0x00, 0x00, 0x02, 0x00, // scope 1
+            // Scope 2: ACPI namespace device, length 8, flags 0x08 (ATC_HARDENED),
+            // reserved 0, enumeration ID 7, bus 3, path 1f.0.
+            0x05, 0x08, 0x08, 0x00, 0x07, 0x03, 0x1f, 0x00, // scope 2
+        ];
+        let dmar = Dmar::parse(bytes).unwrap();
+        let mut structures = dmar.structures();
+        let Some(Ok(Structure::Sidp(sidp))) = structures.next() else {
+            panic!()
+        };
+        assert!(structures.next().is_none());
+        assert_eq!(sidp.segment, 2);
+        let scopes: Vec<_> = sidp.scopes.iter().map(Result::unwrap).collect();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].kind, ScopeKind::PciEndpoint);
+        assert_eq!(scopes[0].flags, 0x10);
+        assert_eq!(scopes[0].enumeration_id, 0);
+        assert_eq!(scopes[0].start_bus, 0);
+        assert_eq!(scopes[0].direct_bdf(), Some(Bdf::new(0, 2, 0)));
+        assert_eq!(scopes[1].kind, ScopeKind::AcpiNamespaceDevice);
+        assert_eq!(scopes[1].flags, 0x08);
+        assert_eq!(scopes[1].enumeration_id, 7);
+        assert_eq!(scopes[1].start_bus, 3);
+        assert_eq!(scopes[1].direct_bdf(), Some(Bdf::new(3, 0x1f, 0)));
     }
 
     #[test]
