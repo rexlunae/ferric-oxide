@@ -2053,6 +2053,7 @@ dependencies = [
  "redox_syscall 0.9.4",
  "scheme-utils",
  "sha2",
+ "simple_endian",
 ]
 
 [[package]]
