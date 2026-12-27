@@ -1,6 +1,5 @@
 #![feature(once_cell_try)]
 
-use std::convert::TryFrom;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -9,6 +8,7 @@ use event::{EventFlags, RawEventQueue};
 use redox_scheme::Socket;
 use redox_scheme::scheme::register_sync_scheme;
 use scheme_utils::Blocking;
+use simple_endian::{Endianize, FromSlice};
 
 mod acpi;
 mod aml_physmem;
@@ -19,6 +19,74 @@ mod scheme;
 
 use libredox::Fd;
 use syscall::flag::{AcpiVerb, CallFlags};
+
+/// One RSDT entry: the little-endian physical address of an SDT.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct RsdtEntry {
+    address: u32,
+}
+
+const _: () = {
+    assert!(size_of::<RsdtEntryWire>() == 4);
+    assert!(std::mem::offset_of!(RsdtEntryWire, address) == 0);
+};
+
+impl RsdtEntry {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let wire = RsdtEntryWire {
+            address: read_field(bytes, std::mem::offset_of!(RsdtEntryWire, address)),
+        };
+        Self::from(wire)
+    }
+}
+
+/// One XSDT entry: the little-endian physical address of an SDT.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct XsdtEntry {
+    address: u64,
+}
+
+const _: () = {
+    assert!(size_of::<XsdtEntryWire>() == 8);
+    assert!(std::mem::offset_of!(XsdtEntryWire, address) == 0);
+};
+
+impl XsdtEntry {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let wire = XsdtEntryWire {
+            address: read_field(bytes, std::mem::offset_of!(XsdtEntryWire, address)),
+        };
+        Self::from(wire)
+    }
+}
+
+/// Reads one endian-wrapped field at `offset` in `bytes`.
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(
+        bytes
+            .get(offset..)
+            .expect("a wire field starts inside its fixed-size record"),
+    )
+    .expect("a wire field fits its fixed-size record")
+}
+
+/// Decodes RSDT entries as physical addresses.
+fn rsdt_addresses(data: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    data.chunks(size_of::<RsdtEntryWire>())
+        .map(RsdtEntry::from_bytes)
+        .map(|entry| u64::from(entry.address))
+}
+
+/// Decodes XSDT entries as physical addresses.
+fn xsdt_addresses(data: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    data.chunks(size_of::<XsdtEntryWire>())
+        .map(XsdtEntry::from_bytes)
+        .map(|entry| entry.address)
+}
 
 fn daemon(daemon: daemon::Daemon) -> ! {
     common::setup_logging(
@@ -58,22 +126,12 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 
     let physaddrs_iter = match &sdt.signature {
         b"RSDT" => {
-            thirty_two_bit = sdt
-                .data()
-                .chunks(size_of::<u32>())
-                // TODO: With const generics, the compiler has some way of doing this for static sizes.
-                .map(|chunk| <[u8; size_of::<u32>()]>::try_from(chunk).unwrap())
-                .map(|chunk| u32::from_le_bytes(chunk))
-                .map(u64::from);
+            thirty_two_bit = rsdt_addresses(sdt.data());
 
             &mut thirty_two_bit as &mut dyn Iterator<Item = u64>
         }
         b"XSDT" => {
-            sixty_four_bit = sdt
-                .data()
-                .chunks(size_of::<u64>())
-                .map(|chunk| <[u8; size_of::<u64>()]>::try_from(chunk).unwrap())
-                .map(|chunk| u64::from_le_bytes(chunk));
+            sixty_four_bit = xsdt_addresses(sdt.data());
 
             &mut sixty_four_bit as &mut dyn Iterator<Item = u64>
         }
@@ -166,4 +224,59 @@ fn daemon(daemon: daemon::Daemon) -> ! {
 fn main() {
     common::init();
     daemon::Daemon::new(daemon);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire_bytes<T: FromSlice>(value: T) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        value
+            .write_to_extend(&mut bytes)
+            .expect("a wire value fits its vector");
+        bytes
+    }
+
+    #[test]
+    fn rsdt_entries_decode_and_reencode_literal_bytes() {
+        let fixture = [
+            0x34, 0x12, 0x00, 0x00, // 0x0000_1234
+            0x00, 0x00, 0x80, 0x00, // 0x0080_0000
+        ];
+        assert_eq!(
+            rsdt_addresses(&fixture).collect::<Vec<_>>(),
+            [0x1234, 0x0080_0000]
+        );
+
+        let encoded: Vec<u8> = [0x1234_u32, 0x0080_0000]
+            .into_iter()
+            .flat_map(|address| {
+                let wire = RsdtEntryWire::from(RsdtEntry { address });
+                wire_bytes(wire.address)
+            })
+            .collect();
+        assert_eq!(encoded, fixture);
+    }
+
+    #[test]
+    fn xsdt_entries_decode_and_reencode_literal_bytes() {
+        let fixture = [
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 0x0000_0000_0000_1000
+            0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00, 0x00, 0x00, // 0x0000_0000_DEAD_BEEF
+        ];
+        assert_eq!(
+            xsdt_addresses(&fixture).collect::<Vec<_>>(),
+            [0x1000, 0xDEAD_BEEF]
+        );
+
+        let encoded: Vec<u8> = [0x1000_u64, 0xDEAD_BEEF]
+            .into_iter()
+            .flat_map(|address| {
+                let wire = XsdtEntryWire::from(XsdtEntry { address });
+                wire_bytes(wire.address)
+            })
+            .collect();
+        assert_eq!(encoded, fixture);
+    }
 }

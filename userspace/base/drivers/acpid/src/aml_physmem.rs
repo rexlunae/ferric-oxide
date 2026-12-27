@@ -9,6 +9,7 @@ use acpi::{Handle, PciAddress, PhysicalMapping};
 use common::io::{Io, Pio};
 use num_traits::PrimInt;
 use rustc_hash::FxHashMap;
+use simple_endian::{FromSlice, LittleEndian};
 use syscall::PAGE_SIZE;
 
 const PAGE_MASK: usize = !(PAGE_SIZE - 1);
@@ -206,6 +207,58 @@ impl AmlPhysMemHandler {
     }
 }
 
+/// Decodes a little-endian `u16` from PCI configuration-space bytes.
+fn decode_pci_u16(bytes: [u8; 2]) -> u16 {
+    LittleEndian::<u16>::read_from_slice(&bytes)
+        .expect("two bytes hold a little-endian u16")
+        .to_native()
+}
+
+/// Decodes a little-endian `u32` from PCI configuration-space bytes.
+fn decode_pci_u32(bytes: [u8; 4]) -> u32 {
+    LittleEndian::<u32>::read_from_slice(&bytes)
+        .expect("four bytes hold a little-endian u32")
+        .to_native()
+}
+
+/// Encodes a `u16` as little-endian PCI configuration-space bytes.
+fn encode_pci_u16(value: u16) -> [u8; 2] {
+    let mut bytes = [0; 2];
+    put_field(&mut bytes, LittleEndian::<u16>::from(value));
+    bytes
+}
+
+/// Encodes a `u32` as little-endian PCI configuration-space bytes.
+fn encode_pci_u32(value: u32) -> [u8; 4] {
+    let mut bytes = [0; 4];
+    put_field(&mut bytes, LittleEndian::<u32>::from(value));
+    bytes
+}
+
+/// Writes one endian-wrapped wire field into a fixed-size buffer.
+fn put_field<T: FromSlice>(bytes: &mut [u8], value: T) {
+    let mut sink = SliceSink { bytes, written: 0 };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a fixed-width wire value fits its buffer");
+    assert_eq!(sink.written, size_of::<T>());
+}
+
+/// Collects a wire field's bytes into a fixed-size buffer.
+struct SliceSink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for SliceSink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
 impl acpi::Handler for AmlPhysMemHandler {
     unsafe fn map_physical_region<T>(&self, phys: usize, size: usize) -> PhysicalMapping<Self, T> {
         unsafe {
@@ -379,21 +432,21 @@ impl acpi::Handler for AmlPhysMemHandler {
     fn read_pci_u16(&self, addr: PciAddress, off: u16) -> u16 {
         let mut value = [0u8; 2];
         self.read_pci(addr, off, &mut value);
-        u16::from_le_bytes(value)
+        decode_pci_u16(value)
     }
     fn read_pci_u32(&self, addr: PciAddress, off: u16) -> u32 {
         let mut value = [0u8; 4];
         self.read_pci(addr, off, &mut value);
-        u32::from_le_bytes(value)
+        decode_pci_u32(value)
     }
     fn write_pci_u8(&self, addr: PciAddress, off: u16, value: u8) {
         self.write_pci(addr, off, &[value]);
     }
     fn write_pci_u16(&self, addr: PciAddress, off: u16, value: u16) {
-        self.write_pci(addr, off, &value.to_le_bytes());
+        self.write_pci(addr, off, &encode_pci_u16(value));
     }
     fn write_pci_u32(&self, addr: PciAddress, off: u16, value: u32) {
-        self.write_pci(addr, off, &value.to_le_bytes());
+        self.write_pci(addr, off, &encode_pci_u32(value));
     }
 
     fn nanos_since_boot(&self) -> u64 {
@@ -425,5 +478,32 @@ impl acpi::Handler for AmlPhysMemHandler {
 
     fn release(&self, _mutex: Handle) {
         log::debug!("TODO: Handler::release");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pci_u16_decodes_and_encodes_little_endian_bytes() {
+        let fixture = [0x34, 0x12];
+        assert_eq!(decode_pci_u16(fixture), 0x1234);
+        assert_eq!(encode_pci_u16(0x1234), fixture);
+    }
+
+    #[test]
+    fn pci_u32_decodes_and_encodes_little_endian_bytes() {
+        let fixture = [0x78, 0x56, 0x34, 0x12];
+        assert_eq!(decode_pci_u32(fixture), 0x1234_5678);
+        assert_eq!(encode_pci_u32(0x1234_5678), fixture);
+    }
+
+    #[test]
+    fn pci_words_distinguish_byte_order() {
+        assert_eq!(decode_pci_u16([0x00, 0xFF]), 0xFF00);
+        assert_eq!(encode_pci_u16(0xFF00), [0x00, 0xFF]);
+        assert_eq!(decode_pci_u32([0xEF, 0xBE, 0xAD, 0xDE]), 0xDEAD_BEEF);
+        assert_eq!(encode_pci_u32(0xDEAD_BEEF), [0xEF, 0xBE, 0xAD, 0xDE]);
     }
 }

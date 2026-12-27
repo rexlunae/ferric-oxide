@@ -21,6 +21,7 @@ rustc-hash = "1.1.0"
 thiserror.workspace = true
 ron.workspace = true
 serde.workspace = true
+simple_endian.workspace = true
 
 amlserde = { path = "../amlserde" }
 common = { path = "../common" }
