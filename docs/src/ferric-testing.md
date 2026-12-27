@@ -267,9 +267,10 @@ destinations smaller than one record with `EINVAL`, and leave queued records
 untouched if either user-copy segment fails. Larger buffers receive only whole
 records. Record tests simulate copy failures; they do not execute the user-copy
 assembly or the scheduler's block/wake protocol. Full kernel host `cargo test`
-is separate and still has older scheduler fixtures that do not compile against
-the current `Context::new` interface. Use image tests for actual context switching
-and fault handling.
+(`cargo test --locked --manifest-path crates/kernel/Cargo.toml --bin kernel`)
+includes the scheduler's `context/switch.rs` work-stealing fixture, with host
+stubs for the frame allocator and hardware clock; use image tests for actual
+context switching and fault handling.
 
 ## Device-tree parser checks
 

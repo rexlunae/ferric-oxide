@@ -28,8 +28,15 @@ pub static START: Mutex<L1, u128> = Mutex::new(0);
 /// Kernel up time, measured in nanoseconds since `START_TIME`
 pub static OFFSET: RwLock<L1, u128> = RwLock::new(0);
 
+#[cfg(not(test))]
 pub fn monotonic(token: &mut CleanLockToken) -> u128 {
     crate::arch::time::monotonic_absolute(token)
+}
+
+/// Host tests have no hardware clock; keep scheduling timestamps deterministic.
+#[cfg(test)]
+pub fn monotonic(_token: &mut CleanLockToken) -> u128 {
+    0
 }
 
 pub fn realtime(token: &mut CleanLockToken) -> u128 {
