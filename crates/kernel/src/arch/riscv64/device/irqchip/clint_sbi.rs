@@ -1,4 +1,5 @@
 use crate::{
+    common::endian::read_be_u32,
     context,
     context::timeout,
     dtb::irqchip::{register_irq, InterruptHandler, IrqCell, IRQ_CHIP},
@@ -75,7 +76,7 @@ impl Clint {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|&x| u32::from_be_bytes(x));
+            .map(|&x| read_be_u32(x));
         let mut hart_id = 0;
         while let Ok([phandle1, irq0, phandle2, irq1]) = interrupts.next_chunk::<4>() {
             assert_eq!(

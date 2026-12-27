@@ -9,7 +9,7 @@ use core::arch::x86::__cpuid;
 use rmm::Arch;
 use spin::Once;
 
-use crate::{memory::allocate_frame, percpu::PercpuBlock};
+use crate::{common::endian::write_le_u32, memory::allocate_frame, percpu::PercpuBlock};
 
 pub struct KvmSupport {
     max_leaf: u32,
@@ -114,7 +114,7 @@ pub fn get_kvm_support() -> &'static Option<KvmSupport> {
 
     KVM_SUPPORT.call_once(|| {
         let res = __cpuid(0x4000_0000);
-        if [res.ebx, res.ecx, res.edx].map(u32::to_le_bytes) != [*b"KVMK", *b"VMKV", *b"M\0\0\0"] {
+        if [res.ebx, res.ecx, res.edx].map(write_le_u32) != [*b"KVMK", *b"VMKV", *b"M\0\0\0"] {
             return None;
         }
         let max_leaf = res.eax;

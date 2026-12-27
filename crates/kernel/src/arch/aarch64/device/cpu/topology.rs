@@ -4,7 +4,10 @@ use core::fmt;
 use ferric_devicetree::{Node as FdtNode, Tree as Fdt};
 use spin::Once;
 
-use crate::cpu_set::MAX_CPU_COUNT;
+use crate::{
+    common::endian::{read_be_u32, read_be_u64},
+    cpu_set::MAX_CPU_COUNT,
+};
 
 use super::registers::control_regs;
 
@@ -117,13 +120,13 @@ impl fmt::Display for TopologyError<'_> {
 
 fn property_u32(node: FdtNode<'_>, name: &str) -> Option<u32> {
     let bytes: [u8; 4] = node.property(name)?.value.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
+    Some(read_be_u32(bytes))
 }
 
 fn parse_mpidr(reg: &[u8], address_cells: usize) -> Option<u64> {
     match address_cells {
-        1 => Some(u32::from_be_bytes(reg.try_into().ok()?) as u64),
-        2 => Some(u64::from_be_bytes(reg.try_into().ok()?)),
+        1 => Some(u64::from(read_be_u32(reg.try_into().ok()?))),
+        2 => Some(read_be_u64(reg.try_into().ok()?)),
         _ => None,
     }
 }

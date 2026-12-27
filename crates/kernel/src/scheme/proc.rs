@@ -1,4 +1,5 @@
 use crate::{
+    common::endian::write_le_u64,
     context::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
@@ -400,7 +401,7 @@ impl ProcScheme {
                         .enumerate_fds()
                         .map(|(i, _)| i)
                     {
-                        data.extend((index as u64).to_le_bytes());
+                        data.extend(write_le_u64(index as u64));
                     }
                     data.into_boxed_slice()
                 } else {
@@ -852,7 +853,7 @@ impl KernelScheme for ProcScheme {
                                     .enumerate_fds()
                                     .map(|(i, _)| i)
                                 {
-                                    data.extend((index as u64).to_le_bytes());
+                                    data.extend(write_le_u64(index as u64));
                                 }
                                 data.into_boxed_slice()
                             } else {

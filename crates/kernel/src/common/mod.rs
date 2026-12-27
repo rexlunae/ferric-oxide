@@ -1,5 +1,6 @@
 //! Integer newtypes and kernel debugging helpers.
 
+pub(crate) mod endian;
 pub mod int_like;
 
 /// Debug macro, lifted from the std

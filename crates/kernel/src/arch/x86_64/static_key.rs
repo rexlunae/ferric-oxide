@@ -123,6 +123,8 @@ fn instruction(site: &Site, on: bool) -> [u8; SITE_LEN] {
         .expect("a site and its target are in the same function, within 2 GiB");
     bytes[0] = JMP_REL32;
     if let Some(imm) = bytes.get_mut(1..) {
+        // The x86 instruction encoding fixes this immediate's byte order as little-endian; it
+        // is machine code, not portable data, so it stays a byte-level encoding.
         imm.copy_from_slice(&rel.to_le_bytes());
     }
     bytes

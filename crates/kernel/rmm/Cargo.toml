@@ -6,6 +6,7 @@ edition = "2024"
 
 [dependencies]
 bitflags = "2"
+simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls"] }
 
 [features]
 std = []
