@@ -17,6 +17,7 @@ use ferric_abi::boot_env::{
     self, EnvBuf, FERRIC_BOOT_RESOLUTION, FERRIC_KERNEL, Kernel, Resolution,
 };
 use redoxfs::{Disk, Node, TreeData};
+use simple_endian::{BigEndian, FromSlice, LittleEndian};
 
 use self::arch::{paging_create, paging_framebuffer};
 use self::os::{Os, OsHwDesc, OsKey, OsMemoryEntry, OsMemoryKind, OsVideoMode};
@@ -575,30 +576,30 @@ fn elf_entry(data: &[u8]) -> (u64, bool) {
     match (data[4], data[5]) {
         // 32-bit, little endian
         (1, 1) => (
-            u32::from_le_bytes(
-                <[u8; 4]>::try_from(&data[0x18..0x18 + 4]).expect("conversion cannot fail"),
-            ) as u64,
+            LittleEndian::<u32>::read_from_slice(&data[0x18..0x18 + 4])
+                .expect("conversion cannot fail")
+                .to_native() as u64,
             false,
         ),
         // 32-bit, big endian
         (1, 2) => (
-            u32::from_be_bytes(
-                <[u8; 4]>::try_from(&data[0x18..0x18 + 4]).expect("conversion cannot fail"),
-            ) as u64,
+            BigEndian::<u32>::read_from_slice(&data[0x18..0x18 + 4])
+                .expect("conversion cannot fail")
+                .to_native() as u64,
             false,
         ),
         // 64-bit, little endian
         (2, 1) => (
-            u64::from_le_bytes(
-                <[u8; 8]>::try_from(&data[0x18..0x18 + 8]).expect("conversion cannot fail"),
-            ),
+            LittleEndian::<u64>::read_from_slice(&data[0x18..0x18 + 8])
+                .expect("conversion cannot fail")
+                .to_native(),
             true,
         ),
         // 64-bit, big endian
         (2, 2) => (
-            u64::from_be_bytes(
-                <[u8; 8]>::try_from(&data[0x18..0x18 + 8]).expect("conversion cannot fail"),
-            ),
+            BigEndian::<u64>::read_from_slice(&data[0x18..0x18 + 8])
+                .expect("conversion cannot fail")
+                .to_native(),
             true,
         ),
         (ei_class, ei_data) => {

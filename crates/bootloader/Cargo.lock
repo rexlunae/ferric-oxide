@@ -299,6 +299,7 @@ dependencies = [
  "redox_uefi",
  "redox_uefi_std",
  "redoxfs",
+ "simple_endian",
  "spin",
  "x86",
 ]
