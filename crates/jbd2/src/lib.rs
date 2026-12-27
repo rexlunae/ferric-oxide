@@ -37,6 +37,18 @@
 //! layouts, revoke and commit blocks, and what each checksum covers. No code here comes from
 //! the Linux kernel or from e2fsprogs.
 //!
+//! # Wire format
+//!
+//! Every fixed on-disk record is a native struct paired with a big-endian `simple_endian`
+//! wire type whose fields are `BigEndian<T>` (or raw bytes where the format stores bytes):
+//! the journal superblock (`SuperblockRecord`), the common block header (`BlockHeader`), the
+//! descriptor tags (`TagV3`, `TagCompact`, `TagCompact64`), the revoke header and records
+//! (`RevokeHeader`, `RevokeRecord32`, `RevokeRecord64`), and the commit block
+//! (`CommitBlock`). The private `wire` module reads and writes their fields through
+//! simple_endian's slice API, so byte order and field conversion belong to `BigEndian` and
+//! const assertions pin each record's size and field offsets. Data-block magic restoration
+//! uses `BigEndian<u32>` for the same reason.
+//!
 //! Where that document is silent, the behaviour was settled by experiment against
 //! e2fsprogs 1.47, the reference tools: `debugfs` (`journal_open -c -v N`, `journal_write`)
 //! wrote transactions into test volumes and `e2fsck -E journal_only` replayed them, and the
@@ -71,6 +83,7 @@
 //!
 //! ```
 //! use ferric_jbd2::{JournalRead, Recovery, Superblock};
+//! use simple_endian::{BigEndian, FromSlice};
 //!
 //! /// A journal held in memory: block `n` is `bytes[n * 1024..]`.
 //! struct Memory(Vec<u8>);
@@ -89,7 +102,11 @@
 //! // block size, length, first log block, start 0 (nothing to recover).
 //! let mut journal = vec![0u8; 64 * 1024];
 //! for (at, value) in [(0, 0xc03b_3998u32), (4, 4), (8, 1), (12, 1024), (16, 64), (20, 1), (24, 1)] {
-//!     journal[at..at + 4].copy_from_slice(&value.to_be_bytes());
+//!     let mut bytes = Vec::new();
+//!     BigEndian::<u32>::from(value)
+//!         .write_to_extend(&mut bytes)
+//!         .expect("a big-endian u32");
+//!     journal[at..at + 4].copy_from_slice(&bytes);
 //! }
 //! let journal = Memory(journal);
 //! let mut raw = [0; 1024];
@@ -112,6 +129,7 @@ mod checksum;
 mod log;
 mod recovery;
 mod superblock;
+mod wire;
 mod writer;
 
 pub use checksum::{crc32c, crc32c_seeded};

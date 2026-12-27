@@ -36,6 +36,7 @@ use alloc::vec::Vec;
 use thiserror::Error;
 
 use crate::log::{self, COMMIT, DESCRIPTOR, REVOKE};
+use crate::wire::u32_bytes;
 use crate::{JournalRead, MAGIC, Superblock};
 
 /// One block to write back: the newest live journal copy of a file-system block.
@@ -244,7 +245,7 @@ impl Recovery {
             });
         }
         if write.escaped {
-            buf[..4].copy_from_slice(&MAGIC.to_be_bytes());
+            buf[..4].copy_from_slice(&u32_bytes(MAGIC));
         }
         Ok(())
     }
@@ -267,7 +268,7 @@ fn checksum_ok(
         return false;
     }
     let stored = [data[0], data[1], data[2], data[3]];
-    data[..4].copy_from_slice(&MAGIC.to_be_bytes());
+    data[..4].copy_from_slice(&u32_bytes(MAGIC));
     let ok = log::data_checksum(sb, sequence, data) == checksum;
     data[..4].copy_from_slice(&stored);
     ok

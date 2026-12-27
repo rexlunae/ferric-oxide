@@ -13,6 +13,11 @@ crc = { version = "3.3", default-features = false }
 # outside that workspace, where `workspace = true` cannot be resolved. Keep the version in
 # step with the root Cargo.toml's [workspace.dependencies].
 thiserror = { version = "2", default-features = false }
+# Big-endian on-disk records (simple_endian BigEndian fields and slice helpers): the
+# endian wrappers, integer/byte impls, and the no_std slice read/write API. Pinned for the
+# same recipe-symlink reason as thiserror; keep the version in step with the root
+# Cargo.toml's [workspace.dependencies].
+simple_endian = { version = "0.4.11", default-features = false, features = ["big_endian", "integer_impls", "byte_impls", "io-core"] }
 
 [dev-dependencies]
 flate2 = "1"

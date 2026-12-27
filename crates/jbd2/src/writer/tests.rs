@@ -7,8 +7,7 @@ use core::fmt;
 
 use super::*;
 use crate::Recovery;
-use crate::checksum::crc32c_without;
-use crate::superblock::tests::raw;
+use crate::superblock::tests::{base, raw, sealed};
 
 const BS: usize = 1024;
 /// The journal length [`raw`] gives.
@@ -132,7 +131,7 @@ fn block(byte: u8) -> Vec<u8> {
 /// A block that starts with the magic number, as a file-system block may.
 fn magic_block() -> Vec<u8> {
     let mut data = block(0x5A);
-    data[..4].copy_from_slice(&MAGIC.to_be_bytes());
+    data[..4].copy_from_slice(&crate::wire::u32_bytes(MAGIC));
     data
 }
 
@@ -306,19 +305,18 @@ fn a_journal_to_replay_or_check_first_is_refused() {
         Writer::new(&raw(V3, 1)).map(|_| ()),
         Err(OpenError::NotEmpty)
     );
-    let mut aborted = raw(V3, 0);
-    aborted[0x20..0x24].copy_from_slice(&5u32.to_be_bytes());
-    let crc = crc32c_without(&[], &aborted, 0xFC);
-    aborted[0xFC..0x100].copy_from_slice(&crc.to_be_bytes());
+    let mut aborted = base(V3, 0);
+    aborted.errno = 5;
+    let aborted = sealed(aborted);
     assert_eq!(
         Writer::new(&aborted).map(|_| ()),
         Err(OpenError::Aborted { errno: 5 })
     );
     // COMPAT_CHECKSUM: version 1 checksums.
-    let mut v1 = raw(0, 0);
-    v1[0x24..0x28].copy_from_slice(&1u32.to_be_bytes());
+    let mut v1 = base(0, 0);
+    v1.compat = 1;
     assert_eq!(
-        Writer::new(&v1).map(|_| ()),
+        Writer::new(&v1.bytes()).map(|_| ()),
         Err(OpenError::UnsupportedChecksum)
     );
     let mut longer = raw(V3, 0).to_vec();

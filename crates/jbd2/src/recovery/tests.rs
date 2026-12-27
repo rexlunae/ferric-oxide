@@ -7,7 +7,12 @@ use core::convert::Infallible;
 
 use super::*;
 use crate::checksum::crc32c_without;
-use crate::superblock::tests::raw;
+use crate::log::{
+    self, BlockHeader, COMMIT_CHECKSUM_AT, CommitBlock, RevokeHeader, RevokeRecord64, TAGS_AT, Tag,
+    TagV3, UUID_LEN,
+};
+use crate::superblock::tests::raw_with;
+use crate::wire::{read_u32, u32_bytes, write_u32};
 
 const BS: usize = 1024;
 const LEN: u32 = 32;
@@ -32,10 +37,6 @@ impl JournalRead for Builder {
     }
 }
 
-fn put(block: &mut [u8], at: usize, value: u32) {
-    block[at..at + 4].copy_from_slice(&value.to_be_bytes());
-}
-
 impl Builder {
     /// A journal whose log starts at `start` with sequence `sequence`.
     fn new(start: u32, sequence: u32) -> Self {
@@ -44,11 +45,7 @@ impl Builder {
 
     /// As [`Builder::new`], with `incompat` as the journal's incompatible features.
     fn with_features(start: u32, sequence: u32, incompat: u32) -> Self {
-        let mut sb_raw = raw(incompat, start);
-        put(&mut sb_raw, 0x10, LEN);
-        put(&mut sb_raw, 0x18, sequence);
-        let crc = crc32c_without(&[], &sb_raw, 0xFC);
-        put(&mut sb_raw, 0xFC, crc);
+        let sb_raw = raw_with(incompat, start, LEN, sequence);
         let sb = Superblock::parse(&sb_raw).expect("valid");
         let mut bytes = vec![0; LEN as usize * BS];
         bytes[..BS].copy_from_slice(&sb_raw);
@@ -76,16 +73,19 @@ impl Builder {
         let sequence = self.sequence;
         let block = self.block();
         block.fill(0);
-        put(block, 0, MAGIC);
-        put(block, 4, kind);
-        put(block, 8, sequence);
+        let header = BlockHeader {
+            magic: MAGIC,
+            block_type: kind,
+            sequence,
+        };
+        block[..BlockHeader::LEN].copy_from_slice(&header.bytes());
     }
 
     fn seal_tail(&mut self) {
         let uuid = *self.sb.uuid();
         let block = self.block();
         let crc = crc32c_without(&[&uuid], block, BS - 4);
-        put(block, BS - 4, crc);
+        write_u32(&mut block[BS - 4..], crc);
     }
 
     /// A descriptor and its data blocks: `(target, first data byte)` each, all filled with
@@ -93,38 +93,35 @@ impl Builder {
     /// the magic number and is escaped.
     fn data(&mut self, blocks: &[(u64, u8)]) {
         self.header(DESCRIPTOR);
+        let sb = self.sb.clone();
+        let sequence = self.sequence;
         let mut contents = Vec::new();
         for (i, &(target, fill)) in blocks.iter().enumerate() {
             let mut data = vec![fill; BS];
             let escaped = fill == 0xC0;
             if escaped {
-                data[..4].copy_from_slice(&MAGIC.to_be_bytes());
+                data[..4].copy_from_slice(&u32_bytes(MAGIC));
             }
             let mut stored = data.clone();
             if escaped {
                 stored[..4].fill(0);
             }
-            let checksum = log::data_checksum(&self.sb, self.sequence, &stored);
+            let checksum = if sb.checksum().is_crc32c() {
+                log::data_checksum(&sb, sequence, &stored)
+            } else {
+                0
+            };
+            let tag = Tag {
+                target,
+                escaped,
+                checksum,
+            };
             let mut flags = if i == 0 { 0 } else { 0x2 };
-            if escaped {
-                flags |= 0x1;
-            }
             if i == blocks.len() - 1 {
                 flags |= 0x8;
             }
-            // Version 3 tags are 16 bytes; without checksums a 64-bit tag is 12 bytes, with
-            // its 16-bit flags after a 16-bit checksum field that stays zero.
-            let v3 = self.sb.checksum().is_crc32c();
-            let size = if v3 { 16 } else { 12 };
-            let at = 12 + i * size + if i == 0 { 0 } else { 16 };
-            let block = self.block();
-            put(block, at, target as u32);
-            // As a big-endian u32 the flags land in the low half, where both layouts keep them.
-            put(block, at + 4, flags);
-            if v3 {
-                put(block, at + 12, checksum);
-            }
-            put(block, at + 8, (target >> 32) as u32);
+            let at = TAGS_AT + i * log::tag_size(&sb) + if i == 0 { 0 } else { UUID_LEN };
+            log::put_tag(self.block(), at, &sb, &tag, flags);
             contents.push(stored);
         }
         self.seal_tail();
@@ -137,11 +134,15 @@ impl Builder {
 
     fn revoke(&mut self, blocks: &[u64]) {
         self.header(REVOKE);
+        let count = 16 + 8 * blocks.len() as u32;
         let block = self.block();
-        put(block, 0xC, 16 + 8 * blocks.len() as u32);
+        let mut header = RevokeHeader::read(block).expect("the revoke header");
+        header.count = count;
+        block[..RevokeHeader::LEN].copy_from_slice(&header.bytes());
         for (i, &b) in blocks.iter().enumerate() {
-            put(block, 16 + 8 * i, (b >> 32) as u32);
-            put(block, 20 + 8 * i, b as u32);
+            let at = RevokeHeader::LEN + i * RevokeRecord64::LEN;
+            block[at..at + RevokeRecord64::LEN]
+                .copy_from_slice(&RevokeRecord64 { block: b }.bytes());
         }
         self.seal_tail();
         self.next();
@@ -151,8 +152,9 @@ impl Builder {
         self.header(COMMIT);
         let uuid = *self.sb.uuid();
         let block = self.block();
-        let crc = crc32c_without(&[&uuid], block, 0x10);
-        put(block, 0x10, crc);
+        let mut record = CommitBlock::read(block).expect("the commit header");
+        record.checksum[0] = crc32c_without(&[&uuid], block, COMMIT_CHECKSUM_AT);
+        block[..CommitBlock::LEN].copy_from_slice(&record.bytes());
         self.next();
         self.sequence = self.sequence.wrapping_add(1);
     }
@@ -282,7 +284,7 @@ fn escaped_blocks_get_their_magic_back() {
     recovery
         .read(&j, &j.sb, &recovery.writes()[0], &mut buf)
         .expect("valid");
-    assert_eq!(buf[..4], MAGIC.to_be_bytes());
+    assert_eq!(read_u32(&buf[..4]), Some(MAGIC));
     assert!(buf[4..].iter().all(|&b| b == 0xC0));
 }
 
@@ -294,10 +296,12 @@ fn an_escaped_block_checksummed_with_its_magic_is_accepted_too() {
     j.commit();
     // Rewrite the tag's checksum over the block as it will be written.
     let mut restored = vec![0xC0; BS];
-    restored[..4].copy_from_slice(&MAGIC.to_be_bytes());
+    restored[..4].copy_from_slice(&u32_bytes(MAGIC));
     let checksum = log::data_checksum(&j.sb, 1, &restored);
     let d = descriptor as usize * BS;
-    put(&mut j.bytes[d..d + BS], 24, checksum);
+    let mut tag = TagV3::read(&j.bytes[d + TAGS_AT..]).expect("the tag");
+    tag.checksum = checksum;
+    j.bytes[d + TAGS_AT..d + TAGS_AT + TagV3::LEN].copy_from_slice(&tag.bytes());
     j.at = descriptor;
     j.seal_tail();
     assert_eq!(j.scan().expect("valid").writes().len(), 1);
@@ -328,10 +332,14 @@ fn a_log_that_overruns_itself_is_refused() {
     // descriptor alone: the data would wrap over it.
     j.header(DESCRIPTOR);
     for (i, &(target, _)) in tags.iter().enumerate() {
-        let at = 12 + i * 16 + if i == 0 { 0 } else { 16 };
-        let block = j.block();
-        put(block, at, target as u32);
-        put(block, at + 4, if i == 0 { 0 } else { 0x2 });
+        let at = TAGS_AT + i * TagV3::LEN + if i == 0 { 0 } else { UUID_LEN };
+        let record = TagV3 {
+            blocknr: target as u32,
+            flags: if i == 0 { 0 } else { 0x2 },
+            blocknr_high: 0,
+            checksum: 0,
+        };
+        j.block()[at..at + TagV3::LEN].copy_from_slice(&record.bytes());
     }
     j.seal_tail();
     assert!(matches!(j.scan(), Err(RecoveryError::LogOverrun)));

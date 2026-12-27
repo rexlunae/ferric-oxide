@@ -17,11 +17,15 @@
 //! | 0x30 | 16 | `s_uuid` |
 //! | 0x50 | 1 | `s_checksum_type`: 4 is CRC32C |
 //! | 0xFC | 4 | `s_checksum`: CRC32C of the 1024-byte superblock with this field zero |
+//!
+//! The layout is the big-endian `SuperblockRecord` simple_endian record.
 
+use simple_endian::BigEndian;
 use thiserror::Error;
 
 use crate::MAGIC;
 use crate::checksum::crc32c_without;
+use crate::wire::record;
 
 /// The journal superblock's size in bytes; the rest of journal block 0 is unused.
 pub const SIZE: usize = 1024;
@@ -49,6 +53,56 @@ const INCOMPAT_KNOWN: u32 =
 const CHECKSUM_TYPE_CRC32C: u8 = 4;
 /// Where `s_checksum` is.
 const CHECKSUM_AT: usize = 0xFC;
+
+record!(
+    /// The fixed 1024-byte journal superblock at journal block 0.
+    SuperblockRecord,
+    SuperblockRecordWire,
+    SIZE,
+    [],
+    {
+        magic: u32 = BigEndian<u32>,
+        block_type: u32 = BigEndian<u32>,
+        header_sequence: u32 = BigEndian<u32>,
+        block_size: u32 = BigEndian<u32>,
+        max_len: u32 = BigEndian<u32>,
+        first: u32 = BigEndian<u32>,
+        sequence: u32 = BigEndian<u32>,
+        start: u32 = BigEndian<u32>,
+        errno: u32 = BigEndian<u32>,
+        compat: u32 = BigEndian<u32>,
+        incompat: u32 = BigEndian<u32>,
+        ro_compat: u32 = BigEndian<u32>,
+        uuid: [u8; 16] = [u8; 16],
+        reserved_0: [u8; 16] = [u8; 16],
+        checksum_type: u8 = u8,
+        reserved_1: [u8; 171] = [u8; 171],
+        checksum: u32 = BigEndian<u32>,
+        reserved_2: [u8; 768] = [u8; 768],
+    }
+);
+
+const _: () = {
+    assert!(SuperblockRecord::LEN == SIZE);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, magic) == 0x00);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, block_type) == 0x04);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, header_sequence) == 0x08);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, block_size) == 0x0C);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, max_len) == 0x10);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, first) == 0x14);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, sequence) == 0x18);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, start) == 0x1C);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, errno) == 0x20);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, compat) == 0x24);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, incompat) == 0x28);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, ro_compat) == 0x2C);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, uuid) == 0x30);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, reserved_0) == 0x40);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, checksum_type) == 0x50);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, reserved_1) == 0x51);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, checksum) == CHECKSUM_AT);
+    assert!(core::mem::offset_of!(SuperblockRecordWire, reserved_2) == 0x100);
+};
 
 /// Which checksums the journal carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,21 +213,21 @@ impl Superblock {
         let raw = raw
             .get(..SIZE)
             .ok_or(SuperblockError::TooShort { len: raw.len() })?;
-        let magic = be32(raw, 0x0);
+        let record = SuperblockRecord::read(raw).expect("a SIZE-byte slice holds the superblock");
+        let magic = record.magic;
         if magic != MAGIC {
             return Err(SuperblockError::BadMagic { found: magic });
         }
-        let block_type = be32(raw, 0x4);
-        let v2 = match block_type {
+        let v2 = match record.block_type {
             BLOCK_TYPE_V1 => false,
             BLOCK_TYPE_V2 => true,
             found => return Err(SuperblockError::NotASuperblock { found }),
         };
-        let block_size = be32(raw, 0xC);
+        let block_size = record.block_size;
         if !block_size.is_power_of_two() || !(1024..=65536).contains(&block_size) {
             return Err(SuperblockError::BadBlockSize { size: block_size });
         }
-        let (max_len, first, start) = (be32(raw, 0x10), be32(raw, 0x14), be32(raw, 0x1C));
+        let (max_len, first, start) = (record.max_len, record.first, record.start);
         if first == 0 || first >= max_len || (start != 0 && !(first..max_len).contains(&start)) {
             return Err(SuperblockError::BadGeometry {
                 first,
@@ -183,7 +237,7 @@ impl Superblock {
         }
         // Version 1 superblocks end before the feature fields.
         let (compat, incompat) = if v2 {
-            (be32(raw, 0x24), be32(raw, 0x28))
+            (record.compat, record.incompat)
         } else {
             (0, 0)
         };
@@ -194,20 +248,18 @@ impl Superblock {
         }
         let checksum = checksum_kind(compat, incompat);
         if checksum.is_crc32c() {
-            check_crc(raw)?;
+            check_crc(raw, &record)?;
         }
-        let mut uuid = [0; 16];
-        uuid.copy_from_slice(&raw[0x30..0x40]);
         Ok(Self {
             block_size,
             max_len,
             first,
-            sequence: be32(raw, 0x18),
+            sequence: record.sequence,
             start,
-            errno: be32(raw, 0x20) as i32,
+            errno: record.errno as i32,
             incompat,
             checksum,
-            uuid,
+            uuid: record.uuid,
         })
     }
 
@@ -302,12 +354,16 @@ impl Superblock {
         let raw = raw
             .get_mut(..SIZE)
             .ok_or(SuperblockError::TooShort { len })?;
-        raw[0x18..0x1C].copy_from_slice(&sequence.to_be_bytes());
-        raw[0x1C..0x20].copy_from_slice(&start.to_be_bytes());
+        let mut record =
+            SuperblockRecord::read(raw).expect("a SIZE-byte slice holds the superblock");
+        record.sequence = sequence;
+        record.start = start;
         if self.checksum.is_crc32c() {
-            let crc = crc32c_without(&[], raw, CHECKSUM_AT);
-            raw[CHECKSUM_AT..CHECKSUM_AT + 4].copy_from_slice(&crc.to_be_bytes());
+            record.checksum = 0;
+            raw.copy_from_slice(&record.bytes());
+            record.checksum = crc32c_without(&[], raw, CHECKSUM_AT);
         }
+        raw.copy_from_slice(&record.bytes());
         Ok(())
     }
 }
@@ -324,12 +380,13 @@ fn checksum_kind(compat: u32, incompat: u32) -> ChecksumKind {
     }
 }
 
-fn check_crc(raw: &[u8]) -> Result<(), SuperblockError> {
-    let kind = raw[0x50];
-    if kind != CHECKSUM_TYPE_CRC32C {
-        return Err(SuperblockError::UnsupportedChecksumType { found: kind });
+fn check_crc(raw: &[u8], record: &SuperblockRecord) -> Result<(), SuperblockError> {
+    if record.checksum_type != CHECKSUM_TYPE_CRC32C {
+        return Err(SuperblockError::UnsupportedChecksumType {
+            found: record.checksum_type,
+        });
     }
-    let stored = be32(raw, CHECKSUM_AT);
+    let stored = record.checksum;
     let computed = crc32c_without(&[], raw, CHECKSUM_AT);
     if stored != computed {
         return Err(SuperblockError::Checksum { stored, computed });
@@ -337,38 +394,54 @@ fn check_crc(raw: &[u8]) -> Result<(), SuperblockError> {
     Ok(())
 }
 
-/// The big-endian `u32` at `at`; `raw` is long enough for every caller.
-pub(crate) fn be32(raw: &[u8], at: usize) -> u32 {
-    let mut bytes = [0; 4];
-    bytes.copy_from_slice(&raw[at..at + 4]);
-    u32::from_be_bytes(bytes)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
+    /// The fields of a valid version 2 superblock: 1 KiB blocks, 256 blocks, log from block
+    /// 1, sequence 7.
+    pub(crate) fn base(incompat: u32, start: u32) -> SuperblockRecord {
+        SuperblockRecord {
+            magic: MAGIC,
+            block_type: BLOCK_TYPE_V2,
+            header_sequence: 0,
+            block_size: 1024,
+            max_len: 256,
+            first: 1,
+            sequence: 7,
+            start,
+            errno: 0,
+            compat: 0,
+            incompat,
+            ro_compat: 0,
+            uuid: [0xAB; 16],
+            reserved_0: [0; 16],
+            checksum_type: CHECKSUM_TYPE_CRC32C,
+            reserved_1: [0; 171],
+            checksum: 0,
+            reserved_2: [0; 768],
+        }
+    }
+
+    /// Encodes `record` with its CRC32C checksum set.
+    pub(crate) fn sealed(mut record: SuperblockRecord) -> [u8; SIZE] {
+        record.checksum = 0;
+        let raw = record.bytes();
+        record.checksum = crc32c_without(&[], &raw, CHECKSUM_AT);
+        record.bytes()
+    }
+
     /// A valid version 2 superblock: 1 KiB blocks, 256 blocks, log from block 1.
     pub(crate) fn raw(incompat: u32, start: u32) -> [u8; SIZE] {
-        let mut raw = [0; SIZE];
-        let fields = [
-            (0x0, MAGIC),
-            (0x4, BLOCK_TYPE_V2),
-            (0xC, 1024),
-            (0x10, 256),
-            (0x14, 1),
-            (0x18, 7),
-            (0x1C, start),
-            (0x28, incompat),
-        ];
-        for (at, value) in fields {
-            raw[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
-        }
-        raw[0x30..0x40].copy_from_slice(&[0xAB; 16]);
-        raw[0x50] = CHECKSUM_TYPE_CRC32C;
-        let crc = crc32c_without(&[], &raw, CHECKSUM_AT);
-        raw[CHECKSUM_AT..CHECKSUM_AT + 4].copy_from_slice(&crc.to_be_bytes());
-        raw
+        sealed(base(incompat, start))
+    }
+
+    /// As [`raw`], with `max_len` and `sequence` changed.
+    pub(crate) fn raw_with(incompat: u32, start: u32, max_len: u32, sequence: u32) -> [u8; SIZE] {
+        let mut record = base(incompat, start);
+        record.max_len = max_len;
+        record.sequence = sequence;
+        sealed(record)
     }
 
     #[test]
@@ -379,6 +452,55 @@ pub(crate) mod tests {
         assert!(sb.needs_recovery() && sb.has_revoke() && !sb.is_64bit());
         assert_eq!(sb.checksum(), ChecksumKind::V3);
         assert_eq!(sb.uuid(), &[0xAB; 16]);
+    }
+
+    #[test]
+    fn superblock_record_has_the_literal_big_endian_layout() {
+        let record = SuperblockRecord {
+            magic: MAGIC,
+            block_type: BLOCK_TYPE_V2,
+            header_sequence: 1,
+            block_size: 1024,
+            max_len: 256,
+            first: 1,
+            sequence: 0x0102_0304,
+            start: 0x0A0B_0C0D,
+            errno: 5,
+            compat: 0x1122_3344,
+            incompat: 0x5566_7788,
+            ro_compat: 0x99AA_BBCC,
+            uuid: [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+                0x0F, 0x10,
+            ],
+            reserved_0: [0xAA; 16],
+            checksum_type: CHECKSUM_TYPE_CRC32C,
+            reserved_1: [0x5A; 171],
+            checksum: 0xDEAD_BEEF,
+            reserved_2: [0xC3; 768],
+        };
+        let bytes = record.bytes();
+        assert_eq!(&bytes[0x00..0x08], &[0xC0, 0x3B, 0x39, 0x98, 0, 0, 0, 4]);
+        assert_eq!(&bytes[0x08..0x0C], &[0, 0, 0, 1]);
+        assert_eq!(&bytes[0x0C..0x10], &[0, 0, 0x04, 0]);
+        assert_eq!(&bytes[0x10..0x14], &[0, 0, 1, 0]);
+        assert_eq!(&bytes[0x14..0x18], &[0, 0, 0, 1]);
+        assert_eq!(&bytes[0x18..0x1C], &[1, 2, 3, 4]);
+        assert_eq!(&bytes[0x1C..0x20], &[10, 11, 12, 13]);
+        assert_eq!(&bytes[0x20..0x24], &[0, 0, 0, 5]);
+        assert_eq!(&bytes[0x24..0x28], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&bytes[0x28..0x2C], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&bytes[0x2C..0x30], &[0x99, 0xAA, 0xBB, 0xCC]);
+        assert_eq!(
+            &bytes[0x30..0x40],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        assert_eq!(&bytes[0x40..0x50], &[0xAA; 16]);
+        assert_eq!(bytes[0x50], 4);
+        assert_eq!(&bytes[0x51..0xFC], &[0x5A; 171]);
+        assert_eq!(&bytes[0xFC..0x100], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(&bytes[0x100..0x400], &[0xC3; 768]);
+        assert_eq!(SuperblockRecord::read(&bytes), Some(record));
     }
 
     #[test]

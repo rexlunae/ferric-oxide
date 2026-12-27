@@ -4,6 +4,8 @@
 //! `e2fsck`'s replay. The last test writes a transaction of its own over what e2fsprogs
 //! left in each log.
 
+mod support;
+
 use std::convert::Infallible;
 use std::io::Read;
 use std::path::Path;
@@ -11,6 +13,8 @@ use std::path::Path;
 use ferric_jbd2::{
     ChecksumKind, CommitTime, JournalRead, JournalWrite, MAGIC, Recovery, Superblock, Writer,
 };
+use simple_endian::BigEndian;
+use support::encode;
 
 /// A journal inode's bytes.
 struct Journal {
@@ -81,7 +85,7 @@ fn check(name: &str, checksum: ChecksumKind, wide: bool) {
     // F2, F3 and F4 are consecutive free blocks after F1, which was revoked.
     assert_eq!(targets[2] - targets[1], 1, "{name}");
     assert_eq!(targets[3] - targets[2], 1, "{name}");
-    assert_eq!(MAGIC.to_be_bytes(), [0xc0, 0x3b, 0x39, 0x98]);
+    assert_eq!(encode(BigEndian::from(MAGIC)), [0xc0, 0x3b, 0x39, 0x98]);
 }
 
 #[test]

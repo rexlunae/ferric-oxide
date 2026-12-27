@@ -21,12 +21,19 @@
 //! then block numbers of 4 bytes (8 with `INCOMPAT_64BIT`), and the same tail.
 //!
 //! A commit block keeps its version 2 or 3 checksum in `h_chksum[0]` at 0x10.
+//!
+//! The layouts are the big-endian `BlockHeader`, `TagV3`, `TagCompact`, `TagCompact64`,
+//! `RevokeHeader`, `RevokeRecord32`, `RevokeRecord64` and `CommitBlock` simple_endian
+//! records.
 
 use alloc::vec::Vec;
 
+use simple_endian::BigEndian;
+
 use crate::MAGIC;
 use crate::checksum::{crc32c, crc32c_without};
-use crate::superblock::{ChecksumKind, Superblock, be32};
+use crate::superblock::{ChecksumKind, Superblock};
+use crate::wire::{read_u32, record, u32_bytes};
 
 /// `h_blocktype` of a descriptor block.
 pub(crate) const DESCRIPTOR: u32 = 1;
@@ -51,9 +58,149 @@ pub(crate) const UUID_LEN: usize = 16;
 /// Where revoke records start.
 const REVOKE_RECORDS_AT: usize = 16;
 
+record!(
+    /// The 12-byte header at the start of every journal metadata block.
+    BlockHeader,
+    BlockHeaderWire,
+    12,
+    [],
+    {
+        magic: u32 = BigEndian<u32>,
+        block_type: u32 = BigEndian<u32>,
+        sequence: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// A descriptor tag with version 3 checksums.
+    TagV3,
+    TagV3Wire,
+    16,
+    [],
+    {
+        blocknr: u32 = BigEndian<u32>,
+        flags: u32 = BigEndian<u32>,
+        blocknr_high: u32 = BigEndian<u32>,
+        checksum: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// The fixed fields of a compact descriptor tag (no `INCOMPAT_CSUM_V3`).
+    TagCompact,
+    TagCompactWire,
+    8,
+    [],
+    {
+        blocknr: u32 = BigEndian<u32>,
+        checksum_flags: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// The fixed fields of a 64-bit compact descriptor tag.
+    TagCompact64,
+    TagCompact64Wire,
+    12,
+    [],
+    {
+        blocknr: u32 = BigEndian<u32>,
+        checksum_flags: u32 = BigEndian<u32>,
+        blocknr_high: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// The 16-byte revoke block header: block header and `r_count`.
+    RevokeHeader,
+    RevokeHeaderWire,
+    16,
+    [#[cfg(test)]],
+    {
+        magic: u32 = BigEndian<u32>,
+        block_type: u32 = BigEndian<u32>,
+        sequence: u32 = BigEndian<u32>,
+        count: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// One 32-bit revoke record.
+    RevokeRecord32,
+    RevokeRecord32Wire,
+    4,
+    [#[cfg(test)]],
+    {
+        block: u32 = BigEndian<u32>,
+    }
+);
+
+record!(
+    /// One 64-bit revoke record (`INCOMPAT_64BIT`).
+    RevokeRecord64,
+    RevokeRecord64Wire,
+    8,
+    [#[cfg(test)]],
+    {
+        block: u64 = BigEndian<u64>,
+    }
+);
+
+record!(
+    /// The fixed fields of a commit block, through `h_commit_nsec`.
+    CommitBlock,
+    CommitBlockWire,
+    64,
+    [],
+    {
+        magic: u32 = BigEndian<u32>,
+        block_type: u32 = BigEndian<u32>,
+        sequence: u32 = BigEndian<u32>,
+        checksum_type: u8 = u8,
+        checksum_size: u8 = u8,
+        padding: [u8; 2] = [u8; 2],
+        checksum: [u32; 8] = [BigEndian<u32>; 8],
+        commit_sec: u64 = BigEndian<u64>,
+        commit_nsec: u32 = BigEndian<u32>,
+        reserved: [u8; 4] = [u8; 4],
+    }
+);
+
+const _: () = {
+    assert!(BlockHeader::LEN == TAGS_AT);
+    assert!(core::mem::offset_of!(BlockHeaderWire, magic) == 0);
+    assert!(core::mem::offset_of!(BlockHeaderWire, block_type) == 4);
+    assert!(core::mem::offset_of!(BlockHeaderWire, sequence) == 8);
+
+    assert!(core::mem::offset_of!(TagV3Wire, blocknr) == 0);
+    assert!(core::mem::offset_of!(TagV3Wire, flags) == 4);
+    assert!(core::mem::offset_of!(TagV3Wire, blocknr_high) == 8);
+    assert!(core::mem::offset_of!(TagV3Wire, checksum) == 12);
+
+    assert!(core::mem::offset_of!(TagCompactWire, blocknr) == 0);
+    assert!(core::mem::offset_of!(TagCompactWire, checksum_flags) == 4);
+
+    assert!(core::mem::offset_of!(TagCompact64Wire, blocknr) == 0);
+    assert!(core::mem::offset_of!(TagCompact64Wire, checksum_flags) == 4);
+    assert!(core::mem::offset_of!(TagCompact64Wire, blocknr_high) == 8);
+
+    assert!(RevokeHeader::LEN == REVOKE_RECORDS_AT);
+    assert!(core::mem::offset_of!(RevokeHeaderWire, count) == 0xC);
+
+    assert!(core::mem::offset_of!(CommitBlockWire, checksum_type) == 0xC);
+    assert!(core::mem::offset_of!(CommitBlockWire, checksum_size) == 0xD);
+    assert!(core::mem::offset_of!(CommitBlockWire, padding) == 0xE);
+    assert!(core::mem::offset_of!(CommitBlockWire, checksum) == COMMIT_CHECKSUM_AT);
+    assert!(core::mem::offset_of!(CommitBlockWire, commit_sec) == 0x30);
+    assert!(core::mem::offset_of!(CommitBlockWire, commit_nsec) == 0x38);
+    assert!(core::mem::offset_of!(CommitBlockWire, reserved) == 0x3C);
+    assert!(CommitBlock::LEN == 0x40);
+};
+
 /// A metadata block's header, when it has the magic number.
 pub(crate) fn header(block: &[u8]) -> Option<(u32, u32)> {
-    (be32(block, 0) == MAGIC).then(|| (be32(block, 4), be32(block, 8)))
+    let header = BlockHeader::read(block)?;
+    (header.magic == MAGIC).then_some((header.block_type, header.sequence))
 }
 
 /// One descriptor tag: the file-system block its data block belongs at.
@@ -76,7 +223,7 @@ pub(crate) fn tail_ok(block: &[u8], sb: &Superblock) -> bool {
         return true;
     }
     let at = block.len() - 4;
-    be32(block, at) == crc32c_without(&[sb.uuid()], block, at)
+    read_u32(&block[at..]) == Some(crc32c_without(&[sb.uuid()], block, at))
 }
 
 /// Whether a commit block's checksum matches (or there is none this crate verifies).
@@ -84,7 +231,10 @@ pub(crate) fn commit_ok(block: &[u8], sb: &Superblock) -> bool {
     if !sb.checksum().is_crc32c() {
         return true;
     }
-    be32(block, COMMIT_CHECKSUM_AT) == crc32c_without(&[sb.uuid()], block, COMMIT_CHECKSUM_AT)
+    let Some(commit) = CommitBlock::read(block) else {
+        return false;
+    };
+    commit.checksum[0] == crc32c_without(&[sb.uuid()], block, COMMIT_CHECKSUM_AT)
 }
 
 /// The bytes one descriptor tag takes, not counting a UUID after it.
@@ -111,20 +261,25 @@ pub(crate) fn tags(block: &[u8], sb: &Superblock) -> Vec<Tag> {
     let mut at = TAGS_AT;
     while at + size <= end {
         let (low, flags, high, checksum) = if v3 {
+            let tag = TagV3::read(&block[at..]).expect("a version 3 tag fits inside the block");
+            (tag.blocknr, tag.flags, tag.blocknr_high, tag.checksum)
+        } else if sb.is_64bit() {
+            let tag = TagCompact64::read(&block[at..])
+                .expect("a 64-bit compact tag fits inside the block");
             (
-                be32(block, at),
-                be32(block, at + 4),
-                be32(block, at + 8),
-                be32(block, at + 12),
+                tag.blocknr,
+                tag.checksum_flags & 0xFFFF,
+                tag.blocknr_high,
+                tag.checksum_flags >> 16,
             )
         } else {
-            let packed = be32(block, at + 4);
-            let high = if sb.is_64bit() {
-                be32(block, at + 8)
-            } else {
-                0
-            };
-            (be32(block, at), packed & 0xFFFF, high, packed >> 16)
+            let tag = TagCompact::read(&block[at..]).expect("a compact tag fits inside the block");
+            (
+                tag.blocknr,
+                tag.checksum_flags & 0xFFFF,
+                0,
+                tag.checksum_flags >> 16,
+            )
         };
         let high = if sb.is_64bit() { high } else { 0 };
         tags.push(Tag {
@@ -151,22 +306,31 @@ pub(crate) fn put_tag(block: &mut [u8], at: usize, sb: &Superblock, tag: &Tag, f
     let flags = flags | if tag.escaped { FLAG_ESCAPE } else { 0 };
     // Truncation is the format: the low and high halves are separate fields.
     let (low, high) = (tag.target as u32, (tag.target >> 32) as u32);
-    put32(block, at, low);
     if sb.checksum() == ChecksumKind::V3 {
-        put32(block, at + 4, flags);
-        put32(block, at + 8, high);
-        put32(block, at + 12, tag.checksum);
+        let record = TagV3 {
+            blocknr: low,
+            flags,
+            blocknr_high: high,
+            checksum: tag.checksum,
+        };
+        block[at..at + TagV3::LEN].copy_from_slice(&record.bytes());
     } else {
-        put32(block, at + 4, (tag.checksum & 0xFFFF) << 16 | flags);
+        let checksum_flags = (tag.checksum & 0xFFFF) << 16 | flags;
         if sb.is_64bit() {
-            put32(block, at + 8, high);
+            let record = TagCompact64 {
+                blocknr: low,
+                checksum_flags,
+                blocknr_high: high,
+            };
+            block[at..at + TagCompact64::LEN].copy_from_slice(&record.bytes());
+        } else {
+            let record = TagCompact {
+                blocknr: low,
+                checksum_flags,
+            };
+            block[at..at + TagCompact::LEN].copy_from_slice(&record.bytes());
         }
     }
-}
-
-/// Stores `value` big-endian at `at`; `block` is long enough for every caller.
-pub(crate) fn put32(block: &mut [u8], at: usize, value: u32) {
-    block[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
 /// A revoke block whose `r_count` does not fit it.
@@ -175,29 +339,41 @@ pub(crate) struct BadCount(pub(crate) u32);
 
 /// The block numbers a revoke block revokes.
 pub(crate) fn revokes(block: &[u8], sb: &Superblock) -> Result<Vec<u64>, BadCount> {
-    let count = be32(block, 0xC);
+    let count = RevokeHeader::read(block)
+        .expect("a revoke block holds its header")
+        .count;
     let end = block.len() - tail_len(sb);
     let used = usize::try_from(count).map_err(|_| BadCount(count))?;
     if !(REVOKE_RECORDS_AT..=end).contains(&used) {
         return Err(BadCount(count));
     }
-    let size = if sb.is_64bit() { 8 } else { 4 };
     let records = &block[REVOKE_RECORDS_AT..used];
-    Ok(records
-        .chunks_exact(size)
-        .map(|record| {
-            if size == 8 {
-                u64::from(be32(record, 0)) << 32 | u64::from(be32(record, 4))
-            } else {
-                u64::from(be32(record, 0))
-            }
-        })
-        .collect())
+    if sb.is_64bit() {
+        Ok(records
+            .chunks_exact(RevokeRecord64::LEN)
+            .map(|record| {
+                RevokeRecord64::read(record)
+                    .expect("an 8-byte revoke record")
+                    .block
+            })
+            .collect())
+    } else {
+        Ok(records
+            .chunks_exact(RevokeRecord32::LEN)
+            .map(|record| {
+                u64::from(
+                    RevokeRecord32::read(record)
+                        .expect("a 4-byte revoke record")
+                        .block,
+                )
+            })
+            .collect())
+    }
 }
 
 /// The checksum a tag carries for `data` in transaction `sequence`, at the tag's width.
 pub(crate) fn data_checksum(sb: &Superblock, sequence: u32, data: &[u8]) -> u32 {
-    let crc = crc32c(&[sb.uuid(), &sequence.to_be_bytes(), data]);
+    let crc = crc32c(&[sb.uuid(), &u32_bytes(sequence), data]);
     if sb.checksum() == ChecksumKind::V3 {
         crc
     } else {
@@ -214,8 +390,85 @@ mod tests {
         Superblock::parse(&raw(incompat, 0)).expect("valid")
     }
 
-    fn put(block: &mut [u8], at: usize, value: u32) {
-        block[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    #[test]
+    fn block_header_and_commit_records_have_literal_big_endian_bytes() {
+        let header = BlockHeader {
+            magic: MAGIC,
+            block_type: COMMIT,
+            sequence: 0x0102_0304,
+        };
+        assert_eq!(
+            header.bytes(),
+            [0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 2, 1, 2, 3, 4]
+        );
+        assert_eq!(BlockHeader::read(&header.bytes()), Some(header));
+
+        let commit = CommitBlock {
+            magic: MAGIC,
+            block_type: COMMIT,
+            sequence: 7,
+            checksum_type: 0,
+            checksum_size: 0,
+            padding: [0, 0],
+            checksum: [0x1122_3344, 0x5566_7788, 0, 0, 0, 0, 0, 0],
+            commit_sec: 0x0102_0304_0506_0708,
+            commit_nsec: 0x090A_0B0C,
+            reserved: [0; 4],
+        };
+        let bytes = commit.bytes();
+        assert_eq!(
+            &bytes[0x00..0x0C],
+            &[0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 2, 0, 0, 0, 7]
+        );
+        assert_eq!(&bytes[0x0C..0x10], &[0, 0, 0, 0]);
+        assert_eq!(
+            &bytes[0x10..0x18],
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        );
+        assert_eq!(&bytes[0x18..0x30], &[0; 0x18]);
+        assert_eq!(&bytes[0x30..0x38], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&bytes[0x38..0x3C], &[9, 10, 11, 12]);
+        assert_eq!(&bytes[0x3C..0x40], &[0; 4]);
+        assert_eq!(CommitBlock::read(&bytes), Some(commit));
+    }
+
+    #[test]
+    fn tag_and_revoke_records_have_literal_big_endian_bytes() {
+        assert_eq!(
+            TagCompact {
+                blocknr: 0x0102_0304,
+                checksum_flags: 0xA0B0_C0D0,
+            }
+            .bytes(),
+            [1, 2, 3, 4, 0xA0, 0xB0, 0xC0, 0xD0]
+        );
+        assert_eq!(
+            TagCompact64 {
+                blocknr: 0x0102_0304,
+                checksum_flags: 0xA0B0_C0D0,
+                blocknr_high: 0x1122_3344,
+            }
+            .bytes(),
+            [1, 2, 3, 4, 0xA0, 0xB0, 0xC0, 0xD0, 0x11, 0x22, 0x33, 0x44]
+        );
+        assert_eq!(
+            RevokeHeader {
+                magic: MAGIC,
+                block_type: REVOKE,
+                sequence: 7,
+                count: 32,
+            }
+            .bytes(),
+            [0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 32]
+        );
+        assert_eq!(RevokeRecord32 { block: 0x0102_0304 }.bytes(), [1, 2, 3, 4]);
+        assert_eq!(
+            RevokeRecord64 {
+                block: 0x0102_0304_0506_0708,
+            }
+            .bytes(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]
@@ -223,13 +476,21 @@ mod tests {
         let sb = sb(0x10 | 0x2);
         let mut block = [0u8; 1024];
         // Tag 1: block 0x1_0000_0005, escaped, then its UUID.
-        put(&mut block, 12, 5);
-        put(&mut block, 16, FLAG_ESCAPE);
-        put(&mut block, 20, 1);
-        put(&mut block, 24, 0xDEAD_BEEF);
+        let first = TagV3 {
+            blocknr: 5,
+            flags: FLAG_ESCAPE,
+            blocknr_high: 1,
+            checksum: 0xDEAD_BEEF,
+        };
+        block[12..12 + TagV3::LEN].copy_from_slice(&first.bytes());
         // Tag 2 after the UUID: block 9, same UUID, last.
-        put(&mut block, 44, 9);
-        put(&mut block, 48, FLAG_SAME_UUID | FLAG_LAST_TAG);
+        let second = TagV3 {
+            blocknr: 9,
+            flags: FLAG_SAME_UUID | FLAG_LAST_TAG,
+            blocknr_high: 0,
+            checksum: 0,
+        };
+        block[44..44 + TagV3::LEN].copy_from_slice(&second.bytes());
         let tags = tags(&block, &sb);
         assert_eq!(tags.len(), 2);
         assert_eq!(
@@ -245,21 +506,16 @@ mod tests {
 
     #[test]
     fn version_2_tags_from_e2fsprogs() {
-        // The first 58 bytes of a descriptor debugfs wrote for blocks 0x5dc-0x5de on a 64bit
-        // volume with version 2 checksums: 14-byte tags, the UUID (zero here) after the first.
+        // Bytes 12..64 of a descriptor debugfs wrote for blocks 0x5dc-0x5de on a 64bit volume
+        // with version 2 checksums: 14-byte tags, the UUID (zero here) after the first.
         let mut block = [0u8; 1024];
-        let prefix: [(usize, u32); 7] = [
-            (12, 0x0000_05dc),
-            (16, 0xb619_0000),
-            (40, 0x0000_0000),
-            (44, 0x05dd_b619),
-            (48, 0x0002_0000),
-            (56, 0x0000_05de),
-            (60, 0x4c61_000a),
+        let prefix: [u8; 52] = [
+            0x00, 0x00, 0x05, 0xdc, 0xb6, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x05, 0xdd, 0xb6, 0x19, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x05, 0xde, 0x4c, 0x61, 0x00, 0x0a,
         ];
-        for (at, value) in prefix {
-            put(&mut block, at, value);
-        }
+        block[12..12 + prefix.len()].copy_from_slice(&prefix);
         let targets: Vec<(u64, u32)> = tags(&block, &sb(0x8 | 0x2))
             .iter()
             .map(|tag| (tag.target, tag.checksum))
@@ -271,8 +527,11 @@ mod tests {
     fn version_2_tags_pack_the_checksum_with_the_flags() {
         let sb = sb(0x8);
         let mut block = [0u8; 1024];
-        put(&mut block, 12, 77);
-        put(&mut block, 16, 0xBEEF_0000 | FLAG_SAME_UUID | FLAG_LAST_TAG);
+        let record = TagCompact {
+            blocknr: 77,
+            checksum_flags: 0xBEEF_0000 | FLAG_SAME_UUID | FLAG_LAST_TAG,
+        };
+        block[12..12 + TagCompact::LEN].copy_from_slice(&record.bytes());
         let tags = tags(&block, &sb);
         assert_eq!(
             tags,
@@ -290,8 +549,15 @@ mod tests {
         // No LAST_TAG: every tag has SAME_UUID, so (1024 - 12 - 4) / 16 = 63 fit, and the
         // bytes after them (the tail) are not read as a 64th.
         let mut block = [0u8; 1024];
+        let record = TagV3 {
+            blocknr: 0,
+            flags: FLAG_SAME_UUID,
+            blocknr_high: 0,
+            checksum: 0,
+        };
         for i in 0..63 {
-            put(&mut block, 12 + i * 16 + 4, FLAG_SAME_UUID);
+            let at = 12 + i * TagV3::LEN;
+            block[at..at + TagV3::LEN].copy_from_slice(&record.bytes());
         }
         block[1020..].fill(0xFF);
         assert_eq!(tags(&block[..], &sb).len(), 63);
@@ -334,14 +600,26 @@ mod tests {
     fn revoke_records_follow_the_count() {
         let wide = sb(0x2 | 0x1);
         let mut block = [0u8; 1024];
-        put(&mut block, 0xC, 16 + 16);
-        put(&mut block, 16, 1);
-        put(&mut block, 20, 2);
-        put(&mut block, 28, 3);
+        let header = RevokeHeader {
+            magic: 0,
+            block_type: 0,
+            sequence: 0,
+            count: 16 + 16,
+        };
+        block[..RevokeHeader::LEN].copy_from_slice(&header.bytes());
+        block[16..24].copy_from_slice(
+            &RevokeRecord64 {
+                block: 0x1_0000_0002,
+            }
+            .bytes(),
+        );
+        block[24..32].copy_from_slice(&RevokeRecord64 { block: 3 }.bytes());
         assert_eq!(revokes(&block, &wide), Ok(alloc::vec![0x1_0000_0002, 3]));
         let narrow = sb(0x1);
         assert_eq!(revokes(&block, &narrow), Ok(alloc::vec![1, 2, 0, 3]));
-        put(&mut block, 0xC, 2000);
+        let mut header = RevokeHeader::read(&block).expect("the header");
+        header.count = 2000;
+        block[..RevokeHeader::LEN].copy_from_slice(&header.bytes());
         assert_eq!(revokes(&block, &narrow), Err(BadCount(2000)));
     }
 
@@ -351,10 +629,10 @@ mod tests {
         let mut block = [0u8; 1024];
         assert!(!tail_ok(&block, &sb3));
         let crc = crc32c_without(&[sb3.uuid()], &block, 1020);
-        put(&mut block, 1020, crc);
+        crate::wire::write_u32(&mut block[1020..], crc);
         assert!(tail_ok(&block, &sb3));
         let crc = crc32c_without(&[sb3.uuid()], &block, COMMIT_CHECKSUM_AT);
-        put(&mut block, COMMIT_CHECKSUM_AT, crc);
+        crate::wire::write_u32(&mut block[COMMIT_CHECKSUM_AT..], crc);
         assert!(commit_ok(&block, &sb3));
         let none = sb(0);
         assert!(tail_ok(&[0; 1024], &none) && commit_ok(&[0; 1024], &none));
