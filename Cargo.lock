@@ -1347,6 +1347,7 @@ name = "ferric-devicetree"
 version = "0.1.0"
 dependencies = [
  "fdt",
+ "simple_endian",
 ]
 
 [[package]]

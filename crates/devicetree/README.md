@@ -9,6 +9,10 @@ vendor its source.
 
 The adapter checks header block extents before the parser performs its offset
 arithmetic and validates structure/property names in fallible byte-aligned mode.
+Its big-endian FDT wire records are defined once with `simple_endian`'s
+`Endianize` derive and decoded through the crate's `no_std` slice codec
+(`io-core`, never `io-std`); literal-byte fixtures pin the header, reservation
+entry, structure token and property header layouts.
 It provides borrowed nodes/properties, console aliases and suffixes, phandles,
 complete ancestor traversal and bounded standard `reg`/`ranges` decoding.
 Optional invalid properties return `None`; iterators stop at invalid entries.
