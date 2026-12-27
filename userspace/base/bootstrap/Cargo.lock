@@ -35,6 +35,7 @@ dependencies = [
  "redox-rt",
  "redox-scheme",
  "redox_syscall",
+ "simple_endian",
  "slab",
 ]
 
