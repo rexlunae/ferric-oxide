@@ -24,7 +24,7 @@ log.workspace = true
 pathdiff = "0.2.1"
 plain.workspace = true
 # Both byte orders for ELF `e_entry` parsing in `src/lib.rs`; `io-std` stays off.
-simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls", "both_endian", "byte_impls", "io-core"] }
+simple_endian.workspace = true
 twox-hash = "1.6"
 
 redox-initfs = {path = ".."}

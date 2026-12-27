@@ -229,7 +229,7 @@ fn allocate_and_write_link(state: &mut State, link: &Path) -> Result<WriteResult
 
 fn allocate_and_write_dir(state: &mut State, dir: &[Entry]) -> Result<WriteResult> {
     let entry_size =
-        u16::try_from(size_of::<initfs::DirEntry>()).context("entry size too large")?;
+        u16::try_from(size_of::<initfs::DirEntryWire>()).context("entry size too large")?;
     let entry_count = u16::try_from(dir.len()).context("too many subdirectories")?;
 
     let entry_table_length = u32::from(entry_count)
@@ -298,10 +298,11 @@ fn allocate_and_write_dir(state: &mut State, dir: &[Entry]) -> Result<WriteResul
             (offset, name_len)
         };
         {
-            let mut direntry_buf = [0_u8; size_of::<initfs::DirEntry>()];
+            let mut direntry_buf = [0_u8; size_of::<initfs::DirEntryWire>()];
 
-            let direntry = plain::from_mut_bytes::<initfs::DirEntry>(&mut direntry_buf)
-                .expect("expected dir entry struct to have alignment 1, and buffer size to match");
+            let direntry = plain::from_mut_bytes::<initfs::DirEntryWire>(&mut direntry_buf).expect(
+                "expected dir entry wire type to have alignment 1, and buffer size to match",
+            );
 
             log::debug!(
                 "Linking inode {} into dir entry index {}, file name `{}`",
@@ -310,11 +311,11 @@ fn allocate_and_write_dir(state: &mut State, dir: &[Entry]) -> Result<WriteResul
                 String::from_utf8_lossy(&entry.name)
             );
 
-            *direntry = initfs::DirEntry {
-                inode: inode.into(),
-                name_len: name_len.into(),
-                name_offset: initfs::Offset(name_offset.into()),
-            };
+            *direntry = initfs::DirEntryWire::from(initfs::DirEntry {
+                inode,
+                name_len,
+                name_offset,
+            });
 
             write_all_at(
                 &state.file,
@@ -331,7 +332,7 @@ fn allocate_and_write_dir(state: &mut State, dir: &[Entry]) -> Result<WriteResul
         offset: entry_table_offset,
     })
 }
-fn allocate_contents(state: &mut State, dir: &[Entry]) -> Result<initfs::U16> {
+fn allocate_contents(state: &mut State, dir: &[Entry]) -> Result<u16> {
     let write_result = allocate_and_write_dir(state, dir)
         .context("failed to allocate and write all directories and files")?;
 
@@ -339,7 +340,7 @@ fn allocate_contents(state: &mut State, dir: &[Entry]) -> Result<initfs::U16> {
         .inode_table
         .allocate(initfs::InodeType::Dir, write_result);
 
-    Ok(root_inode.into())
+    Ok(root_inode)
 }
 
 struct InodeTable {
@@ -361,9 +362,9 @@ impl InodeTable {
     fn allocate(&mut self, ty: initfs::InodeType, write_result: WriteResult) -> u16 {
         let inode = self.entries.len();
         self.entries.push(initfs::InodeHeader {
-            type_: (ty as u32).into(),
-            length: initfs::Length(write_result.size.into()),
-            offset: initfs::Offset(write_result.offset.into()),
+            type_: ty as u32,
+            length: write_result.size,
+            offset: write_result.offset,
         });
         inode.try_into().expect("inode count too large")
     }
@@ -372,7 +373,7 @@ impl InodeTable {
 fn write_inode_table(state: &mut State) -> Result<initfs::Offset> {
     log::debug!("there are {} inodes", state.inode_table.count());
 
-    let inode_size: u32 = size_of::<initfs::InodeHeader>()
+    let inode_size: u32 = size_of::<initfs::InodeHeaderWire>()
         .try_into()
         .expect("inode header length cannot fit within u32");
 
@@ -388,12 +389,12 @@ fn write_inode_table(state: &mut State) -> Result<initfs::Offset> {
 
     for (i, inode) in state.inode_table.entries.iter().enumerate() {
         // TODO: Use main buffer and write in bulk.
-        let mut inode_buf = [0_u8; size_of::<initfs::InodeHeader>()];
+        let mut inode_buf = [0_u8; size_of::<initfs::InodeHeaderWire>()];
 
-        let inode_hdr = plain::from_mut_bytes::<initfs::InodeHeader>(&mut inode_buf)
-            .expect("expected inode struct to have alignment 1, and buffer size to match");
+        let inode_hdr = plain::from_mut_bytes::<initfs::InodeHeaderWire>(&mut inode_buf)
+            .expect("expected inode wire type to have alignment 1, and buffer size to match");
 
-        *inode_hdr = *inode;
+        *inode_hdr = initfs::InodeHeaderWire::from(*inode);
 
         log::debug!(
             "Writing inode index {} from offset {}",
@@ -408,8 +409,6 @@ fn write_inode_table(state: &mut State) -> Result<initfs::Offset> {
         )
         .context("failed to write inode struct to disk image")?;
     }
-
-    let inode_table_offset = initfs::Offset(inode_table_offset.into());
 
     Ok(inode_table_offset)
 }
@@ -533,24 +532,23 @@ pub fn build_initfs(
     let inode_table_offset = write_inode_table(&mut state)?;
 
     {
-        let mut header_bytes = [0_u8; size_of::<initfs::Header>()];
-        let header = plain::from_mut_bytes(&mut header_bytes)
-            .expect("expected header size to be sufficient and alignment to be 1");
+        let mut header_bytes = [0_u8; size_of::<initfs::HeaderWire>()];
+        let header = plain::from_mut_bytes::<initfs::HeaderWire>(&mut header_bytes)
+            .expect("expected header wire type to be sufficient and alignment to be 1");
 
-        *header = initfs::Header {
-            magic: initfs::Magic(initfs::MAGIC),
-            inode_count: state.inode_table.count().into(),
+        *header = initfs::HeaderWire::from(initfs::Header {
+            magic: initfs::MAGIC,
+            inode_count: state.inode_table.count(),
             inode_table_offset,
-            bootstrap_entry: bootstrap_entry.into(),
+            bootstrap_entry,
             initfs_size: state
                 .file
                 .metadata()
                 .context("failed to get initfs size")?
-                .len()
-                .into(),
-            page_size: PAGE_SIZE.into(),
+                .len(),
+            page_size: PAGE_SIZE,
             root_inode,
-        };
+        });
         write_all_at(&state.file, &header_bytes, header_offset, "writing header")
             .context("failed to write header")?;
     }
