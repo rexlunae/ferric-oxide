@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use redox_initfs::types as initfs;
+use simple_endian::{BigEndian, FromSlice, LittleEndian};
 
 const KIBIBYTE: u64 = 1024;
 const MEBIBYTE: u64 = KIBIBYTE * 1024;
@@ -566,23 +567,84 @@ fn elf_entry(data: &[u8]) -> u64 {
     assert!(&data[..4] == b"\x7FELF");
     match (data[4], data[5]) {
         // 32-bit, little endian
-        (1, 1) => u32::from_le_bytes(
-            <[u8; 4]>::try_from(&data[0x18..0x18 + 4]).expect("conversion cannot fail"),
-        ) as u64,
+        (1, 1) => LittleEndian::<u32>::read_from_slice(&data[0x18..0x18 + 4])
+            .expect("conversion cannot fail")
+            .to_native() as u64,
         // 32-bit, big endian
-        (1, 2) => u32::from_be_bytes(
-            <[u8; 4]>::try_from(&data[0x18..0x18 + 4]).expect("conversion cannot fail"),
-        ) as u64,
+        (1, 2) => BigEndian::<u32>::read_from_slice(&data[0x18..0x18 + 4])
+            .expect("conversion cannot fail")
+            .to_native() as u64,
         // 64-bit, little endian
-        (2, 1) => u64::from_le_bytes(
-            <[u8; 8]>::try_from(&data[0x18..0x18 + 8]).expect("conversion cannot fail"),
-        ),
+        (2, 1) => LittleEndian::<u64>::read_from_slice(&data[0x18..0x18 + 8])
+            .expect("conversion cannot fail")
+            .to_native(),
         // 64-bit, big endian
-        (2, 2) => u64::from_be_bytes(
-            <[u8; 8]>::try_from(&data[0x18..0x18 + 8]).expect("conversion cannot fail"),
-        ),
+        (2, 2) => BigEndian::<u64>::read_from_slice(&data[0x18..0x18 + 8])
+            .expect("conversion cannot fail")
+            .to_native(),
         (ei_class, ei_data) => {
             panic!("Unsupported ELF EI_CLASS {} EI_DATA {}", ei_class, ei_data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elf_entry;
+
+    const ELF32_LE: [u8; 0x1c] = [
+        0x7f, 0x45, 0x4c, 0x46, // "\x7FELF"
+        1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // EI_CLASS=32-bit, EI_DATA=little endian
+        0, 0, 0, 0, 0, 0, 0, 0, // e_type, e_machine, e_version
+        0x44, 0x33, 0x22, 0x11, // e_entry = 0x11223344
+    ];
+
+    const ELF32_BE: [u8; 0x1c] = [
+        0x7f, 0x45, 0x4c, 0x46, // "\x7FELF"
+        1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // EI_CLASS=32-bit, EI_DATA=big endian
+        0, 0, 0, 0, 0, 0, 0, 0, // e_type, e_machine, e_version
+        0xa1, 0xb2, 0xc3, 0xd4, // e_entry = 0xA1B2C3D4
+    ];
+
+    const ELF64_LE: [u8; 0x20] = [
+        0x7f, 0x45, 0x4c, 0x46, // "\x7FELF"
+        2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // EI_CLASS=64-bit, EI_DATA=little endian
+        0, 0, 0, 0, 0, 0, 0, 0, // e_type, e_machine, e_version
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // e_entry = 0x0102030405060708
+    ];
+
+    const ELF64_BE: [u8; 0x20] = [
+        0x7f, 0x45, 0x4c, 0x46, // "\x7FELF"
+        2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // EI_CLASS=64-bit, EI_DATA=big endian
+        0, 0, 0, 0, 0, 0, 0, 0, // e_type, e_machine, e_version
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, // e_entry = 0x8899AABBCCDDEEFF
+    ];
+
+    #[test]
+    fn decodes_little_endian_elf_entry() {
+        assert_eq!(elf_entry(&ELF32_LE), 0x1122_3344);
+        assert_eq!(elf_entry(&ELF64_LE), 0x0102_0304_0506_0708);
+    }
+
+    #[test]
+    fn decodes_big_endian_elf_entry() {
+        assert_eq!(elf_entry(&ELF32_BE), 0xa1b2_c3d4);
+        assert_eq!(elf_entry(&ELF64_BE), 0x8899_aabb_ccdd_eeff);
+    }
+
+    #[test]
+    #[should_panic(expected = "Unsupported ELF EI_CLASS 3 EI_DATA 1")]
+    fn rejects_unsupported_elf_class() {
+        let mut elf = ELF32_LE;
+        elf[4] = 3;
+        elf_entry(&elf);
+    }
+
+    #[test]
+    #[should_panic(expected = "Unsupported ELF EI_CLASS 1 EI_DATA 0")]
+    fn rejects_unsupported_elf_data() {
+        let mut elf = ELF32_LE;
+        elf[5] = 0;
+        elf_entry(&elf);
     }
 }
