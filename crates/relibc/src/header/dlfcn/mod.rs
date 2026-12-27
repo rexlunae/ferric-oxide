@@ -17,7 +17,7 @@ use crate::{
     c_str::CStr,
     ld_so::{
         dso::DSO,
-        linker::{DlError, Resolve, ScopeKind},
+        linker::{DlError, Resolve, ScopeKind, complete_unload_batch},
         tcb::Tcb,
     },
     platform::types::{c_char, c_int, c_void},
@@ -114,17 +114,13 @@ pub unsafe extern "C" fn dlopen(cfilename: *const c_char, flags: c_int) -> *mut 
         }
     };
 
-    let Some(tcb) = (unsafe { Tcb::current() }) else {
-        ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
-        return ptr::null_mut();
-    };
-
-    if tcb.linker_ptr.is_null() {
+    let linker_ptr = unsafe { Tcb::current_linker_ptr() };
+    if linker_ptr.is_null() {
         ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
         return ptr::null_mut();
     }
 
-    let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+    let mut linker = unsafe { (*linker_ptr).lock() };
 
     match linker.load_library(filename, resolve, scope, noload) {
         Ok(handle) => Arc::into_raw(handle).cast::<c_void>().cast_mut(),
@@ -150,17 +146,13 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     // FIXME(andypython): just call obj.scope.get_sym() directly or search the
     // global scope.  The rest is unnecessary as Linker::get_sym() does not
     // depend on the Linker state.
-    let Some(tcb) = (unsafe { Tcb::current() }) else {
-        ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
-        return ptr::null_mut();
-    };
-
-    if tcb.linker_ptr.is_null() {
+    let linker_ptr = unsafe { Tcb::current_linker_ptr() };
+    if linker_ptr.is_null() {
         ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
         return ptr::null_mut();
     }
 
-    let linker = unsafe { (*tcb.linker_ptr).lock() };
+    let linker = unsafe { (*linker_ptr).lock() };
 
     match linker.get_sym(handle, symbol_str) {
         Some(sym) => sym,
@@ -174,12 +166,8 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dlclose.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
-    let Some(tcb) = (unsafe { Tcb::current() }) else {
-        ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
-        return -1;
-    };
-
-    if tcb.linker_ptr.is_null() {
+    let linker_ptr = unsafe { Tcb::current_linker_ptr() };
+    if linker_ptr.is_null() {
         ERROR.store(ERROR_NOT_SUPPORTED.as_ptr() as usize, Ordering::SeqCst);
         return -1;
     };
@@ -190,13 +178,12 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     }
 
     let mut to_drop = {
-        let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+        let mut linker = unsafe { (*linker_ptr).lock() };
         let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
         linker.unload(obj)
     };
     while !to_drop.is_empty() {
-        drop(to_drop);
-        to_drop = unsafe { (*tcb.linker_ptr).lock().finish_drop_and_drain() };
+        to_drop = unsafe { complete_unload_batch(&*linker_ptr, to_drop) };
     }
     0
 }

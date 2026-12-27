@@ -3,7 +3,7 @@
 //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/pthread.h.html>.
 
 use alloc::collections::LinkedList;
-use core::{cell::Cell, ptr::NonNull};
+use core::ptr::NonNull;
 
 use crate::{
     error::Errno,
@@ -315,55 +315,10 @@ pub unsafe extern "C" fn pthread_testcancel() {
 }
 
 // Must be the same struct as defined in the pthread_cleanup_push macro.
-#[repr(C)]
-pub(crate) struct CleanupLinkedListEntry {
-    routine: extern "C" fn(*mut c_void),
-    arg: *mut c_void,
-    prev: *const c_void,
-}
-
-impl CleanupLinkedListEntry {
-    pub(crate) const fn new(routine: extern "C" fn(*mut c_void), arg: *mut c_void) -> Self {
-        Self {
-            routine,
-            arg,
-            prev: core::ptr::null(),
-        }
-    }
-}
-
-#[thread_local]
-pub(crate) static CLEANUP_LL_HEAD: Cell<*const CleanupLinkedListEntry> =
-    Cell::new(core::ptr::null());
-
-// TODO: unwind? setjmp/longjmp?
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_push(new_entry: *mut c_void) {
-    let new_entry = unsafe { &mut *new_entry.cast::<CleanupLinkedListEntry>() };
-
-    new_entry.prev = CLEANUP_LL_HEAD.get().cast();
-    CLEANUP_LL_HEAD.set(new_entry);
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __relibc_internal_pthread_cleanup_pop(execute: c_int) {
-    let prev_head = unsafe { CLEANUP_LL_HEAD.get().read() };
-    CLEANUP_LL_HEAD.set(prev_head.prev.cast());
-
-    if execute != 0 {
-        (prev_head.routine)(prev_head.arg);
-    }
-}
+pub mod cleanup;
+pub use cleanup::*;
 
 pub(crate) unsafe fn run_destructor_stack() {
     unsafe { crate::cxa::__cxa_thread_finalize() };
-
-    let mut ptr = CLEANUP_LL_HEAD.get();
-
-    while !ptr.is_null() {
-        let entry = unsafe { ptr.read() };
-        ptr = entry.prev.cast();
-
-        (entry.routine)(entry.arg);
-    }
+    unsafe { cleanup::run_cleanup_handlers() };
 }

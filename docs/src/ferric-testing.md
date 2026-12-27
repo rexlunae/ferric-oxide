@@ -800,8 +800,9 @@ mapping length), the search paths
 a library is in none of, or why an opened object could not be loaded (invalid
 ELF headers, a missing `PT_LOAD` or `PT_DYNAMIC` segment, an invalid dynamic
 segment or section with the `object` crate's error, a segment outside the file
-or the mapping, or the `mmap` of its segments with the requested length and
-errno). `dlerror` returns a distinct message for each of these load failures
+or the mapping, a relocation failure with the `object` crate's error, or the
+`mmap` of its segments with the requested length and errno). `dlerror` returns
+a distinct message for each of these load failures
 instead of one generic "malformed" message. Thus an `ENOMEM` while loading a library does not by
 itself establish physical memory exhaustion or even that `open` failed. The next
 occurrence names the file and error without `LD_DEBUG`. Context is carried
@@ -830,8 +831,47 @@ needs (`image::loaded_len`): on hand-built objects (segment contents, a note aft
 the last load segment, a program header table that ends last, a segment past the
 end of the file, and headers the probe cannot parse, including `PN_XNUM`), and on
 the test binary itself, whose mapping must cover every segment and stop before
-its section headers. Platform I/O, file guards, errno storage
-and its message table use host adapters; this is not an end-to-end dynamic-link
+its section headers. It also runs the actual `DSO::new` path against hand-built
+objects: a load that fails after mapping unmaps its segment mapping and leaves no
+`_r_debug` link-map entry, a successful load registers an entry until the DSO is
+dropped, and caller-mapped `base_addr` memory is never unmapped by the loader.
+With the actual `Linker`, `dlfcn` and a host filesystem of hand-built ELF
+objects, it also checks that a final or deferred `dlclose` runs `DT_FINI`
+destructors while the link-map entry is still present and the debugger state is
+`RtConsistent`, announces `RtDelete` and then `RtConsistent` while removing the
+link-map entry before the mapping is unmapped, takes the loader lock only once
+for a batch release and never between its destructors, holds the loader lock
+during the unload rendezvous, and never reports `RtConsistent` over a
+concurrently started `RtAdd` transaction. A destructor that exits a worker
+thread mid-batch through `pthread_exit` keeps the detached batch mapped through
+the remaining pthread cleanup handlers and pthread key destructor passes, then
+releases it after the last key destructor pass, leaving the finalized objects
+detached from `_r_debug`, unmapped, and the pending-drop bookkeeping balanced. A
+pthread key destructor implemented in a `dlclose`d library therefore observes
+its library still mapped and registered while it runs, and the library is
+unmapped only after the destructor returns. When a deferred batch drops and releases local-scope references or drains
+newly unreferenced dependencies (including a library closed normally by a peer
+thread while this worker exited mid-finalizer), those newly drained libraries
+run their finalizers outside the loader lock—along with any pthread key
+destructors those finalizers register within the shared
+`PTHREAD_DESTRUCTOR_ITERATIONS` budget—before their link-map entries are
+removed and their mappings are unmapped; only unstarted objects inside the
+interrupted batch itself are marked handled without running finalizers.
+Deferred exit batches are released one at a time from the shared thread-exit
+queue: when a dependency finalizer exits the thread through `pthread_exit`
+while multiple batches are queued, later batches stay in that queue and the
+release pass `pthread_exit` runs before exiting still detaches and unmaps them
+instead of stranding them on the abandoned stack, and because the cleanup
+stack pops each entry before invoking it, recursive `pthread_exit` does not
+re-run earlier cleanup handlers. Once the queue is empty, the release pass
+drops its heap allocation so a worker that deferred an unload retains no queue
+buffer at thread exit; the host test checks that the thread-local queue has
+zero retained capacity after release. It also checks that failed-load cleanup preserves the
+enclosing `RtAdd` transaction, and that a failed
+`RTLD_GLOBAL` load rolls back dependencies it promoted so
+`dlsym(RTLD_DEFAULT, ...)` does not expose previously local symbols while
+entries that were already global stay visible. Platform I/O, file guards
+and errno storage use host adapters; this is not an end-to-end dynamic-link
 or guest-boot test.
 
 relibc's `pthread_create` (and so Rust's `thread::spawn`) reports every

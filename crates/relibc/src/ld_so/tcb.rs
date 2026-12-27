@@ -116,9 +116,28 @@ impl Tcb {
         Ok(&mut *tcb_ptr)
     }
 
+    /// Get a raw pointer to the current TCB without forming a reference.
+    pub unsafe fn current_ptr() -> Option<*mut Self> {
+        unsafe { GenericTcb::<OsSpecific>::current_ptr().map(|ptr| ptr.cast::<Self>()) }
+    }
+
+    /// Reads the current thread's linker mutex pointer without forming a
+    /// reference to the TCB, so it stays valid across operations that drop
+    /// DSOs and read the TCB again.
+    ///
+    /// Returns null when the current thread has no TCB or no linker installed.
+    pub unsafe fn current_linker_ptr() -> *const Mutex<Linker> {
+        let Some(tcb) = (unsafe { Self::current_ptr() }) else {
+            return ptr::null();
+        };
+        // SAFETY: `current_ptr` returns this thread's live TCB; reading the
+        // pointer field does not create a reference to the TCB.
+        unsafe { ptr::addr_of!((*tcb).linker_ptr).read() }
+    }
+
     /// Get the current TCB
     pub unsafe fn current() -> Option<&'static mut Self> {
-        unsafe { Some(&mut *GenericTcb::<OsSpecific>::current_ptr()?.cast()) }
+        unsafe { Some(&mut *Self::current_ptr()?) }
     }
 
     /// A slice for all of the TLS data

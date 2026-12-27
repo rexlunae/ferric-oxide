@@ -17,7 +17,7 @@ use crate::{
     },
     ld_so::{
         dso::{DSO, ProgramHeader},
-        linker::Linker,
+        linker::{Linker, complete_unload_batch},
         tcb::Tcb,
     },
     platform::types::{c_char, c_int, c_void, size_t},
@@ -57,12 +57,12 @@ extern "C" fn phdr_iter_cleanup(arg: *mut c_void) {
     // so deferred `dlclose` unloads observe true reference counts.
     state.objects.clear();
     let mut to_drop = unsafe { (*state.linker_ptr).lock().end_phdr_iter() };
-    // Drop detached DSOs outside the linker mutex so library destructors can
-    // safely invoke `dlsym`/`dlopen`/`dlclose` without deadlocking, then
-    // re-check deferred dependencies whose local-scope references just dropped.
+    // Finish detached DSOs outside the linker mutex: their finalizers run
+    // while the link-map entries are still present, then each batch is
+    // announced and unmapped under the loader lock. Re-check deferred
+    // dependencies whose local-scope references just dropped.
     while !to_drop.is_empty() {
-        drop(to_drop);
-        to_drop = unsafe { (*state.linker_ptr).lock().finish_drop_and_drain() };
+        to_drop = unsafe { complete_unload_batch(&*state.linker_ptr, to_drop) };
     }
 }
 

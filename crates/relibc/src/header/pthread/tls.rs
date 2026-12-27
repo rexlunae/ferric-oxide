@@ -8,7 +8,7 @@ use super::{c_int, c_void, pthread_key_t};
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -26,6 +26,8 @@ struct Record {
 
 #[thread_local]
 static VALUES: RefCell<BTreeMap<pthread_key_t, Record>> = RefCell::new(BTreeMap::new());
+#[thread_local]
+static REMAINING_DTOR_PASSES: Cell<i64> = Cell::new(PTHREAD_DESTRUCTOR_ITERATIONS);
 static KEYS: Mutex<BTreeMap<pthread_key_t, Dtor>> = Mutex::new(BTreeMap::new());
 static NEXTKEY: AtomicUsize = AtomicUsize::new(1);
 
@@ -98,8 +100,16 @@ pub unsafe extern "C" fn pthread_key_delete(key: pthread_key_t) -> c_int {
     0
 }
 
-pub(crate) unsafe fn run_all_destructors() {
-    for _ in 0..PTHREAD_DESTRUCTOR_ITERATIONS {
+/// Runs pending non-null pthread key destructors for the calling thread,
+/// sharing the [`PTHREAD_DESTRUCTOR_ITERATIONS`] budget across initial exit,
+/// late dependency finalizers, and any recursive `pthread_exit`.
+///
+/// The budget decrements before invoking the first destructor in a pass so
+/// recursive `pthread_exit` cannot exceed the iteration bound, and once
+/// exhausted no later recursive exit will call into an already-unmapped
+/// library.
+pub(crate) unsafe fn run_pending_destructors() {
+    while REMAINING_DTOR_PASSES.get() > 0 {
         let mut any_run = false;
         let dtors = {
             let keys = KEYS.lock();
@@ -119,14 +129,31 @@ pub(crate) unsafe fn run_all_destructors() {
                 }
                 record.data = ptr::null_mut();
                 drop(values);
+                if !any_run {
+                    any_run = true;
+                    REMAINING_DTOR_PASSES.set(REMAINING_DTOR_PASSES.get() - 1);
+                }
                 dtor(val);
-                any_run = true;
             }
         }
 
         if !any_run {
             break;
         }
+    }
+}
+
+/// Runs every non-null pthread key destructor for the calling thread, up to
+/// `PTHREAD_DESTRUCTOR_ITERATIONS` passes.
+///
+/// This is the last destructor pass of thread exit. Once it finishes, any
+/// loader unload batches deferred during thread exit are announced and unmapped
+/// (see `release_deferred_exit_unloads`). Cleanup handlers and key destructors
+/// that ran earlier may execute code in those libraries, so the release waits
+/// until no destructor pass remains.
+pub(crate) unsafe fn run_all_destructors() {
+    unsafe {
+        run_pending_destructors();
     }
 
     // According to POSIX (issue 8): If even after
@@ -135,4 +162,14 @@ pub(crate) unsafe fn run_all_destructors() {
     // implementation-defined. We can choose to stop calling them or continue
     // calling them until none are left. Both musl and glibc choose to stop
     // calling them so we do the same.
+
+    // Thread-exit ordering: no library may be unmapped while a cleanup handler
+    // or pthread key destructor that can execute its code remains. The cleanup
+    // stack ran before this function and the key destructor passes above just
+    // finished, so any unload batches deferred on this thread (a finalizer that
+    // called `pthread_exit`, or a destructor that called `dlclose`) can now be
+    // detached, unmapped, and balanced.
+    unsafe {
+        crate::ld_so::linker::release_deferred_exit_unloads();
+    }
 }

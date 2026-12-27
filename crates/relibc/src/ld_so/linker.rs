@@ -5,6 +5,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::cell::{Cell, RefCell};
 use object::elf;
 #[cfg(not(target_arch = "x86"))]
 use object::{
@@ -22,11 +23,15 @@ use crate::{
     header::{
         dl_tls::{__tls_get_addr, dl_tls_index},
         fcntl,
+        pthread::{
+            __relibc_internal_pthread_cleanup_pop, __relibc_internal_pthread_cleanup_push,
+            CleanupLinkedListEntry,
+        },
         unistd::F_OK,
     },
     ld_so::dso::{Dyn, SymbolBinding},
     platform::types::c_void,
-    sync::rwlock::RwLock,
+    sync::{Mutex, rwlock::RwLock},
 };
 
 #[cfg(not(target_arch = "x86"))]
@@ -36,7 +41,7 @@ use crate::{ld_so::dso::resolve_sym, platform::types::c_uint};
 use super::dso::Rela;
 use super::{
     access::accessible,
-    debug::{_dl_debug_state, _r_debug, RTLDState},
+    debug::{_r_debug, RTLDState, notify_debugger},
     dso::{DSO, ProgramHeader},
     image,
     tcb::{Master, Tcb},
@@ -302,6 +307,25 @@ pub struct Linker {
 
 const ROOT_ID: usize = 1;
 
+/// Keeps `_r_debug` in the adding state for the duration of a load and
+/// restores the consistent state on success, error, or unwinding.
+struct DebugStateGuard;
+
+impl DebugStateGuard {
+    fn new() -> Self {
+        _r_debug.lock().state = RTLDState::RtAdd;
+        notify_debugger();
+        Self
+    }
+}
+
+impl Drop for DebugStateGuard {
+    fn drop(&mut self) {
+        _r_debug.lock().state = RTLDState::RtConsistent;
+        notify_debugger();
+    }
+}
+
 impl Linker {
     pub fn new(me: Me, config: Config) -> Self {
         Self {
@@ -346,25 +370,34 @@ impl Linker {
     /// snapshot `Vec<Arc<DSO>>`, detaching any deferred `dlclose` unloads once
     /// no active iteration snapshots remain.
     ///
-    /// Returns detached `Arc<DSO>` handles for the caller to drop **after**
-    /// releasing the linker mutex so library destructors (`DSO::drop`) can
-    /// safely call `dlsym`/`dlopen`/`dlclose` without deadlocking. When the
-    /// returned `Vec` is non-empty, the caller must drop it outside the mutex
-    /// and call [`Self::finish_drop_and_drain`] in a loop until empty so
-    /// dependencies previously retained by the dropped objects' local scopes
-    /// are also unloaded.
+    /// Returns detached `Arc<DSO>` handles for the caller to pass to
+    /// [`complete_unload_batch`] **after** releasing the linker mutex. That
+    /// function runs the objects' finalizers outside the mutex so they can
+    /// safely call `dlsym`/`dlopen`/`dlclose`, then announces and unmaps the
+    /// whole batch under the loader lock. Continue while the returned `Vec` is
+    /// non-empty so dependencies previously retained by the dropped objects'
+    /// local scopes are also unloaded.
     #[must_use]
     pub fn end_phdr_iter(&mut self) -> Vec<Arc<DSO>> {
         self.phdr_iter_depth = self.phdr_iter_depth.saturating_sub(1);
         self.drain_deferred_unloads()
     }
 
-    /// Marks the caller's previous non-empty detached batch as dropped outside
-    /// the linker mutex, then drains any newly eligible deferred unloads.
+    /// Marks the caller's previous non-empty detached batch as freed, then
+    /// drains any newly eligible deferred unloads. Called by
+    /// [`complete_unload_batch`] while it holds the loader lock.
     #[must_use]
     pub fn finish_drop_and_drain(&mut self) -> Vec<Arc<DSO>> {
         self.pending_drop_depth = self.pending_drop_depth.saturating_sub(1);
         self.drain_deferred_unloads()
+    }
+
+    /// Number of detached batches awaiting [`Self::finish_drop_and_drain`],
+    /// for host tests that check a thread exit inside a batch finalizer
+    /// restores the bookkeeping.
+    #[cfg(test)]
+    pub fn pending_drop_depth(&self) -> usize {
+        self.pending_drop_depth
     }
 
     /// Drains any pending deferred unloads whose reference count has reached 1
@@ -516,9 +549,11 @@ impl Linker {
     }
 
     /// Detaches `obj` (and any dependencies that become unreferenced) from the
-    /// linker tables and returns the owning `Arc<DSO>` handles so the caller
-    /// can drop them (running `DT_FINI`/`DT_FINI_ARRAY` destructors) after
-    /// releasing the linker mutex.
+    /// linker tables and returns the owning `Arc<DSO>` handles. The caller
+    /// must release the linker mutex and pass the handles to
+    /// [`complete_unload_batch`], which runs `DT_FINI`/`DT_FINI_ARRAY`
+    /// destructors while the link-map entries are still visible to debuggers
+    /// and then announces and unmaps the batch under the loader lock.
     #[must_use]
     pub fn unload(&mut self, obj: Arc<DSO>) -> Vec<Arc<DSO>> {
         let mut to_drop = Vec::new();
@@ -588,6 +623,9 @@ impl Linker {
             }
             self.name_to_object_id_map.remove(&obj.name);
             assert!(Arc::strong_count(&obj) == 1);
+            // Keep the link-map entry until `complete_unload_batch` has run the
+            // object's finalizers; it then detaches/announces under the loader
+            // lock before unmapping the batch.
             to_drop.push(obj);
         }
     }
@@ -616,9 +654,36 @@ impl Linker {
             Resolve::Now
         };
 
-        _r_debug.lock().state = RTLDState::RtAdd;
-        _dl_debug_state();
+        let _debug_state = DebugStateGuard::new();
+        let saved_next_object_id = self.next_object_id;
+        let saved_next_tls_module_id = self.next_tls_module_id;
+        let saved_tls_size = self.tls_size;
+        let saved_global_scope_len = match *GLOBAL_SCOPE.read() {
+            Scope::Global { ref objs } => objs.len(),
+            _ => unreachable!(),
+        };
 
+        let result = self.load_object_inner(path, runpath, base_addr, dlopened, resolve, scope);
+        if result.is_err() {
+            self.restore_load_state(
+                saved_next_object_id,
+                saved_next_tls_module_id,
+                saved_tls_size,
+                saved_global_scope_len,
+            );
+        }
+        result
+    }
+
+    fn load_object_inner(
+        &mut self,
+        path: &str,
+        runpath: Option<&str>,
+        base_addr: Option<usize>,
+        dlopened: bool,
+        resolve: Resolve,
+        scope: ScopeKind,
+    ) -> Result<Arc<DSO>> {
         let mut new_objects = Vec::new();
         let mut objects_data = Vec::new();
         let mut tcb_masters = Vec::new();
@@ -747,10 +812,11 @@ impl Linker {
         }
 
         for (i, obj) in new_objects.iter().enumerate() {
-            obj.relocate(objects_data[i].as_deref(), resolve).unwrap();
+            obj.relocate(objects_data[i].as_deref(), resolve)
+                .map_err(DlError::Relocate)?;
         }
 
-        for obj in new_objects.into_iter() {
+        for obj in new_objects {
             // SAFETY: `obj` and its dependencies have been successfuly loaded.
             unsafe {
                 obj.mark_ready();
@@ -759,10 +825,28 @@ impl Linker {
             self.register_object(obj);
         }
 
-        _r_debug.lock().state = RTLDState::RtConsistent;
-        _dl_debug_state();
-
         Ok(loaded_dso)
+    }
+
+    /// Restores loader counters and rolls back global-scope additions made by a
+    /// failed load.
+    fn restore_load_state(
+        &mut self,
+        next_object_id: usize,
+        next_tls_module_id: usize,
+        tls_size: usize,
+        global_scope_len: usize,
+    ) {
+        self.next_object_id = next_object_id;
+        self.next_tls_module_id = next_tls_module_id;
+        self.tls_size = tls_size;
+        if let Scope::Global { objs } = &mut *GLOBAL_SCOPE.write() {
+            // A load only appends to the global scope. Truncating removes new
+            // entries and dependencies promoted by the failed load, while
+            // keeping entries that were already global.
+            objs.truncate(global_scope_len);
+            objs.retain(|obj| obj.strong_count() > 0);
+        }
     }
 
     fn register_object(&mut self, obj: Arc<DSO>) {
@@ -1034,6 +1118,275 @@ impl Linker {
             println!("[ld.so]: ==============================");
         }
     }
+}
+
+/// A detached unload batch whose release belongs to the exiting thread and is
+/// deferred until all cleanup handlers and pthread key destructors have run.
+struct DeferredExitUnload {
+    linker: *const Mutex<Linker>,
+    batch: Vec<Arc<DSO>>,
+}
+
+/// True once the calling thread has started its exit destructor passes.
+///
+/// While set, [`complete_unload_batch`] queues detached batches instead of
+/// unmapping them, so code reached by later cleanup handlers or pthread key
+/// destructors stays mapped.
+#[thread_local]
+static THREAD_IS_EXITING: Cell<bool> = Cell::new(false);
+
+/// Batches detached while this thread is exiting, to be announced and unmapped
+/// by [`release_deferred_exit_unloads`] after the last destructor pass.
+#[thread_local]
+static DEFERRED_EXIT_UNLOADS: RefCell<Vec<DeferredExitUnload>> = RefCell::new(Vec::new());
+
+/// Retained heap capacity of the calling thread's deferred-exit unload queue,
+/// for host tests that check release frees the buffer once the queue drains.
+#[cfg(test)]
+pub(crate) fn deferred_exit_unload_queue_capacity() -> usize {
+    DEFERRED_EXIT_UNLOADS.borrow().capacity()
+}
+
+/// Marks the calling thread as running its exit destructor passes.
+///
+/// `exit_current_thread` calls this before the pthread cleanup stack runs. Until
+/// [`release_deferred_exit_unloads`] runs, no library unloaded on this thread is
+/// unmapped, so pthread cleanup handlers and key destructors that still have to
+/// run can execute code in it.
+pub(crate) fn begin_thread_exit() {
+    THREAD_IS_EXITING.set(true);
+}
+
+/// Queues a detached batch for release after the exiting thread's destructor
+/// passes.
+fn defer_exit_unload(linker: *const Mutex<Linker>, batch: Vec<Arc<DSO>>) {
+    if batch.is_empty() {
+        return;
+    }
+    DEFERRED_EXIT_UNLOADS
+        .borrow_mut()
+        .push(DeferredExitUnload { linker, batch });
+}
+
+/// Announces and unmaps every detached batch deferred on the calling thread.
+///
+/// `run_all_destructors` calls this after all pthread key destructor passes have
+/// finished, which is also after `exit_current_thread` finished the pthread
+/// cleanup stack. Only then can no pending cleanup handler or key destructor
+/// execute code in the deferred libraries. Each batch is released under one
+/// loader-lock acquisition: this performs the `_r_debug` rendezvous, removes the
+/// link-map entries, unmaps the objects when their last references drop, and
+/// balances the pending-drop bookkeeping for this batch and every dependency
+/// drained when it drops.
+///
+/// Dropping a deferred batch can release local-scope references and drain newly
+/// unreferenced libraries from `self.deferred_unloads` (including libraries
+/// closed normally by another thread). Those newly drained objects always run
+/// their finalizers outside the loader lock before their link-map entries are
+/// removed and their mappings are unmapped, even when the preceding batch was
+/// queued after a `pthread_exit` mid-finalizer.
+///
+/// Batches are taken from [`DEFERRED_EXIT_UNLOADS`] one at a time. If a
+/// dependency finalizer calls `pthread_exit`, the cleanup handler requeues only
+/// the active batch and the later queued batches remain in this shared queue
+/// for the release pass that `pthread_exit` runs before exiting, instead of
+/// being stranded on the abandoned stack. Once the queue is empty, the release
+/// pass drops its heap allocation so an exiting worker retains no queue buffer.
+///
+/// # Safety
+///
+/// Must only be called by the exiting thread after its last destructor pass, at
+/// a point where it holds no loader lock.
+pub(crate) unsafe fn release_deferred_exit_unloads() {
+    loop {
+        // Take only the next batch so later batches stay in the shared queue
+        // while a finalizer below may exit the thread through `pthread_exit`.
+        let deferred = {
+            let mut queue = DEFERRED_EXIT_UNLOADS.borrow_mut();
+            if queue.is_empty() {
+                // Thread exit does not drop this thread-local, so an emptied
+                // vector would leak its heap buffer for every worker that
+                // deferred an unload.
+                drop(core::mem::take(&mut *queue));
+                break;
+            }
+            queue.remove(0)
+        };
+        let DeferredExitUnload {
+            linker: linker_ptr,
+            mut batch,
+        } = deferred;
+        // SAFETY: the linker was live when the batch was detached and still
+        // owns this thread's loader for the rest of the exit sequence.
+        let linker = unsafe { &*linker_ptr };
+        let mut pending_finalizers = false;
+        loop {
+            if pending_finalizers {
+                // Newly drained objects (dependencies released by this batch's
+                // local scopes or deferred closes from peer threads) still run
+                // their finalizers outside the loader lock while their link-map
+                // entries are still registered, followed by any pthread key
+                // destructors those finalizers registered before unmapping.
+                batch = run_batch_finalizers(linker_ptr, batch, true);
+                if batch.is_empty() {
+                    break;
+                }
+            }
+            let mut guard = linker.lock();
+            for obj in &batch {
+                obj.detach_debug();
+            }
+            drop(batch);
+            batch = guard.finish_drop_and_drain();
+            drop(guard);
+            if batch.is_empty() {
+                break;
+            }
+            pending_finalizers = true;
+        }
+    }
+}
+
+/// Owns a detached unload batch while finalizers run, so a `pthread_exit` from
+/// inside a destructor still releases the batch instead of abandoning it on the
+/// exiting thread's stack.
+struct UnloadBatchState {
+    linker: *const Mutex<Linker>,
+    batch: Vec<Arc<DSO>>,
+    /// Number of objects whose finalizer has been started. `run_fini_once`
+    /// marks an object before calling user code, so objects below this index
+    /// must never run a destructor again and objects at or above it never
+    /// started one.
+    started: usize,
+    /// Prevents the thread-exit handler from releasing the batch twice if the
+    /// exiting thread's destructor stack walks it more than once.
+    released: bool,
+}
+
+/// Queues a detached batch when the thread exits from inside one of its
+/// finalizers (`pthread_exit`).
+///
+/// The exiting thread cannot safely run more user destructors, so unstarted
+/// objects are marked handled and the batch is moved to this thread's deferred
+/// exit queue instead of being detached and unmapped here. Cleanup handlers
+/// below this entry and all pthread key destructor passes have not run yet and
+/// may execute code in these libraries, so unmapping waits for
+/// [`release_deferred_exit_unloads`] after the last destructor pass. Keeping the
+/// batch mapped preserves the finalizer-before-`_r_debug`-detach ordering.
+extern "C" fn thread_exit_unload_cleanup(arg: *mut c_void) {
+    let state = unsafe { &mut *arg.cast::<UnloadBatchState>() };
+    if state.released {
+        return;
+    }
+    state.released = true;
+    for obj in state.batch.get(state.started..).unwrap_or_default() {
+        obj.skip_fini();
+    }
+    let batch = core::mem::take(&mut state.batch);
+    defer_exit_unload(state.linker, batch);
+}
+
+/// Runs every finalizer in `batch` outside the loader lock while a thread-exit
+/// cleanup handler owns the batch.
+///
+/// If a finalizer (or, when `run_exit_key_dtors` is set, a pthread key
+/// destructor registered by a late dependency finalizer) exits the thread
+/// through `pthread_exit`, the handler moves the batch to
+/// [`DEFERRED_EXIT_UNLOADS`] instead of stranding it on the exiting thread's
+/// stack. When `run_exit_key_dtors` is `true`, any pending pthread key
+/// destructors registered by those finalizers run while the batch is still
+/// mapped and owned by the cleanup handler, sharing the thread's
+/// `PTHREAD_DESTRUCTOR_ITERATIONS` budget. Returns the batch once all
+/// finalizers (and any late key destructors) return normally.
+fn run_batch_finalizers(
+    linker: *const Mutex<Linker>,
+    batch: Vec<Arc<DSO>>,
+    run_exit_key_dtors: bool,
+) -> Vec<Arc<DSO>> {
+    let mut state = UnloadBatchState {
+        linker,
+        batch,
+        started: 0,
+        released: false,
+    };
+    let state_ptr: *mut UnloadBatchState = &raw mut state;
+    let mut cleanup_entry =
+        CleanupLinkedListEntry::new(thread_exit_unload_cleanup, state_ptr.cast::<c_void>());
+    // SAFETY: `cleanup_entry` and `state` live on this frame until the handler
+    // is popped below, and the handler asserts ownership of the batch before
+    // any finalizer can run.
+    unsafe {
+        __relibc_internal_pthread_cleanup_push((&raw mut cleanup_entry).cast::<c_void>());
+    }
+
+    let count = unsafe { (*state_ptr).batch.len() };
+    for index in 0..count {
+        // SAFETY: every object in the batch is still mapped unless the
+        // cleanup handler releases the batch after this thread exits, and the
+        // raw pointer access avoids holding a borrow across user code.
+        unsafe {
+            (*state_ptr).started = index + 1;
+            let batch = &(*state_ptr).batch;
+            let obj = Arc::as_ptr(&batch[index]);
+            (*obj).run_fini_once();
+        }
+    }
+
+    if run_exit_key_dtors {
+        // Run any pthread key destructors registered by the late finalizers
+        // above while this batch is still mapped, registered in `_r_debug`, and
+        // owned by the cleanup handler.
+        unsafe {
+            crate::header::pthread::tls::run_pending_destructors();
+        }
+    }
+
+    // Finalizers returned normally: remove the thread-exit handler without
+    // running it.
+    unsafe {
+        __relibc_internal_pthread_cleanup_pop(0);
+    }
+    state.released = true;
+    core::mem::take(unsafe { &mut (*state_ptr).batch })
+}
+
+/// Finishes a detached unload batch returned by [`Linker::unload`],
+/// [`Linker::end_phdr_iter`], or [`Linker::finish_drop_and_drain`].
+///
+/// Runs every object's `DT_FINI`/`DT_FINI_ARRAY` finalizers without holding the
+/// loader lock, while each object is still mapped and its `_r_debug` link-map
+/// entry is still registered and the debugger state is consistent. A debugger
+/// therefore keeps the object's symbols and breakpoints available until its
+/// destructors have actually run. The batch is owned by a thread-exit cleanup
+/// handler for the duration of the finalizers, so a destructor that calls
+/// `pthread_exit` still detaches and unmaps the already-finalized objects and
+/// restores the pending-drop bookkeeping. On normal return the function
+/// acquires the loader lock once for the whole batch to announce
+/// `RtDelete`/`RtConsistent`, remove the link-map entries, and unmap the
+/// objects, and returns the next detached batch (dependencies released when
+/// this batch dropped) for the caller to repeat.
+///
+/// If this thread is exiting (after `begin_thread_exit`), the batch is queued
+/// for release by `release_deferred_exit_unloads` instead, because cleanup
+/// handlers and pthread key destructors that still have to run may execute code
+/// in it. Because every finalizer returned normally, that release runs any
+/// dependency finalizers the batch's local scopes kept alive once the batch
+/// drops.
+pub fn complete_unload_batch(linker: &Mutex<Linker>, batch: Vec<Arc<DSO>>) -> Vec<Arc<DSO>> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let batch = run_batch_finalizers(core::ptr::from_ref(linker), batch, false);
+    if THREAD_IS_EXITING.get() {
+        defer_exit_unload(core::ptr::from_ref(linker), batch);
+        return Vec::new();
+    }
+    let mut linker = linker.lock();
+    for obj in &batch {
+        obj.detach_debug();
+    }
+    drop(batch);
+    linker.finish_drop_and_drain()
 }
 
 // GOT[1] = object_id

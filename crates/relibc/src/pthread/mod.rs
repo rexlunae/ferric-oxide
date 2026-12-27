@@ -352,6 +352,15 @@ pub unsafe fn testcancel() {
 }
 
 pub unsafe fn exit_current_thread(retval: Retval) -> ! {
+    // Thread-exit ordering contract: libraries detached by `dlclose` whose
+    // finalizers run on this thread (or that are unloaded by a destructor) must
+    // stay mapped and attached to `_r_debug` until every cleanup handler and
+    // pthread key destructor pass has finished, because any of them may still
+    // execute code in those libraries. `begin_thread_exit` makes the loader
+    // queue such batches; `run_all_destructors` releases them after the last
+    // key destructor pass.
+    crate::ld_so::linker::begin_thread_exit();
+
     // Run pthread_cleanup_push/pthread_cleanup_pop destructors.
     unsafe { header::run_destructor_stack() };
 
