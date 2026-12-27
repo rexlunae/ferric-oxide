@@ -19,6 +19,9 @@ dependencies = [
 [[package]]
 name = "ferric-iommu"
 version = "0.1.0"
+dependencies = [
+ "simple_endian",
+]
 
 [[package]]
 name = "ferric-iommu-test"

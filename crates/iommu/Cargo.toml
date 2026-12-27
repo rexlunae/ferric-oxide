@@ -6,6 +6,12 @@ license = "MIT"
 description = "The kernel iommu scheme's interface, PCI requester-ID alias rules and the I/O page-table and IOVA code shared by the VT-d and AMD-Vi backends"
 
 [dependencies]
+# Little-endian wire records (`#[derive(Endianize)]`): the derive, endian wrappers, integer
+# and byte impls, and the no_std slice read/write codec. Written here rather than inherited from
+# the host workspace because recipes build this crate through symlinks outside it; keep the
+# version in step with the root Cargo.toml's [workspace.dependencies].
+# Never enable `io-std`: features unify across the graph and this crate is `no_std`.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 
 [dev-dependencies]
 # Shared crates are also consumed through recipe symlinks outside the host workspace.
