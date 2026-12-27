@@ -1527,6 +1527,7 @@ name = "ferric-procinfo"
 version = "0.1.0"
 dependencies = [
  "ferric-procinfo",
+ "simple_endian",
 ]
 
 [[package]]

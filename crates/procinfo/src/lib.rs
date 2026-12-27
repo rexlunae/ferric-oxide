@@ -52,7 +52,10 @@
 extern crate alloc;
 
 use core::fmt;
+use core::mem::offset_of;
 use core::str::FromStr;
+
+use simple_endian::{Endianize, FromSlice};
 
 /// The file's name in the `sys` scheme: `/scheme/sys/proc`.
 pub const SYS_FILE: &str = "proc";
@@ -416,6 +419,71 @@ const BIAS_BYTES: usize = size_of::<u64>();
 /// The longest [`ImageRecord`] in bytes.
 pub const MAX_IMAGE_RECORD: usize = BIAS_BYTES + MAX_IMAGE_PATH;
 
+/// The little-endian wire layout of an [`ImageRecord`]'s fixed prefix: the load bias.
+///
+/// The path follows these bytes as raw UTF-8; only the bias is endian-sensitive.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct ImageRecordHeader {
+    base: u64,
+}
+
+const _: () = assert!(size_of::<ImageRecordHeaderWire>() == BIAS_BYTES);
+
+impl ImageRecordHeader {
+    /// Reads the header from its little-endian wire bytes.
+    fn read(bytes: &[u8; BIAS_BYTES]) -> Self {
+        Self::from(ImageRecordHeaderWire {
+            base: field(bytes, offset_of!(ImageRecordHeaderWire, base)),
+        })
+    }
+
+    /// The header's little-endian wire bytes.
+    fn bytes(self) -> [u8; BIAS_BYTES] {
+        let wire = ImageRecordHeaderWire::from(self);
+        let mut out = [0; BIAS_BYTES];
+        put(&mut out, offset_of!(ImageRecordHeaderWire, base), wire.base);
+        out
+    }
+}
+
+/// Reads one endian-wrapped field from its offset in a fixed record.
+fn field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one endian-wrapped field at its offset in a fixed record.
+fn put<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = Sink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a field's little-endian bytes into a fixed record.
+struct Sink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for Sink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
 /// What a loader writes to the [`IMAGES_HANDLE`] to record one image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageRecord<'a> {
@@ -458,7 +526,7 @@ impl<'a> ImageRecord<'a> {
             return Err(RecordError::Path);
         }
         let (bias, rest) = out.split_at_mut(BIAS_BYTES);
-        bias.copy_from_slice(&self.base.to_le_bytes());
+        bias.copy_from_slice(&ImageRecordHeader { base: self.base }.bytes());
         rest[..path.len()].copy_from_slice(path);
         Ok(BIAS_BYTES + path.len())
     }
@@ -476,7 +544,7 @@ impl<'a> ImageRecord<'a> {
             return Err(RecordError::Path);
         }
         Ok(Self {
-            base: u64::from_le_bytes(*bias),
+            base: ImageRecordHeader::read(bias).base,
             path: core::str::from_utf8(path).map_err(|_| RecordError::Path)?,
         })
     }
@@ -1018,7 +1086,7 @@ mod tests {
         };
         let len = record.encode(&mut buf).expect("fits");
         assert_eq!(len, 8 + record.path.len());
-        assert_eq!(buf[..8], 0x7f12_3000u64.to_le_bytes());
+        assert_eq!(buf[..8], [0x00, 0x30, 0x12, 0x7f, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(ImageRecord::decode(&buf[..len]), Ok(record));
 
         let long = "x".repeat(MAX_IMAGE_PATH + 1);
