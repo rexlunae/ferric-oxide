@@ -17,6 +17,9 @@ gix = { workspace = true, features = ["blocking-network-client"] }
 gix-error = "0.5"
 gix-transport = { version = "0.61", default-features = false, features = ["http-client"] }
 semver.workspace = true
+# The fox-tree/1 little-endian length fields (`#[derive(Endianize)]` and the
+# no_std `FromSlice` slice codec).
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "byte_impls", "io-core"] }
 ssh-key.workspace = true
 thiserror = { workspace = true, features = ["std"] }
 # HTTP and HTTPS on every target, Redox included. rustls uses ring:

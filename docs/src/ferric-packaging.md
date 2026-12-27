@@ -420,7 +420,11 @@ A `fox-attestation/1` file (`fox_core::attestation`) records:
 `tree_blake3` is the `fox-tree/1` hash (`fox_git`): BLAKE3 over every file,
 symlink and submodule of the commit in byte order of their paths, each with
 a kind byte and length-prefixed path and contents, so git's SHA-1 ids are
-not the only thing naming the source. `feature_set_hash` is BLAKE3 over the
+not the only thing naming the source. The fixed kind/path-length prefix and
+content-length field are little-endian `simple_endian` `Endianize` wire
+records (`#[endian(le)]`, the 9-byte header packed), serialized through its
+allocation-free `no_std` slice codec; literal-byte fixtures pin both
+directions. `feature_set_hash` is BLAKE3 over the
 sorted enabled features and the `Cargo.lock` hash. `entries_blake3` does not
 depend on the signing key, so a rebuilder signing with its own key can still
 show it produced the same files. `fox_build::reattest` does that: it
