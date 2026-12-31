@@ -1549,6 +1549,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "simple_endian",
 ]
 
 [[package]]

@@ -23,6 +23,13 @@
 //! after the SQ ([`Layout`]). Both sides compute the layout from the entry counts, so neither
 //! reads it back from memory the other side can write.
 //!
+//! # Byte order
+//!
+//! The header and entries are native-endian 64-bit words shared by both sides on the same
+//! machine and accessed atomically, not a byte stream. [`MAGIC`] is the one fixed little-endian
+//! word in the header: written as a little-endian word it spells `b"FRNG\0\0\0\0"`, which the
+//! literal-byte fixture tests pin in both directions.
+//!
 //! # Asynchronous chains
 //!
 //! A chain whose first SQE has [`SqeFlags::ASYNC`](crate::SqeFlags::ASYNC) is handed to the
@@ -78,8 +85,8 @@ pub const RING_PATH: &str = "ring";
 /// The page size the ring memory is made of.
 pub const PAGE_SIZE: usize = 4096;
 
-/// The first header word: `FRNG` in ASCII, little-endian.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"FRNG\0\0\0\0");
+/// The first header word: `b"FRNG\0\0\0\0"` as a little-endian word.
+pub const MAGIC: u64 = 0x474e_5246;
 
 /// The layout and entry format version this crate describes.
 pub const VERSION: u64 = 1;
@@ -627,5 +634,42 @@ mod tests {
         assert_eq!(NotifyMode::SqPoll.fallback(), Some(NotifyMode::Event));
         assert_eq!(NotifyMode::Event.fallback(), None);
         assert_eq!(NotifyMode::from_raw(3), None);
+    }
+
+    #[test]
+    fn magic_has_literal_little_endian_bytes() {
+        use simple_endian::{FromSlice, LittleEndian};
+
+        const FIXTURE: [u8; 8] = [0x46, 0x52, 0x4e, 0x47, 0, 0, 0, 0];
+
+        struct Sink<'a> {
+            bytes: &'a mut [u8],
+            written: usize,
+        }
+
+        impl Extend<u8> for Sink<'_> {
+            fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+                for byte in iter {
+                    self.bytes[self.written] = byte;
+                    self.written += 1;
+                }
+            }
+        }
+
+        let mut encoded = [0u8; 8];
+        let mut sink = Sink {
+            bytes: &mut encoded,
+            written: 0,
+        };
+        LittleEndian::<u64>::from(MAGIC)
+            .write_to_extend(&mut sink)
+            .expect("a u64 fits its little-endian bytes");
+        assert_eq!(sink.written, 8);
+        assert_eq!(encoded, FIXTURE);
+        assert_eq!(FIXTURE, *b"FRNG\0\0\0\0");
+
+        let decoded = LittleEndian::<u64>::read_from_slice(&FIXTURE)
+            .expect("the fixture is one little-endian word");
+        assert_eq!(decoded.to_native(), MAGIC);
     }
 }

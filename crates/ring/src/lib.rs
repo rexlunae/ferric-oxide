@@ -9,7 +9,9 @@
 //! schemes and run without a return to the submitter.
 //!
 //! - [`abi`] has the `kernel.ring` scheme's name, number and calls, the [`NotifyMode`]s, and
-//!   the memory [`Layout`] both sides compute from the entry counts.
+//!   the memory [`Layout`] both sides compute from the entry counts. The header and entries
+//!   are native-endian 64-bit words accessed atomically on the same machine; the magic word
+//!   is pinned as the little-endian spelling `b"FRNG\0\0\0\0"`.
 //! - [`entry`] has the [`Sqe`] and [`Cqe`] formats and the checks that turn an SQE into an
 //!   [`Op`].
 //! - [`queue`] has the single-producer, single-consumer [`Producer`] and [`Consumer`] over
