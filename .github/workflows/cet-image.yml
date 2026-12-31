@@ -65,6 +65,11 @@ jobs:
           "$HOME/.cargo/bin/rustup" show active-toolchain
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # The kernel's build script assembles the AP trampoline with nasm, which
+      # the base container image does not ship.
+      - name: Install nasm
+        run: command -v nasm >/dev/null || (apt-get update -q && apt-get install -y -q --no-install-recommends nasm)
+
       - name: Install cbindgen
         run: command -v cbindgen || "$HOME/.cargo/bin/cargo" install --locked cbindgen
 
