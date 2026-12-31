@@ -1803,6 +1803,7 @@ dependencies = [
  "gix-transport",
  "rustls",
  "semver",
+ "simple_endian",
  "ssh-key",
  "tempfile",
  "thiserror 2.0.17",

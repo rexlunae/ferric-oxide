@@ -36,6 +36,12 @@
 //! to the same bytes. Modes other than the four above do not occur in git
 //! trees and are rejected.
 //!
+//! The fixed fields are little-endian `simple_endian` wire records
+//! (`#[derive(Endianize)]` with `#[endian(le)]`), serialized through its
+//! allocation-free `no_std` slice codec: the 9-byte kind/path-length header
+//! is packed so the two fields stay adjacent, and the content length is its
+//! own 8-byte record. Literal-byte fixtures pin both encodings.
+//!
 //! # Export
 //!
 //! [`Repository::export`] writes a commit's tree into an empty directory and
@@ -74,6 +80,7 @@ pub use tag::{SignatureFormat, Tag, TagSigner, tag_version};
 
 use std::fs;
 use std::io;
+use std::mem::{offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -82,6 +89,7 @@ use fox_core::Blake3Digest;
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::object::tree::EntryKind;
+use simple_endian::{Endianize, FromSlice};
 
 /// Bytes hashed before the first entry.
 const TREE_CONTEXT: &[u8] = b"fox-tree/1\0";
@@ -470,6 +478,118 @@ impl Repository {
     }
 }
 
+/// The little-endian wire layout of a `fox-tree/1` entry's fixed prefix:
+/// the kind byte followed by the 8-byte path length.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C, packed)]
+struct EntryHeader {
+    kind: u8,
+    path_len: u64,
+}
+
+/// The little-endian wire layout of the 8-byte length written before a
+/// `fox-tree/1` content block.
+#[derive(Endianize, Clone, Copy, Debug, PartialEq, Eq)]
+#[endian(le)]
+#[repr(C)]
+struct ContentLength {
+    len: u64,
+}
+
+/// The width of an [`EntryHeader`] in bytes.
+const ENTRY_HEADER_BYTES: usize = size_of::<u8>() + size_of::<u64>();
+
+/// The width of a [`ContentLength`] in bytes.
+const CONTENT_LENGTH_BYTES: usize = size_of::<u64>();
+
+const _: () = {
+    assert!(size_of::<EntryHeaderWire>() == ENTRY_HEADER_BYTES);
+    assert!(offset_of!(EntryHeaderWire, kind) == 0);
+    assert!(offset_of!(EntryHeaderWire, path_len) == size_of::<u8>());
+    assert!(size_of::<ContentLengthWire>() == CONTENT_LENGTH_BYTES);
+    assert!(offset_of!(ContentLengthWire, len) == 0);
+};
+
+/// Reads one wire field from its offset in a fixed little-endian record.
+#[cfg(test)]
+fn read_field<T: FromSlice>(bytes: &[u8], offset: usize) -> T {
+    T::read_from_slice(&bytes[offset..]).expect("a wire field fits its fixed-size record")
+}
+
+/// Writes one wire field at its offset in a fixed little-endian record.
+fn put_field<T: FromSlice>(bytes: &mut [u8], offset: usize, value: T) {
+    let mut sink = SliceSink {
+        bytes: &mut bytes[offset..],
+        written: 0,
+    };
+    value
+        .write_to_extend(&mut sink)
+        .expect("a wire field fits its fixed-size record");
+    assert_eq!(
+        sink.written,
+        size_of::<T>(),
+        "a wire field writes its whole fixed width"
+    );
+}
+
+/// Collects a wire field's little-endian bytes into a fixed record.
+struct SliceSink<'a> {
+    bytes: &'a mut [u8],
+    written: usize,
+}
+
+impl Extend<u8> for SliceSink<'_> {
+    fn extend<T: IntoIterator<Item = u8>>(&mut self, iter: T) {
+        for byte in iter {
+            self.bytes[self.written] = byte;
+            self.written += 1;
+        }
+    }
+}
+
+impl EntryHeader {
+    /// The header's little-endian wire bytes.
+    fn bytes(self) -> [u8; ENTRY_HEADER_BYTES] {
+        let wire = EntryHeaderWire::from(self);
+        let mut out = [0; ENTRY_HEADER_BYTES];
+        put_field(&mut out, offset_of!(EntryHeaderWire, kind), wire.kind);
+        put_field(
+            &mut out,
+            offset_of!(EntryHeaderWire, path_len),
+            wire.path_len,
+        );
+        out
+    }
+
+    /// Reads the header from its little-endian wire bytes.
+    #[cfg(test)]
+    fn read(bytes: &[u8; ENTRY_HEADER_BYTES]) -> Self {
+        Self::from(EntryHeaderWire {
+            kind: read_field(bytes, offset_of!(EntryHeaderWire, kind)),
+            path_len: read_field(bytes, offset_of!(EntryHeaderWire, path_len)),
+        })
+    }
+}
+
+impl ContentLength {
+    /// The length's little-endian wire bytes.
+    fn bytes(self) -> [u8; CONTENT_LENGTH_BYTES] {
+        let wire = ContentLengthWire::from(self);
+        let mut out = [0; CONTENT_LENGTH_BYTES];
+        put_field(&mut out, offset_of!(ContentLengthWire, len), wire.len);
+        out
+    }
+
+    /// Reads a content length from its little-endian wire bytes.
+    #[cfg(test)]
+    fn read(bytes: &[u8; CONTENT_LENGTH_BYTES]) -> Self {
+        Self::from(ContentLengthWire {
+            len: read_field(bytes, offset_of!(ContentLengthWire, len)),
+        })
+    }
+}
+
 /// Streams entries into the `fox-tree/1` hash.
 struct TreeHasher(blake3::Hasher);
 
@@ -481,10 +601,16 @@ impl TreeHasher {
     }
 
     fn add(&mut self, entry: &Entry, content: &[u8]) {
-        self.0.update(&[entry.kind.tag()]);
-        self.0.update(&(entry.path.len() as u64).to_le_bytes());
+        let header = EntryHeader {
+            kind: entry.kind.tag(),
+            path_len: entry.path.len() as u64,
+        };
+        self.0.update(&header.bytes());
         self.0.update(&entry.path);
-        self.0.update(&(content.len() as u64).to_le_bytes());
+        let length = ContentLength {
+            len: content.len() as u64,
+        };
+        self.0.update(&length.bytes());
         self.0.update(content);
     }
 
@@ -571,6 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn entry_header_has_literal_little_endian_bytes() {
+        let header = EntryHeader {
+            kind: b'f',
+            path_len: 0x0102_0304_0506_0708,
+        };
+        let fixture = [b'f', 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        assert_eq!(header.bytes(), fixture);
+        assert_eq!(EntryHeader::read(&fixture), header);
+
+        let executable = EntryHeader {
+            kind: b'x',
+            path_len: 5,
+        };
+        let fixture = [b'x', 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(executable.bytes(), fixture);
+        assert_eq!(EntryHeader::read(&fixture), executable);
+    }
+
+    #[test]
+    fn content_length_has_literal_little_endian_bytes() {
+        let length = ContentLength {
+            len: 0x0102_0304_0506_0708,
+        };
+        let fixture = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        assert_eq!(length.bytes(), fixture);
+        assert_eq!(ContentLength::read(&fixture), length);
+
+        let small = ContentLength { len: 11 };
+        let fixture = [0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(small.bytes(), fixture);
+        assert_eq!(ContentLength::read(&fixture), small);
+    }
+
+    #[test]
     fn hash_encoding_is_length_prefixed() {
         let entry = |path: &str| Entry {
             path: path.into(),
@@ -585,5 +745,23 @@ mod tests {
 
         // An empty tree hashes to the context alone.
         assert_eq!(TreeHasher::new().finish(), Blake3Digest::of(TREE_CONTEXT));
+    }
+
+    #[test]
+    fn hash_input_has_literal_little_endian_lengths() {
+        let entry = Entry {
+            path: "ab".into(),
+            kind: Kind::Executable,
+            id: ObjectId::null(gix::hash::Kind::Sha1),
+        };
+        let mut hasher = TreeHasher::new();
+        hasher.add(&entry, b"c");
+
+        let mut input = b"fox-tree/1\0".to_vec();
+        input.extend_from_slice(&[
+            b'x', 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'a', b'b', 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, b'c',
+        ]);
+        assert_eq!(hasher.finish(), Blake3Digest::of(&input));
     }
 }
