@@ -17,10 +17,7 @@ use crate::{
     },
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     cpu_stats,
-    memory::{
-        allocate_p2frame, deallocate_p2frame, Enomem, Frame, FrameAllocated, RaiiFrame, RmmA,
-        RmmArch, PAGE_SIZE,
-    },
+    memory::{Enomem, Frame, FrameAllocated, RaiiFrame, RmmA, RmmArch, PAGE_SIZE},
     percpu::PercpuBlock,
     scheme::{CallerCtx, FileHandle, SchemeId},
     sync::{CleanLockToken, LockToken, RwLock, L1, L3, L4, L5},
@@ -28,6 +25,9 @@ use crate::{
 };
 
 use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+
+#[cfg(not(test))]
+use crate::memory::{allocate_p2frame, deallocate_p2frame};
 
 use super::{
     empty_cr3,
@@ -926,6 +926,7 @@ pub struct Kstack {
     shadow: Option<crate::arch::shstk::ShadowStack>,
 }
 impl Kstack {
+    #[cfg(not(test))]
     pub fn new() -> Result<Self, Enomem> {
         let must_be_zero = true;
         #[cfg_attr(not(shstk_compiled), expect(unused_mut))]
@@ -952,6 +953,18 @@ impl Kstack {
         }
         Ok(this)
     }
+
+    /// Host tests only store the stack in a [`Context`]; no frame allocator is
+    /// initialized and the test never runs on or frees the stack.
+    #[cfg(test)]
+    pub fn new() -> Result<Self, Enomem> {
+        Ok(Self {
+            base: Frame::containing(crate::memory::PhysicalAddress::new(PAGE_SIZE << 4)),
+            #[cfg(shstk_compiled)]
+            shadow: None,
+        })
+    }
+
     /// Ferric Oxide: the stack's supervisor shadow stack, if this boot uses them.
     #[cfg(shstk_compiled)]
     pub fn shadow_stack(&self) -> Option<&crate::arch::shstk::ShadowStack> {
@@ -969,6 +982,7 @@ impl Kstack {
     }
 }
 
+#[cfg(not(test))]
 impl Drop for Kstack {
     fn drop(&mut self) {
         let range = self.initial_top().wrapping_sub(self.len())..self.initial_top();

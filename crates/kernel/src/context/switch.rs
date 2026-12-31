@@ -1754,9 +1754,19 @@ impl ContextSwitchPercpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{Context, ContextLock, Status, WeakContextRef};
+    use crate::context::{context::Kstack, Context, ContextLock, Status, WeakContextRef};
     use alloc::sync::Arc;
     use core::{cmp::Reverse, sync::atomic::Ordering};
+
+    fn test_context() -> ContextLock {
+        ContextLock::new(
+            Context::new(
+                None,
+                Kstack::new().expect("host test kernel stack cannot fail"),
+            )
+            .expect("host test context creation"),
+        )
+    }
 
     // FIXME: make this reusable to multiple tests
     #[cfg(test)]
@@ -1769,7 +1779,7 @@ mod tests {
             unsafe {
                 crate::percpu::init_tlb_shootdown(cpu.cpu_id, core::ptr::from_mut(cpu));
 
-                let idle_context = Arc::new(ContextLock::new(Context::new(None).unwrap()));
+                let idle_context = Arc::new(test_context());
                 cpu.switch_internals.set_idle_context(idle_context);
             }
 
@@ -1793,7 +1803,7 @@ mod tests {
 
     #[cfg(test)]
     pub fn new_context() -> Arc<ContextLock> {
-        Arc::new(ContextLock::new(Context::new(None).unwrap()))
+        Arc::new(test_context())
     }
 
     #[cfg(test)]
@@ -1860,7 +1870,6 @@ mod tests {
             cpu0,
             cpu0.cpu_id,
             1000,
-            Duration::from_nanos(100),
             ScheduleReason::Reconsider,
             false,
             &mut prev_guard_0,
@@ -1892,7 +1901,6 @@ mod tests {
             cpu0,
             cpu0.cpu_id,
             2000,
-            Duration::from_nanos(100),
             ScheduleReason::Reconsider,
             false,
             &mut prev_guard_0,
@@ -1914,7 +1922,6 @@ mod tests {
             cpu1,
             cpu1.cpu_id,
             2000,
-            Duration::from_nanos(100),
             ScheduleReason::Reconsider,
             false,
             &mut prev_guard_0,
@@ -1953,7 +1960,6 @@ mod tests {
             cpu1,
             cpu1.cpu_id,
             2000,
-            Duration::from_nanos(100),
             ScheduleReason::Reconsider,
             false,
             &mut prev_guard_0,
