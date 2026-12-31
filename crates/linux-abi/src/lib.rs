@@ -17,6 +17,15 @@
 //! - Linux `man-pages`: `syscall(2)`, `syscalls(2)`, `execve(2)`, `mmap(2)`,
 //!   `futex(2)`, `arch_prctl(2)`, `errno(3)`, `elf(5)`, `proc(5)`, `sysfs(5)`.
 //!
+//! # Wire layouts
+//!
+//! Multi-byte wire records are defined once with `#[derive(simple_endian::Endianize)]`
+//! and `#[endian(le)]`: the compact and extended `proc:<id>/abi` configuration headers
+//! here, and the ELF64 header, program header, note header, and GNU ABI-tag descriptor
+//! in [`elf`]. They are read and written field-by-field through `simple_endian`'s
+//! no_std `FromSlice` codec. This crate enables only simple_endian's `io-core` feature,
+//! never `io-std`, and keeps every wire layout little-endian.
+//!
 //! # Examples
 //!
 //! ```
@@ -38,6 +47,10 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+
+mod wire;
+
+use wire::record;
 
 pub mod arch;
 pub mod drm_evdev;
@@ -103,6 +116,10 @@ impl Abi {
 /// - Extended v2 (`>= 40` bytes): 40-byte little-endian header followed by
 ///   optional UTF-8 initial CWD bytes (trailing slice returned by
 ///   [`AbiConfig::from_wire_with_cwd`]).
+///
+/// The compact 9-byte payload and the 40-byte extended header are private
+/// `simple_endian` `Endianize` little-endian records read and written through the
+/// no_std `FromSlice` codec. The 1-byte form has only single-byte fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbiConfig {
     /// Target execution ABI personality.
@@ -148,6 +165,38 @@ pub enum AbiWireError {
 const ABI_CONFIG_V2_FLAG: u8 = 0x01;
 const ABI_CONFIG_NONE_FD: u64 = u64::MAX;
 
+record!(
+    /// The compact 9-byte `proc:<id>/abi` payload: ABI tag and little-endian initial `brk`.
+    #[repr(C, packed)]
+    AbiConfigCompact,
+    AbiConfigCompactWire,
+    AbiConfig::WIRE_LEN,
+    write,
+    {
+        abi: u8,
+        initial_brk: u64,
+    }
+);
+
+record!(
+    /// The 40-byte fixed header of the extended v2 `proc:<id>/abi` payload.
+    #[repr(C)]
+    AbiConfigExtended,
+    AbiConfigExtendedWire,
+    AbiConfig::EXTENDED_HEADER_LEN,
+    write,
+    {
+        abi: u8,
+        flag: u8,
+        reserved: u16,
+        umask: u32,
+        initial_brk: u64,
+        ns_fd: u64,
+        cwd_fd: u64,
+        proc_fd: u64,
+    }
+);
+
 impl AbiConfig {
     /// Size of the compact 9-byte wire representation.
     pub const WIRE_LEN: usize = 9;
@@ -169,47 +218,28 @@ impl AbiConfig {
 
     /// Encodes `self` into the compact 9-byte little-endian payload for
     /// `proc:<id>/abi`.
-    pub const fn to_wire(self) -> [u8; Self::WIRE_LEN] {
-        let b = self.initial_brk.to_le_bytes();
-        [
-            self.abi.to_wire(),
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-        ]
+    pub fn to_wire(self) -> [u8; Self::WIRE_LEN] {
+        AbiConfigCompact {
+            abi: self.abi.to_wire(),
+            initial_brk: self.initial_brk,
+        }
+        .bytes()
     }
 
     /// Encodes `self` into the 40-byte fixed header of the extended v2 wire
     /// format. Callers may append UTF-8 CWD bytes directly after this header.
     pub fn to_extended_header(self) -> [u8; Self::EXTENDED_HEADER_LEN] {
-        use simple_endian::LittleEndian;
-
-        let mut out = [0u8; Self::EXTENDED_HEADER_LEN];
-        out[0] = self.abi.to_wire();
-        out[1] = ABI_CONFIG_V2_FLAG;
-        let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
-            let le = LittleEndian::from(v);
-            if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
-                dst.copy_from_slice(&le.to_bits().to_ne_bytes());
-            }
-        };
-        let put_u64 = |buf: &mut [u8], off: usize, v: u64| {
-            let le = LittleEndian::from(v);
-            if let Some(dst) = buf.get_mut(off..off.saturating_add(8)) {
-                dst.copy_from_slice(&le.to_bits().to_ne_bytes());
-            }
-        };
-        put_u32(&mut out, 4, self.umask & 0o777);
-        put_u64(&mut out, 8, self.initial_brk);
-        put_u64(&mut out, 16, self.ns_fd.unwrap_or(ABI_CONFIG_NONE_FD));
-        put_u64(&mut out, 24, self.cwd_fd.unwrap_or(ABI_CONFIG_NONE_FD));
-        put_u64(&mut out, 32, self.proc_fd.unwrap_or(ABI_CONFIG_NONE_FD));
-        out
+        AbiConfigExtended {
+            abi: self.abi.to_wire(),
+            flag: ABI_CONFIG_V2_FLAG,
+            reserved: 0,
+            umask: self.umask & 0o777,
+            initial_brk: self.initial_brk,
+            ns_fd: self.ns_fd.unwrap_or(ABI_CONFIG_NONE_FD),
+            cwd_fd: self.cwd_fd.unwrap_or(ABI_CONFIG_NONE_FD),
+            proc_fd: self.proc_fd.unwrap_or(ABI_CONFIG_NONE_FD),
+        }
+        .bytes()
     }
 
     /// Encodes `self` together with an optional UTF-8 `cwd` path into a heap
@@ -232,52 +262,27 @@ impl AbiConfig {
     /// Returns [`AbiWireError`] if the payload length, ABI tag, flag byte, or
     /// trailing UTF-8 CWD slice is invalid.
     pub fn from_wire_with_cwd(bytes: &[u8]) -> Result<(Self, Option<&str>), AbiWireError> {
-        use simple_endian::LittleEndian;
-
-        let read_u32 = |off: usize| -> Result<u32, AbiWireError> {
-            let slice = bytes
-                .get(off..off.saturating_add(4))
-                .ok_or(AbiWireError::InvalidLength { len: bytes.len() })?;
-            let arr: [u8; 4] = slice
-                .try_into()
-                .map_err(|_| AbiWireError::InvalidLength { len: bytes.len() })?;
-            Ok(LittleEndian::from_bits(u32::from_ne_bytes(arr)).to_native())
-        };
-        let read_u64 = |off: usize| -> Result<u64, AbiWireError> {
-            let slice = bytes
-                .get(off..off.saturating_add(8))
-                .ok_or(AbiWireError::InvalidLength { len: bytes.len() })?;
-            let arr: [u8; 8] = slice
-                .try_into()
-                .map_err(|_| AbiWireError::InvalidLength { len: bytes.len() })?;
-            Ok(LittleEndian::from_bits(u64::from_ne_bytes(arr)).to_native())
-        };
-
         let first = *bytes
             .first()
             .ok_or(AbiWireError::InvalidLength { len: bytes.len() })?;
 
         match bytes.len() {
+            // One-byte payload: only the ABI tag is present; no multi-byte field to decode.
             1 => Ok((Self::new(Abi::from_wire(first)?, 0), None)),
             Self::WIRE_LEN => {
-                let abi = Abi::from_wire(first)?;
-                let brk = read_u64(1)?;
-                Ok((Self::new(abi, brk), None))
+                let header = AbiConfigCompact::read(bytes)
+                    .ok_or(AbiWireError::InvalidLength { len: bytes.len() })?;
+                let abi = Abi::from_wire(header.abi)?;
+                Ok((Self::new(abi, header.initial_brk), None))
             }
             len if len >= Self::EXTENDED_HEADER_LEN => {
                 let abi = Abi::from_wire(first)?;
-                let flag = *bytes
-                    .get(1)
+                let header = AbiConfigExtended::read(bytes)
                     .ok_or(AbiWireError::InvalidLength { len: bytes.len() })?;
-                if flag != ABI_CONFIG_V2_FLAG {
-                    return Err(AbiWireError::InvalidFlag { raw: flag });
+                if header.flag != ABI_CONFIG_V2_FLAG {
+                    return Err(AbiWireError::InvalidFlag { raw: header.flag });
                 }
-                let umask = read_u32(4)? & 0o777;
-                let initial_brk = read_u64(8)?;
                 let decode_fd = |v: u64| (v != ABI_CONFIG_NONE_FD).then_some(v);
-                let ns_fd = decode_fd(read_u64(16)?);
-                let cwd_fd = decode_fd(read_u64(24)?);
-                let proc_fd = decode_fd(read_u64(32)?);
                 let cwd_tail = bytes.get(Self::EXTENDED_HEADER_LEN..).unwrap_or(&[]);
                 let cwd = if cwd_tail.is_empty() {
                     None
@@ -287,11 +292,11 @@ impl AbiConfig {
                 Ok((
                     Self {
                         abi,
-                        initial_brk,
-                        umask,
-                        ns_fd,
-                        cwd_fd,
-                        proc_fd,
+                        initial_brk: header.initial_brk,
+                        umask: header.umask & 0o777,
+                        ns_fd: decode_fd(header.ns_fd),
+                        cwd_fd: decode_fd(header.cwd_fd),
+                        proc_fd: decode_fd(header.proc_fd),
                     },
                     cwd,
                 ))
@@ -313,6 +318,9 @@ impl AbiConfig {
 
 /// Snapshot read from `proc:<id>/abi`, carrying the context's active [`Abi`]
 /// and any Linux exit code or fatal termination signal recorded by the kernel.
+///
+/// The 3-byte layout contains only single-byte fields, so it stays a plain byte
+/// array with no endian-sensitive `simple_endian` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbiStatus {
     /// Active execution ABI personality.

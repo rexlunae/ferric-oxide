@@ -3,14 +3,18 @@
 //!
 //! Reference: ELF-64 Object File Format, System V AMD64 ABI §3.4 (Process
 //! Initialization), and AAPCS64 Linux ABI.
+//!
+//! The ELF64 file header, program header, note header, and GNU ABI-tag descriptor
+//! are defined once as private `simple_endian` `Endianize` little-endian records
+//! and decoded through its no_std `FromSlice` codec.
 
-use core::mem::{offset_of, size_of};
+use core::mem::size_of;
 
-use simple_endian::{Endianize, FromSlice, LittleEndian};
 use thiserror::Error;
 
 use crate::Abi;
 use crate::arch::Arch;
+use crate::wire::record;
 
 /// ELF magic bytes (`\x7fELF`).
 pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
@@ -138,161 +142,74 @@ pub const NT_GNU_ABI_TAG: u32 = 1;
 /// GNU ABI tag OS descriptor meaning Linux (`ELF_NOTE_OS_LINUX`).
 pub const GNU_ABI_OS_LINUX: u32 = 0;
 
-trait WireField: Sized {
-    fn read(bytes: &[u8]) -> Option<Self>;
-}
-
-impl WireField for u8 {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        bytes.first().copied()
+record!(
+    /// The little-endian 64-byte ELF-64 file header (`Elf64_Ehdr`).
+    #[repr(C)]
+    Elf64Header,
+    Elf64HeaderWire,
+    64,
+    {
+        e_ident: [u8; 16],
+        e_type: u16,
+        e_machine: u16,
+        e_version: u32,
+        e_entry: u64,
+        e_phoff: u64,
+        e_shoff: u64,
+        e_flags: u32,
+        e_ehsize: u16,
+        e_phentsize: u16,
+        e_phnum: u16,
+        e_shentsize: u16,
+        e_shnum: u16,
+        e_shstrndx: u16,
     }
-}
+);
 
-impl<T: simple_endian::SpecificEndian<T>> WireField for LittleEndian<T>
-where
-    Self: FromSlice,
-{
-    fn read(bytes: &[u8]) -> Option<Self> {
-        Self::read_from_slice(bytes).ok()
+record!(
+    /// The little-endian 56-byte ELF-64 program header (`Elf64_Phdr`).
+    #[repr(C)]
+    Elf64Phdr,
+    Elf64PhdrWire,
+    56,
+    {
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_vaddr: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+        p_align: u64,
     }
-}
+);
 
-impl<T: WireField + Copy + Default, const N: usize> WireField for [T; N] {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let mut out = [T::default(); N];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let offset = i.checked_mul(size_of::<T>())?;
-            *slot = T::read(bytes.get(offset..)?)?;
-        }
-        Some(out)
+record!(
+    /// The little-endian 12-byte ELF-64 note header (`Elf64_Nhdr`).
+    #[repr(C)]
+    Elf64Nhdr,
+    Elf64NhdrWire,
+    12,
+    {
+        n_namesz: u32,
+        n_descsz: u32,
+        n_type: u32,
     }
-}
+);
 
-#[derive(Endianize)]
-#[endian(le)]
-#[repr(C)]
-struct Elf64Header {
-    e_ident: [u8; 16],
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u64,
-    e_phoff: u64,
-    e_shoff: u64,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
-}
-
-const _: () = assert!(size_of::<Elf64HeaderWire>() == 64);
-
-impl Elf64Header {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.get(..size_of::<Elf64HeaderWire>())?;
-        let wire = Elf64HeaderWire {
-            e_ident: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_ident)..)?)?,
-            e_type: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_type)..)?)?,
-            e_machine: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_machine)..)?)?,
-            e_version: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_version)..)?)?,
-            e_entry: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_entry)..)?)?,
-            e_phoff: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phoff)..)?)?,
-            e_shoff: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shoff)..)?)?,
-            e_flags: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_flags)..)?)?,
-            e_ehsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_ehsize)..)?)?,
-            e_phentsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phentsize)..)?)?,
-            e_phnum: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_phnum)..)?)?,
-            e_shentsize: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shentsize)..)?)?,
-            e_shnum: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shnum)..)?)?,
-            e_shstrndx: WireField::read(bytes.get(offset_of!(Elf64HeaderWire, e_shstrndx)..)?)?,
-        };
-        Some(wire.into())
+record!(
+    /// The little-endian 16-byte GNU ABI-tag note descriptor (`NT_GNU_ABI_TAG`).
+    #[repr(C)]
+    GnuAbiTagDesc,
+    GnuAbiTagDescWire,
+    16,
+    {
+        os: u32,
+        major: u32,
+        minor: u32,
+        subminor: u32,
     }
-}
-
-#[derive(Endianize)]
-#[endian(le)]
-#[repr(C)]
-struct Elf64Phdr {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-}
-
-const _: () = assert!(size_of::<Elf64PhdrWire>() == 56);
-
-impl Elf64Phdr {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.get(..size_of::<Elf64PhdrWire>())?;
-        let wire = Elf64PhdrWire {
-            p_type: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_type)..)?)?,
-            p_flags: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_flags)..)?)?,
-            p_offset: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_offset)..)?)?,
-            p_vaddr: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_vaddr)..)?)?,
-            p_paddr: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_paddr)..)?)?,
-            p_filesz: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_filesz)..)?)?,
-            p_memsz: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_memsz)..)?)?,
-            p_align: WireField::read(bytes.get(offset_of!(Elf64PhdrWire, p_align)..)?)?,
-        };
-        Some(wire.into())
-    }
-}
-
-#[derive(Endianize)]
-#[endian(le)]
-#[repr(C)]
-struct Elf64Nhdr {
-    n_namesz: u32,
-    n_descsz: u32,
-    n_type: u32,
-}
-
-const _: () = assert!(size_of::<Elf64NhdrWire>() == 12);
-
-impl Elf64Nhdr {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.get(..size_of::<Elf64NhdrWire>())?;
-        let wire = Elf64NhdrWire {
-            n_namesz: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_namesz)..)?)?,
-            n_descsz: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_descsz)..)?)?,
-            n_type: WireField::read(bytes.get(offset_of!(Elf64NhdrWire, n_type)..)?)?,
-        };
-        Some(wire.into())
-    }
-}
-
-#[derive(Endianize)]
-#[endian(le)]
-#[repr(C)]
-struct GnuAbiTagDesc {
-    os: u32,
-    major: u32,
-    minor: u32,
-    subminor: u32,
-}
-
-const _: () = assert!(size_of::<GnuAbiTagDescWire>() == 16);
-
-impl GnuAbiTagDesc {
-    fn read(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.get(..size_of::<GnuAbiTagDescWire>())?;
-        let wire = GnuAbiTagDescWire {
-            os: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, os)..)?)?,
-            major: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, major)..)?)?,
-            minor: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, minor)..)?)?,
-            subminor: WireField::read(bytes.get(offset_of!(GnuAbiTagDescWire, subminor)..)?)?,
-        };
-        Some(wire.into())
-    }
-}
+);
 
 /// Reason why [`classify_elf64`] selected [`ElfClassification::abi`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -873,21 +790,34 @@ mod tests {
 
     use super::*;
 
+    use core::mem::offset_of;
+
     fn make_elf64(machine: u16, osabi: u8, phdrs: &[(u32, &[u8])]) -> alloc::vec::Vec<u8> {
-        let mut out = alloc::vec![0u8; 64];
-        out[0..4].copy_from_slice(&ELF_MAGIC);
-        out[4] = ELFCLASS64;
-        out[5] = ELFDATA2LSB;
-        out[6] = 1; // EV_CURRENT
-        out[7] = osabi;
-        out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        out[18..20].copy_from_slice(&machine.to_le_bytes());
-        out[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
-        if !phdrs.is_empty() {
-            out[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-            out[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-            out[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
-        }
+        let mut e_ident = [0u8; 16];
+        e_ident[0..4].copy_from_slice(&ELF_MAGIC);
+        e_ident[4] = ELFCLASS64;
+        e_ident[5] = ELFDATA2LSB;
+        e_ident[6] = 1; // EV_CURRENT
+        e_ident[7] = osabi;
+        let has_phdrs = !phdrs.is_empty();
+        let header = Elf64Header {
+            e_ident,
+            e_type: ET_EXEC,
+            e_machine: machine,
+            e_version: 0,
+            e_entry: 0x401000,
+            e_phoff: if has_phdrs { 64 } else { 0 },
+            e_shoff: 0,
+            e_flags: 0,
+            e_ehsize: 0,
+            e_phentsize: if has_phdrs { 56 } else { 0 },
+            e_phnum: phdrs.len() as u16,
+            e_shentsize: 0,
+            e_shnum: 0,
+            e_shstrndx: 0,
+        };
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(&header.bytes());
 
         let ph_table_end = 64 + phdrs.len() * 56;
         out.resize(ph_table_end, 0);
@@ -895,12 +825,164 @@ mod tests {
             let payload_off = out.len() as u64;
             out.extend_from_slice(payload);
             let off = 64 + i * 56;
-            out[off..off + 4].copy_from_slice(&ptype.to_le_bytes());
-            out[off + 8..off + 16].copy_from_slice(&payload_off.to_le_bytes());
-            out[off + 32..off + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-            out[off + 40..off + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            let phdr = Elf64Phdr {
+                p_type: *ptype,
+                p_flags: 0,
+                p_offset: payload_off,
+                p_vaddr: 0,
+                p_paddr: 0,
+                p_filesz: payload.len() as u64,
+                p_memsz: payload.len() as u64,
+                p_align: 0,
+            };
+            out[off..off + 56].copy_from_slice(&phdr.bytes());
         }
         out
+    }
+
+    fn gnu_abi_note(major: u32, minor: u32, subminor: u32) -> alloc::vec::Vec<u8> {
+        let mut note = alloc::vec::Vec::new();
+        note.extend_from_slice(
+            &Elf64Nhdr {
+                n_namesz: 4,
+                n_descsz: 16,
+                n_type: NT_GNU_ABI_TAG,
+            }
+            .bytes(),
+        );
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(
+            &GnuAbiTagDesc {
+                os: GNU_ABI_OS_LINUX,
+                major,
+                minor,
+                subminor,
+            }
+            .bytes(),
+        );
+        note
+    }
+
+    #[test]
+    fn elf64_wire_records_pin_offsets_and_literal_bytes() {
+        assert_eq!(offset_of!(Elf64HeaderWire, e_ident), 0);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_type), 16);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_machine), 18);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_version), 20);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_entry), 24);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_phoff), 32);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_shoff), 40);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_flags), 48);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_ehsize), 52);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_phentsize), 54);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_phnum), 56);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_shentsize), 58);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_shnum), 60);
+        assert_eq!(offset_of!(Elf64HeaderWire, e_shstrndx), 62);
+
+        let header = [
+            0x7f, b'E', b'L', b'F', 2, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, // e_ident
+            0x02, 0x00, // e_type = ET_EXEC
+            0x3e, 0x00, // e_machine = 62 (EM_X86_64)
+            0x01, 0x00, 0x00, 0x00, // e_version
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // e_entry
+            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_phoff
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_shoff
+            0x04, 0x03, 0x02, 0x01, // e_flags
+            0x40, 0x00, // e_ehsize
+            0x38, 0x00, // e_phentsize
+            0x01, 0x00, // e_phnum
+            0x40, 0x00, // e_shentsize
+            0x02, 0x00, // e_shnum
+            0x03, 0x00, // e_shstrndx
+        ];
+        let parsed = Elf64Header::read(&header).unwrap();
+        assert_eq!(parsed.e_ident[4], ELFCLASS64);
+        assert_eq!(parsed.e_type, ET_EXEC);
+        assert_eq!(parsed.e_machine, 62);
+        assert_eq!(parsed.e_version, 1);
+        assert_eq!(parsed.e_entry, 0x1122_3344_5566_7788);
+        assert_eq!(parsed.e_phoff, 64);
+        assert_eq!(parsed.e_shoff, 0x100);
+        assert_eq!(parsed.e_flags, 0x0102_0304);
+        assert_eq!(
+            (parsed.e_ehsize, parsed.e_phentsize, parsed.e_phnum),
+            (64, 56, 1)
+        );
+        assert_eq!(
+            (parsed.e_shentsize, parsed.e_shnum, parsed.e_shstrndx),
+            (64, 2, 3)
+        );
+        assert_eq!(parsed.bytes(), header);
+        assert!(Elf64Header::read(&header[..63]).is_none());
+        let info = parse_elf64_header(&header).unwrap();
+        assert_eq!(info.arch, Arch::X86_64);
+        assert_eq!(info.e_entry, 0x1122_3344_5566_7788);
+
+        assert_eq!(offset_of!(Elf64PhdrWire, p_type), 0);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_flags), 4);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_offset), 8);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_vaddr), 16);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_paddr), 24);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_filesz), 32);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_memsz), 40);
+        assert_eq!(offset_of!(Elf64PhdrWire, p_align), 48);
+
+        let phdr = [
+            0x04, 0x03, 0x02, 0x01, // p_type
+            0x08, 0x07, 0x06, 0x05, // p_flags
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // p_offset
+            0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // p_vaddr
+            0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // p_paddr
+            0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41, // p_filesz
+            0x58, 0x57, 0x56, 0x55, 0x54, 0x53, 0x52, 0x51, // p_memsz
+            0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, // p_align
+        ];
+        let parsed = Elf64Phdr::read(&phdr).unwrap();
+        assert_eq!(parsed.p_type, 0x0102_0304);
+        assert_eq!(parsed.p_flags, 0x0506_0708);
+        assert_eq!(parsed.p_offset, 0x1112_1314_1516_1718);
+        assert_eq!(parsed.p_vaddr, 0x2122_2324_2526_2728);
+        assert_eq!(parsed.p_paddr, 0x3132_3334_3536_3738);
+        assert_eq!(parsed.p_filesz, 0x4142_4344_4546_4748);
+        assert_eq!(parsed.p_memsz, 0x5152_5354_5556_5758);
+        assert_eq!(parsed.p_align, 0x6162_6364_6566_6768);
+        assert_eq!(parsed.bytes(), phdr);
+        assert!(Elf64Phdr::read(&phdr[..55]).is_none());
+        let info = parse_elf64_phdr(&phdr).unwrap();
+        assert_eq!(info.p_type, 0x0102_0304);
+        assert_eq!(info.p_align, 0x6162_6364_6566_6768);
+
+        assert_eq!(offset_of!(Elf64NhdrWire, n_namesz), 0);
+        assert_eq!(offset_of!(Elf64NhdrWire, n_descsz), 4);
+        assert_eq!(offset_of!(Elf64NhdrWire, n_type), 8);
+        let nhdr = [
+            0x04, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let parsed = Elf64Nhdr::read(&nhdr).unwrap();
+        assert_eq!(parsed.n_namesz, 4);
+        assert_eq!(parsed.n_descsz, 16);
+        assert_eq!(parsed.n_type, NT_GNU_ABI_TAG);
+        assert_eq!(parsed.bytes(), nhdr);
+        assert!(Elf64Nhdr::read(&nhdr[..11]).is_none());
+
+        assert_eq!(offset_of!(GnuAbiTagDescWire, os), 0);
+        assert_eq!(offset_of!(GnuAbiTagDescWire, major), 4);
+        assert_eq!(offset_of!(GnuAbiTagDescWire, minor), 8);
+        assert_eq!(offset_of!(GnuAbiTagDescWire, subminor), 12);
+        let desc = [
+            0x00, 0x00, 0x00, 0x00, // os = GNU_ABI_OS_LINUX
+            0x44, 0x33, 0x22, 0x11, // major
+            0x88, 0x77, 0x66, 0x55, // minor
+            0xcc, 0xbb, 0xaa, 0x99, // subminor
+        ];
+        let parsed = GnuAbiTagDesc::read(&desc).unwrap();
+        assert_eq!(parsed.os, GNU_ABI_OS_LINUX);
+        assert_eq!(parsed.major, 0x1122_3344);
+        assert_eq!(parsed.minor, 0x5566_7788);
+        assert_eq!(parsed.subminor, 0x99aa_bbcc);
+        assert_eq!(parsed.bytes(), desc);
+        assert!(GnuAbiTagDesc::read(&desc[..15]).is_none());
     }
 
     #[test]
@@ -944,15 +1026,7 @@ mod tests {
         assert_eq!(cls.evidence, AbiEvidence::OsAbiHeader);
 
         // GNU ABI note: namesz=4, descsz=16, type=1, name="GNU\0", desc=[0, 6, 12, 0]
-        let mut note = alloc::vec::Vec::new();
-        note.extend_from_slice(&4u32.to_le_bytes());
-        note.extend_from_slice(&16u32.to_le_bytes());
-        note.extend_from_slice(&NT_GNU_ABI_TAG.to_le_bytes());
-        note.extend_from_slice(b"GNU\0");
-        note.extend_from_slice(&GNU_ABI_OS_LINUX.to_le_bytes());
-        note.extend_from_slice(&6u32.to_le_bytes());
-        note.extend_from_slice(&12u32.to_le_bytes());
-        note.extend_from_slice(&0u32.to_le_bytes());
+        let note = gnu_abi_note(6, 12, 0);
         let note_elf = make_elf64(183, ELFOSABI_NONE, &[(PT_NOTE, &note)]);
         let cls = classify_elf64(&note_elf).unwrap();
         assert_eq!(cls.arch, Arch::Aarch64);
@@ -964,21 +1038,19 @@ mod tests {
     fn incremental_note_scan_finds_gnu_linux_tag_past_4kib() {
         let mut seg = alloc::vec::Vec::new();
         // Leading 4096-byte non-GNU note.
-        seg.extend_from_slice(&4u32.to_le_bytes());
-        seg.extend_from_slice(&4096u32.to_le_bytes());
-        seg.extend_from_slice(&99u32.to_le_bytes());
+        seg.extend_from_slice(
+            &Elf64Nhdr {
+                n_namesz: 4,
+                n_descsz: 4096,
+                n_type: 99,
+            }
+            .bytes(),
+        );
         seg.extend_from_slice(b"PAD\0");
         seg.resize(seg.len() + 4096, 0xaa);
 
         // Trailing GNU Linux ABI note past 4 KiB.
-        seg.extend_from_slice(&4u32.to_le_bytes());
-        seg.extend_from_slice(&16u32.to_le_bytes());
-        seg.extend_from_slice(&NT_GNU_ABI_TAG.to_le_bytes());
-        seg.extend_from_slice(b"GNU\0");
-        seg.extend_from_slice(&GNU_ABI_OS_LINUX.to_le_bytes());
-        seg.extend_from_slice(&6u32.to_le_bytes());
-        seg.extend_from_slice(&12u32.to_le_bytes());
-        seg.extend_from_slice(&0u32.to_le_bytes());
+        seg.extend_from_slice(&gnu_abi_note(6, 12, 0));
 
         let found = scan_note_segment_for_gnu_linux(0, seg.len() as u64, |off, buf| {
             let start = usize::try_from(off).map_err(|_| ())?;
