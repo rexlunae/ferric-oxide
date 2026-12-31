@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 use std::{env, process, time};
 
-use dhcp::Dhcp;
+use dhcp::{DHCP_MAGIC, DHCP_OPTIONS_BYTES, Dhcp};
 
 mod dhcp;
 
@@ -84,9 +84,12 @@ impl MacAddr {
             None
         }
     }
+}
 
-    fn to_string(&self) -> String {
-        format!(
+impl std::fmt::Display for MacAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
             "{:>02X}-{:>02X}-{:>02X}-{:>02X}-{:>02X}-{:>02X}",
             self.bytes[0],
             self.bytes[1],
@@ -110,7 +113,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
     if verbose {
         println!(
             "DHCP: MAC: {} Current IP: {}",
-            current_mac.to_string(),
+            current_mac,
             current_ip.trim()
         );
     }
@@ -143,7 +146,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
             hops: 0,
             tid,
             secs: 0,
-            flags: 0x8000u16.to_be(),
+            flags: 0x8000,
             ciaddr: [0, 0, 0, 0],
             yiaddr: [0, 0, 0, 0],
             siaddr: [0, 0, 0, 0],
@@ -168,8 +171,8 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
             ],
             sname: [0; 64],
             file: [0; 128],
-            magic: 0x63825363u32.to_be(),
-            options: [0; 308],
+            magic: DHCP_MAGIC,
+            options: [0; DHCP_OPTIONS_BYTES],
         };
 
         for (s, d) in [
@@ -183,11 +186,9 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
             *d = *s;
         }
 
-        let discover_data = unsafe {
-            std::slice::from_raw_parts((&discover as *const Dhcp) as *const u8, size_of::<Dhcp>())
-        };
+        let discover_data = discover.to_bytes();
 
-        let _sent = try_fmt!(socket.send(discover_data), "failed to send discover");
+        let _sent = try_fmt!(socket.send(&discover_data), "failed to send discover");
 
         if verbose {
             println!("DHCP: Sent Discover");
@@ -196,7 +197,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
 
     let mut offer_data = [0; 65536];
     try_fmt!(socket.recv(&mut offer_data), "failed to receive offer");
-    let offer = unsafe { &*(offer_data.as_ptr() as *const Dhcp) };
+    let offer = try_fmt!(Dhcp::from_bytes(&offer_data), "failed to decode offer");
     if verbose {
         println!(
             "DHCP: Offer IP: {:?}, Server IP: {:?}",
@@ -215,61 +216,60 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
                 0 => (),
                 255 => break,
                 _ => {
-                    if let Some(len) = options.next() {
-                        if *len as usize <= options.as_slice().len() {
-                            let data = &options.as_slice()[..*len as usize];
-                            for _data_i in 0..*len {
-                                options.next();
+                    if let Some(len) = options.next()
+                        && *len as usize <= options.as_slice().len()
+                    {
+                        let data = &options.as_slice()[..*len as usize];
+                        for _data_i in 0..*len {
+                            options.next();
+                        }
+                        match *option {
+                            1 => {
+                                if verbose {
+                                    println!("DHCP: Subnet Mask: {data:?}");
+                                }
+                                if data.len() == 4 && subnet_option.is_none() {
+                                    subnet_option = Some(Vec::from(data));
+                                }
                             }
-                            match *option {
-                                1 => {
-                                    if verbose {
-                                        println!("DHCP: Subnet Mask: {data:?}");
-                                    }
-                                    if data.len() == 4 && subnet_option.is_none() {
-                                        subnet_option = Some(Vec::from(data));
-                                    }
+                            3 => {
+                                if verbose {
+                                    println!("DHCP: Router: {data:?}");
                                 }
-                                3 => {
-                                    if verbose {
-                                        println!("DHCP: Router: {data:?}");
-                                    }
-                                    if data.len() == 4 && router_option.is_none() {
-                                        router_option = Some(Vec::from(data));
-                                    }
+                                if data.len() == 4 && router_option.is_none() {
+                                    router_option = Some(Vec::from(data));
                                 }
-                                6 => {
-                                    if verbose {
-                                        println!("DHCP: Domain Name Server: {data:?}");
-                                    }
-                                    if data.len() == 4 && dns_option.is_none() {
-                                        dns_option = Some(Vec::from(data));
-                                    }
+                            }
+                            6 => {
+                                if verbose {
+                                    println!("DHCP: Domain Name Server: {data:?}");
                                 }
-                                51 => {
-                                    if verbose {
-                                        println!("DHCP: Lease Time: {data:?}");
-                                    }
+                                if data.len() == 4 && dns_option.is_none() {
+                                    dns_option = Some(Vec::from(data));
                                 }
-                                53 => {
-                                    if verbose {
-                                        println!("DHCP: Message Type: {data:?}");
-                                    }
+                            }
+                            51 => {
+                                if verbose {
+                                    println!("DHCP: Lease Time: {data:?}");
                                 }
-                                54 => {
-                                    if verbose {
-                                        println!("DHCP: Server ID: {data:?}");
-                                    }
-                                    if data.len() == 4 {
-                                        // Store the server ID
-                                        server_id_option =
-                                            Some([data[0], data[1], data[2], data[3]]);
-                                    }
+                            }
+                            53 => {
+                                if verbose {
+                                    println!("DHCP: Message Type: {data:?}");
                                 }
-                                _ => {
-                                    if verbose {
-                                        println!("DHCP: {option}: {data:?}");
-                                    }
+                            }
+                            54 => {
+                                if verbose {
+                                    println!("DHCP: Server ID: {data:?}");
+                                }
+                                if data.len() == 4 {
+                                    // Store the server ID
+                                    server_id_option = Some([data[0], data[1], data[2], data[3]]);
+                                }
+                            }
+                            _ => {
+                                if verbose {
+                                    println!("DHCP: {option}: {data:?}");
                                 }
                             }
                         }
@@ -384,8 +384,8 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
             ],
             sname: [0; 64],
             file: [0; 128],
-            magic: 0x63825363u32.to_be(),
-            options: [0; 308],
+            magic: DHCP_MAGIC,
+            options: [0; DHCP_OPTIONS_BYTES],
         };
 
         // If the server_id_option was None, use "0.0.0.0"
@@ -419,11 +419,9 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
             *d = *s;
         }
 
-        let request_data = unsafe {
-            std::slice::from_raw_parts((&request as *const Dhcp) as *const u8, size_of::<Dhcp>())
-        };
+        let request_data = request.to_bytes();
 
-        let _sent = try_fmt!(socket.send(request_data), "failed to send request");
+        let _sent = try_fmt!(socket.send(&request_data), "failed to send request");
 
         if verbose {
             println!("DHCP: Sent Request");
@@ -433,7 +431,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
     {
         let mut ack_data = [0; 65536];
         try_fmt!(socket.recv(&mut ack_data), "failed to receive ack");
-        let ack = unsafe { &*(ack_data.as_ptr() as *const Dhcp) };
+        let ack = try_fmt!(Dhcp::from_bytes(&ack_data), "failed to decode ack");
         if verbose {
             println!(
                 "DHCP: Ack IP: {:?}, Server IP: {:?}",
@@ -451,9 +449,8 @@ fn main() {
 
     //TODO: parse iface from the args
     for arg in env::args().skip(1) {
-        match arg.as_ref() {
-            "-v" => verbose = true,
-            _ => (),
+        if arg == "-v" {
+            verbose = true;
         }
     }
 
