@@ -10,6 +10,8 @@
 #   DMA translation and I/O page fault events need QEMU 10 or later (dma-remap).
 #   BOOT_NIC=virtio gives the guest a virtio-net card (virtio-netd) in place of the
 #   default e1000 (BOOT_NIC=e1000, e1000d), at the same slot.
+#   BOOT_DRIVE_OPTS=OPTS appends OPTS (comma-separated QEMU -drive options, such as
+#   aio=io_uring) to the NVMe disk's -drive argument. Unset adds nothing.
 #   BOOT_REBOOT=1 lets the guest reset and boot again (no -no-reboot), and does not
 #   treat a kernel panic as a failure: for the crash-dump image, whose first boot
 #   panics on purpose and resets (see image.yml's crash job, which checks the log).
@@ -128,7 +130,7 @@ qemu-system-x86_64 \
     "${accel[@]}" -cpu "$cpu" -machine "$machine" -smp "${BOOT_SMP:-4}" -m 2048 \
     -bios "$firmware" \
     "${iommu[@]}" \
-    -drive file="$disk",format=raw,if=none,id=drv0 "${disk_dev[@]}" \
+    -drive "file=$disk,format=raw,if=none,id=drv0${BOOT_DRIVE_OPTS:+,$BOOT_DRIVE_OPTS}" "${disk_dev[@]}" \
     -netdev "user,id=net0,tftp=$tftp_option" "${net_dev[@]}" \
     "${edu[@]}" \
     "${hda_dev[@]}" \
