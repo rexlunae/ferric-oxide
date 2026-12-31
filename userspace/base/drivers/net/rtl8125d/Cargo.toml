@@ -11,6 +11,7 @@ log.workspace = true
 thiserror.workspace = true
 redox_event.workspace = true
 redox_syscall.workspace = true
+simple_endian.workspace = true
 
 common = { path = "../../common" }
 daemon = { path = "../../../daemon" }
