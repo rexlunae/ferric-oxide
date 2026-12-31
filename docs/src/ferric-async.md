@@ -5,9 +5,10 @@ appropriately scheduled kernel workers, on top of the tickless scheduler
 and its shared deadline service ([#186], [#187]), with a separate admitted
 real-time class ([#189], [#190]). This page records the architecture
 decisions, the reuse audit, the task state machine and the invariants that
-host tests must hold. The executor remains planned: no async executor is running
-in the kernel yet, and no async performance claim is made. The host-testable core
-([#180], `crates/exec-core`) implements the state machine beside this page. The
+host tests must hold. The host-testable executor core exists in
+`crates/sched-core/src/executor.rs` (alongside the earlier `crates/exec-core`
+prototype, [#180]), but it has no kernel binding yet: no async executor is
+running in the kernel, and no async performance claim is made. The
 scheduler-side contract this runtime binds to — clocksource/clockevent/deadline-
 service/policy split, partitioned EDF/CBS reservations and topology/NUMA
 placement — is in [Tickless scheduler, real-time reservations and topology:
