@@ -1,6 +1,6 @@
 //! The panic stack walk labels a saved user frame pointer as a user frame, not a guard page.
 
-use crate::stack_frame::{FrameClass, classify_frame};
+use crate::stack_frame::{classify_frame, FrameClass};
 
 const USER_END: usize = 0x0000_8000_0000_0000;
 
