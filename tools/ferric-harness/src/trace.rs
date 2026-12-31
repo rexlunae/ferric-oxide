@@ -282,7 +282,7 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
 
     #[test]
     fn arguments() {
@@ -377,8 +377,24 @@ mod tests {
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Write the script from a child process, not this one. If the test process opens the
+        // script for writing, another test thread can fork while that descriptor is still
+        // open; the forked child inherits it until its own exec, so exec of the script fails
+        // with ETXTBSY. Writing and closing it in a child leaves no such descriptor here.
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn script writer");
+        {
+            let mut stdin = writer.stdin.take().expect("stdin");
+            stdin
+                .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+                .expect("write script");
+        }
+        let status = writer.wait().expect("wait script writer");
+        assert!(status.success(), "write {}: {status}", path.display());
         path
     }
 
