@@ -941,23 +941,15 @@ impl TopologyBuilder {
         }
         for group in core_groups.values() {
             for &entry in group {
-                let mut expected = group
+                let expected = group
                     .iter()
                     .map(|other| other.cpu)
                     .filter(|&other| other != entry.cpu);
-                let mut actual = entry.smt_siblings.iter().copied();
-                loop {
-                    match (actual.next(), expected.next()) {
-                        (Some(listed), Some(expected_cpu)) if listed == expected_cpu => {}
-                        (Some(sibling), _) | (None, Some(sibling)) => {
-                            return Err(TopologyError::InconsistentSmtSiblings {
-                                cpu: entry.cpu,
-                                sibling,
-                            });
-                        }
-                        (None, None) => break,
-                    }
-                }
+                check_smt_group_membership(
+                    entry.cpu,
+                    entry.smt_siblings.iter().copied(),
+                    expected,
+                )?;
             }
         }
 
@@ -1114,6 +1106,36 @@ fn validate_distance_matrix(
         }
     }
     Ok(())
+}
+
+/// Checks that one CPU's SMT sibling list matches the other CPUs on its core.
+///
+/// Both iterators must be sorted and free of duplicates. Any mismatch is
+/// reported as [`TopologyError::InconsistentSmtSiblings`]: the missing core
+/// sibling while `expected` still has a CPU to compare, otherwise the listed
+/// CPU that has no core sibling left to match.
+fn check_smt_group_membership(
+    cpu: LogicalCpuId,
+    actual: impl Iterator<Item = LogicalCpuId>,
+    expected: impl Iterator<Item = LogicalCpuId>,
+) -> Result<(), TopologyError> {
+    let mut actual = actual;
+    let mut expected = expected;
+    loop {
+        match (actual.next(), expected.next()) {
+            (Some(listed), Some(expected_cpu)) if listed == expected_cpu => {}
+            (_, Some(expected_cpu)) => {
+                return Err(TopologyError::InconsistentSmtSiblings {
+                    cpu,
+                    sibling: expected_cpu,
+                });
+            }
+            (Some(sibling), None) => {
+                return Err(TopologyError::InconsistentSmtSiblings { cpu, sibling });
+            }
+            (None, None) => return Ok(()),
+        }
+    }
 }
 
 fn distance_at(
@@ -1891,6 +1913,42 @@ mod tests {
                 .add_cpu(cpu(0, 0, 0, 0, CoreClass::Unknown, &[]))
                 .add_cpu(cpu(1, 0, 0, 0, CoreClass::Unknown, &[]))
                 .build(),
+            Err(TopologyError::InconsistentSmtSiblings {
+                cpu: id(0),
+                sibling: id(1),
+            })
+        );
+    }
+
+    #[test]
+    fn inconsistent_smt_siblings_names_the_omitted_cpu() {
+        // CPUs 0-3 share core 0. Reciprocal pairs 0<->2 and 1<->3 pass the
+        // symmetry and same-core checks, but CPU 0 omits core sibling 1.
+        assert_eq!(
+            base_builder()
+                .add_cpu(cpu(0, 0, 0, 0, CoreClass::Unknown, &[2]))
+                .add_cpu(cpu(1, 0, 0, 0, CoreClass::Unknown, &[3]))
+                .add_cpu(cpu(2, 0, 0, 0, CoreClass::Unknown, &[0]))
+                .add_cpu(cpu(3, 0, 0, 0, CoreClass::Unknown, &[1]))
+                .build(),
+            Err(TopologyError::InconsistentSmtSiblings {
+                cpu: id(0),
+                sibling: id(1),
+            })
+        );
+    }
+
+    #[test]
+    fn smt_group_membership_reports_extra_sibling_when_expected_is_exhausted() {
+        assert_eq!(
+            check_smt_group_membership(id(0), ids(&[1, 2]).into_iter(), ids(&[1]).into_iter()),
+            Err(TopologyError::InconsistentSmtSiblings {
+                cpu: id(0),
+                sibling: id(2),
+            })
+        );
+        assert_eq!(
+            check_smt_group_membership(id(0), ids(&[]).into_iter(), ids(&[1]).into_iter()),
             Err(TopologyError::InconsistentSmtSiblings {
                 cpu: id(0),
                 sibling: id(1),
