@@ -242,27 +242,24 @@ pub fn armed_deadline() -> Option<Nanos> {
     PercpuBlock::current().one_shot.armed.armed()
 }
 
-/// Arms the one-shot timer for `deadline`, replacing any armed deadline at or
-/// before it (including one that already fired) so a later scheduling deadline
-/// is never discarded as covered by an older one.
+/// Arms the one-shot timer for `deadline`, keeping an earlier pending deadline
+/// and replacing one that `now` has already reached (including one that already
+/// fired).
 ///
 /// An already armed deadline later than `deadline` is overwritten by [`arm`];
-/// an earlier pending deadline is kept.
+/// an earlier future deadline is kept, so refreshing a busy CPU with a later
+/// preemption deadline cannot slide the one-shot forward.
+#[cfg(feature = "time_tickless_idle")]
 pub fn rearm(deadline: Nanos) -> ArmResult {
-    if let Some(armed) = armed_deadline()
-        && armed <= deadline
-    {
-        disarm();
-    }
-    arm(deadline)
+    let now = Nanos::new(time::monotonic_now() as u64);
+    arm_next(now, deadline)
 }
 
 /// Arms the one-shot timer for a new scheduling event at `now`, keeping an
-/// earlier pending deadline and replacing one that has already fired.
+/// earlier pending deadline and replacing one that `now` has already reached.
+#[cfg(feature = "time_tickless_idle")]
 pub fn arm_next(now: Nanos, deadline: Nanos) -> ArmResult {
-    if let Some(armed) = armed_deadline()
-        && now.at_or_past(armed)
-    {
+    if crate::context::tickless::armed_reached(now.get(), armed_deadline().map(Nanos::get)) {
         disarm();
     }
     arm(deadline)

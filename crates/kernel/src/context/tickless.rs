@@ -12,15 +12,18 @@
 //!
 //! - An **idle** CPU has no fairness preemption deadline. With no pending wake
 //!   or timer deadline it disarms its one-shot timer and suppresses the periodic
-//!   scheduler tick.
+//!   scheduler tick, but only when a one-shot backend exists and actually armed
+//!   the selected deadline; without one the periodic tick stays enabled.
 //! - A **busy** CPU keeps a fairness preemption deadline one interval ahead
 //!   (the same cadence as the periodic path's three PIT ticks), unless a real
 //!   deadline is sooner.
 //! - The earliest pending deadline always wins, ordered by the wrapping
 //!   `sched-core` comparison; a deadline at or before `now` fires immediately
 //!   instead of arming a stale timer.
-//! - A wake clears tick suppression and the next application re-arms the
-//!   one-shot timer.
+//! - An already armed future deadline is kept when a later one is programmed,
+//!   so a periodic refresh cannot slide the one-shot forward; a wake or a
+//!   switch off the idle context clears tick suppression and the next
+//!   application re-arms the one-shot timer.
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +50,9 @@ pub(crate) struct DeadlineSources {
     pub(crate) timer: Option<u64>,
     /// Whether the CPU is currently running its idle context.
     pub(crate) idle: bool,
+    /// Whether this CPU has a one-shot timer backend. Without one the periodic
+    /// tick must stay enabled as the fallback even while idle.
+    pub(crate) one_shot_available: bool,
 }
 
 impl DeadlineSources {
@@ -90,8 +96,19 @@ pub(crate) fn plan(now: u64, sources: DeadlineSources) -> TimerPlan {
     TimerPlan {
         deadline,
         action,
-        suppress_tick: sources.idle,
+        suppress_tick: sources.idle && sources.one_shot_available,
         fire_now: matches!(action, TimerAction::FireNow),
+    }
+}
+
+/// Whether an already armed deadline is stale at `now`: `now` has reached it,
+/// so it may already have fired and may be replaced. A deadline still in the
+/// future is kept, so programming a later deadline never slides an earlier
+/// one-shot forward.
+pub(crate) fn armed_reached(now: u64, armed: Option<u64>) -> bool {
+    match armed {
+        Some(armed) => now.wrapping_sub(armed) >> 63 == 0,
+        None => false,
     }
 }
 
@@ -99,7 +116,9 @@ pub(crate) fn plan(now: u64, sources: DeadlineSources) -> TimerPlan {
 ///
 /// Uses `ferric_sched_core::program_next_deadline`, so redundant hardware
 /// writes are skipped, an immediate deadline disarms the event for the caller
-/// to serve, and an idle CPU with no deadlines leaves the event disarmed.
+/// to serve, and an idle CPU with no deadlines leaves the event disarmed. A
+/// failed arm (the adapter's `ArmResult::Unsupported` leaves the event
+/// unarmed) never suppresses the periodic fallback tick.
 pub(crate) fn apply<C, E>(clock: &C, event: &mut E, sources: DeadlineSources) -> TimerPlan
 where
     C: ClockSource + ?Sized,
@@ -108,7 +127,16 @@ where
     let now = clock.now();
     let plan = plan(now, sources);
     let action = program_next_deadline(clock, event, plan.deadline);
-    TimerPlan { action, ..plan }
+    let armed = match action {
+        TimerAction::Arm { .. } => event.armed_deadline().is_some(),
+        _ => true,
+    };
+    TimerPlan {
+        action,
+        suppress_tick: plan.suppress_tick && armed,
+        fire_now: matches!(action, TimerAction::FireNow),
+        deadline: plan.deadline,
+    }
 }
 
 /// Per-CPU tickless-idle state shared by the kernel adapter and host tests.
@@ -159,10 +187,17 @@ impl TicklessState {
         self.active
     }
 
+    /// Records that this CPU left its idle context for a busy one: cached idle
+    /// tick suppression ends immediately, even before the next plan runs, so
+    /// the periodic fallback tick cannot keep returning early on the busy CPU.
+    pub(crate) fn on_idle_exit(&mut self) {
+        self.tick_suppressed = false;
+    }
+
     /// Records a wake: the idle suppression ends immediately and the next
     /// [`Self::apply`] re-arms the one-shot timer for the busy CPU.
     pub(crate) fn on_wake(&mut self) {
-        self.tick_suppressed = false;
+        self.on_idle_exit();
     }
 }
 
@@ -176,6 +211,59 @@ mod tests {
             runqueue,
             timer,
             idle,
+            one_shot_available: true,
+        }
+    }
+
+    /// A one-shot event with the kernel adapter's `rearm` rule: an already
+    /// armed future deadline is kept, and a reached deadline is replaced.
+    struct RefreshEvent<'a> {
+        clock: &'a FakeClock,
+        armed: core::cell::Cell<Option<u64>>,
+    }
+
+    impl<'a> RefreshEvent<'a> {
+        fn new(clock: &'a FakeClock) -> Self {
+            Self {
+                clock,
+                armed: core::cell::Cell::new(None),
+            }
+        }
+    }
+
+    impl ClockEvent for RefreshEvent<'_> {
+        fn arm_absolute(&mut self, deadline: u64) {
+            if armed_reached(self.clock.now(), self.armed.get()) {
+                self.armed.set(None);
+            }
+            let keep_existing = self.armed.get().is_some_and(|armed| {
+                matches!(deadline_action(armed, Some(deadline)), TimerAction::Arm { .. })
+            });
+            if !keep_existing {
+                self.armed.set(Some(deadline));
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed.set(None);
+        }
+
+        fn armed_deadline(&self) -> Option<u64> {
+            self.armed.get()
+        }
+    }
+
+    /// A backend with no one-shot capability: arming leaves the event unarmed
+    /// (`ArmResult::Unsupported` in the kernel adapter).
+    struct UnsupportedEvent;
+
+    impl ClockEvent for UnsupportedEvent {
+        fn arm_absolute(&mut self, _deadline: u64) {}
+
+        fn disarm(&mut self) {}
+
+        fn armed_deadline(&self) -> Option<u64> {
+            None
         }
     }
 
@@ -300,5 +388,106 @@ mod tests {
             event.armed_deadline(),
             Some(waking.wrapping_add(PREEMPT_INTERVAL_NS))
         );
+    }
+
+    #[test]
+    fn refresh_keeps_earlier_future_preemption_deadline() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = TicklessState::new();
+
+        let first_plan = state.apply(&clock, &mut event, sources(None, None, false));
+        let first = first_plan
+            .deadline
+            .expect("a busy plan has a preemption deadline");
+        assert_eq!(first, 1_000_000u64.wrapping_add(PREEMPT_INTERVAL_NS));
+        assert_eq!(event.armed_deadline(), Some(first));
+
+        // Every ~4 ms PIT tick refreshes the busy plan with a later deadline.
+        // The earlier future deadline must stay armed instead of sliding.
+        for _ in 0..3 {
+            clock.advance(4_060_000);
+            let plan = state.apply(&clock, &mut event, sources(None, None, false));
+            let later = plan.deadline.expect("a busy plan has a preemption deadline");
+            assert!(later > first);
+            assert!(!armed_reached(clock.now(), Some(first)));
+            assert_eq!(event.armed_deadline(), Some(first));
+        }
+
+        // Once the clock reaches the deadline it is stale and may be replaced.
+        clock.set(first);
+        assert!(armed_reached(clock.now(), event.armed_deadline()));
+        assert!(!armed_reached(clock.now(), None));
+    }
+
+    #[test]
+    fn idle_without_one_shot_backend_does_not_suppress_tick() {
+        let clock = FakeClock::new(1_000);
+        let mut event = FakeClockEvent::new();
+        let mut state = TicklessState::new();
+        let no_backend = DeadlineSources {
+            one_shot_available: false,
+            ..sources(None, None, true)
+        };
+
+        let plan = state.apply(&clock, &mut event, no_backend);
+        assert_eq!(plan.action, TimerAction::Disarm);
+        assert!(!plan.suppress_tick);
+        assert!(!state.tick_suppressed());
+
+        // An idle CPU with a pending deadline still cannot suppress when the
+        // one-shot backend is missing.
+        let plan = state.apply(
+            &clock,
+            &mut event,
+            DeadlineSources {
+                one_shot_available: false,
+                ..sources(Some(5_000), None, true)
+            },
+        );
+        assert_eq!(plan.action, TimerAction::Arm { deadline: 5_000 });
+        assert!(!plan.suppress_tick);
+        assert!(!state.tick_suppressed());
+    }
+
+    #[test]
+    fn unsupported_arm_does_not_suppress_tick() {
+        let clock = FakeClock::new(1_000);
+        let mut event = UnsupportedEvent;
+        let mut state = TicklessState::new();
+
+        let plan = state.apply(&clock, &mut event, sources(Some(5_000), None, true));
+        assert_eq!(plan.action, TimerAction::Arm { deadline: 5_000 });
+        assert!(!plan.suppress_tick);
+        assert!(!state.tick_suppressed());
+        assert_eq!(event.armed_deadline(), None);
+    }
+
+    #[test]
+    fn leaving_idle_clears_cached_suppression_before_next_plan() {
+        let clock = FakeClock::new(1_000);
+        let mut event = FakeClockEvent::new();
+        let mut state = TicklessState::new();
+
+        // `before_halt`: an idle CPU with a due run-queue deadline suppresses
+        // the tick and disarms its event for the caller to service.
+        let plan = state.apply(&clock, &mut event, sources(Some(1_000), None, true));
+        assert_eq!(plan.action, TimerAction::FireNow);
+        assert!(plan.fire_now);
+        assert!(state.tick_suppressed());
+        assert_eq!(event.armed_deadline(), None);
+
+        // Leaving idle for a busy context clears the cached suppression even
+        // before the next plan runs, so `switch::tick` cannot skip the busy CPU.
+        state.on_idle_exit();
+        assert!(!state.tick_suppressed());
+
+        clock.advance(100);
+        let plan = state.apply(&clock, &mut event, sources(None, None, false));
+        assert!(!plan.suppress_tick);
+        assert!(!state.tick_suppressed());
+        let armed = clock.now().wrapping_add(PREEMPT_INTERVAL_NS);
+        assert_eq!(plan.action, TimerAction::Arm { deadline: armed });
+        assert_eq!(event.armed_deadline(), Some(armed));
     }
 }

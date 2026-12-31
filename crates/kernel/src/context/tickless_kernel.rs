@@ -47,6 +47,8 @@ struct KernelClockEvent;
 
 impl ClockEvent for KernelClockEvent {
     fn arm_absolute(&mut self, deadline: u64) {
+        // `ArmResult::Unsupported` leaves the event disarmed; `apply` reads the
+        // armed deadline back and then keeps the periodic tick enabled.
         let _ = arch::timer::rearm(Nanos::new(deadline));
     }
 
@@ -84,6 +86,7 @@ fn collect_sources(
         runqueue: runqueue.and_then(|deadline| u64::try_from(deadline).ok()),
         timer: timer.and_then(|deadline| u64::try_from(deadline).ok()),
         idle,
+        one_shot_available: arch::timer::backend().is_some(),
     }
 }
 
@@ -124,9 +127,24 @@ pub(crate) fn active() -> bool {
 /// the one-shot timer for the next busy preemption if no earlier deadline is
 /// pending.
 pub(crate) fn on_wake() {
+    leave_idle(TicklessState::on_wake);
+}
+
+/// Ends idle tick suppression and arms the busy preemption one-shot when this
+/// CPU leaves its idle context for a busy one.
+///
+/// A switch off the idle context need not come from a wake (a due run-queue
+/// deadline serviced by `before_halt`, or work stolen from another CPU), so
+/// the cached idle suppression must not survive the handoff and make
+/// `switch::tick` skip the busy CPU's tick and re-arm.
+pub(crate) fn on_idle_exit() {
+    leave_idle(TicklessState::on_idle_exit);
+}
+
+fn leave_idle(update: impl FnOnce(&mut TicklessState)) {
     let percpu = PercpuBlock::current();
     let mut state = percpu.one_shot.tickless.get();
-    state.on_wake();
+    update(&mut state);
     update_state(percpu, state);
     if !state.is_active() {
         return;
