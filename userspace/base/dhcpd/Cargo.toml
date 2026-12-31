@@ -5,6 +5,7 @@ edition = "2024"
 authors = ["Jeremy Soller <jackpot51@gmail.com>"]
 
 [dependencies]
+simple_endian.workspace = true
 
 [lints]
 workspace = true
