@@ -40,7 +40,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo_root="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
 # Same packages as the strict Clippy step in .github/workflows/host-tools.yml.
@@ -105,7 +105,13 @@ run_step "cargo clippy (strict, Ferric tools/libraries)" \
     cargo clippy --locked --no-deps --all-targets "${package_args[@]}" -- -D warnings
 
 run_step "cargo doc (strict, Ferric tools/libraries)" \
-    env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps "${package_args[@]}"
+    env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps "${package_args[@]}" -p ferric-iommu
+
+run_step "cargo doc (strict, all-features: ferric-iommu, ferric-trace)" \
+    env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features -p ferric-iommu -p ferric-trace
+
+run_step "cargo doc (strict, all-features: fox-core)" \
+    env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features -p fox-core
 
 run_step "cargo test (Ferric tools/libraries)" \
     cargo test --locked "${package_args[@]}"
