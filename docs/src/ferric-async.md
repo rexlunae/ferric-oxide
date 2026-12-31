@@ -179,7 +179,13 @@ buffers to another task. Preparation that can page-fault or block is not
 done inside a poll; it is done before submission or on a bounded fallback
 path ([#182]), and unsupported operations stay on the legacy blocking path.
 Every accepted operation reaches exactly one terminal state; teardown has an
-explicit owner even when a future is dropped.
+explicit owner even when a future is dropped. The first host-testable slice of
+[#182] is `ferric_sched_core::completion`'s `SchemeRequest` state machine
+(`Pending`, `Dispatched`, `CancelRequested`, `Completed`, `Cancelled`,
+`Released`), which keeps kernel ownership while a handler is blocked, requires
+handler acknowledgement for cancellation after dispatch, commits one winning
+outcome for completion/cancellation races, and allows exactly one release; see
+[Scheme completion and cancellation ownership](./ferric-scheduler.md#scheme-completion-and-cancellation-ownership).
 
 ## Feature catalog and coexistence
 

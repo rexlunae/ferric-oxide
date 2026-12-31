@@ -31,6 +31,14 @@
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
 //!
+//! The [`completion`] module holds the scheme request completion and
+//! cancellation ownership state machine: the kernel keeps a request's resources
+//! owned while a handler is blocked, cancellation after dispatch waits for the
+//! handler to observe and acknowledge it, exactly one outcome wins, and
+//! ownership is released once after a terminal outcome. It is allocation-free
+//! and host-tested; wiring it into the kernel's scheme paths remains follow-up
+//! work.
+//!
 //! The [`clock`] module defines the portable monotonic [`ClockSource`] and
 //! per-CPU one-shot [`ClockEvent`] traits plus the deadline arithmetic that
 //! turns the next pending deadline into a disarm, an exact absolute arm or an
@@ -62,6 +70,7 @@
 extern crate alloc;
 
 pub mod clock;
+pub mod completion;
 #[cfg(feature = "alloc")]
 pub mod placement;
 #[cfg(feature = "alloc")]
@@ -73,6 +82,7 @@ pub mod wakeup;
 pub use clock::{
     ClockEvent, ClockSource, TimerAction, deadline_action, earliest_deadline, program_next_deadline,
 };
+pub use completion::{CompletionError, RequestOutcome, RequestState, SchemeRequest};
 #[cfg(feature = "alloc")]
 pub use placement::{
     CpuAffinity, CpuLoad, PlacementDecision, PlacementError, PlacementPolicy, PlacementRequest,
