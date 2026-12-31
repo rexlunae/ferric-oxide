@@ -18,6 +18,14 @@ pub use self::uefi::*;
 #[macro_use]
 mod uefi;
 
+// Host tests exercise the pure FDT header decoder without the firmware bindings.
+#[cfg(all(
+    test,
+    not(any(target_os = "uefi", target_os = "none", target_arch = "riscv64"))
+))]
+#[path = "uefi/dtb.rs"]
+mod dtb;
+
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OsMemoryAttribute {

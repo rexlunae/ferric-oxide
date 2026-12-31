@@ -287,7 +287,6 @@ name = "redox_bootloader"
 version = "1.0.0"
 dependencies = [
  "bitflags 1.3.2",
- "byteorder",
  "ferric-abi",
  "ferric-boot-time",
  "ferric-devicetree",
