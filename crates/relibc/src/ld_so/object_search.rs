@@ -3,7 +3,12 @@
 //! The linker supplies platform access checks; the search policy and its error context
 //! are shared with host tests. Candidate misses never escape a successful fallback.
 
-use alloc::{borrow::Cow, format, string::ToString, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use super::load_error::DlError;
 use crate::{error::Errno, header::errno::ENOENT};
