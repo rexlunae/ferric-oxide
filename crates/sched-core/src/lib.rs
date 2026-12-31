@@ -21,6 +21,12 @@
 //! affinity edges in an immutable epoch-stamped snapshot. It is host-tested and
 //! not yet wired into the kernel scheduler.
 //!
+//! The same `alloc` feature enables the `placement` module, a stateless
+//! capacity- and NUMA-aware policy over that snapshot. It applies hard affinity
+//! and NUMA constraints, scores candidates with a deterministic score breakdown
+//! and derives steal domains by NUMA node and shared last-level cache. It is
+//! host-tested and kernel wiring remains follow-up work.
+//!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
@@ -57,6 +63,8 @@ extern crate alloc;
 
 pub mod clock;
 #[cfg(feature = "alloc")]
+pub mod placement;
+#[cfg(feature = "alloc")]
 pub mod runqueue;
 #[cfg(feature = "alloc")]
 pub mod topology;
@@ -64,6 +72,11 @@ pub mod wakeup;
 
 pub use clock::{
     ClockEvent, ClockSource, TimerAction, deadline_action, earliest_deadline, program_next_deadline,
+};
+#[cfg(feature = "alloc")]
+pub use placement::{
+    CpuAffinity, CpuLoad, PlacementDecision, PlacementError, PlacementPolicy, PlacementRequest,
+    PlacementScore, PlacementTaskId, SmtPolicy, StealDomain, core_class_capacity,
 };
 #[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};

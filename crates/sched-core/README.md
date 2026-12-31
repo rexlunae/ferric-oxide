@@ -32,6 +32,19 @@ package, cache, core class and CPU-id order, so a node may span non-contiguous
 CPUs and one socket may contain two nodes. The model is host-tested and not yet
 wired into the kernel scheduler.
 
+The same `alloc` feature enables the `placement` module, a stateless
+capacity- and NUMA-aware policy over a `TopologySnapshot`. `PlacementPolicy::place`
+takes a `PlacementRequest` (task identity, optional `CpuAffinity`, required or
+preferred NUMA node, `SmtPolicy` avoid/allow, latency-sensitive flag) and
+caller-supplied `CpuLoad` run-queue occupancy, applies hard constraints, and
+returns a `PlacementDecision` with a deterministic `PlacementScore` breakdown
+(core-class capacity, SMT sibling and shared-cache contention, NUMA locality,
+capacity-normalized load and latency penalties) with ties resolved to the
+lowest `LogicalCpuId`. `steal_domains` and `steal_domain` group CPUs by NUMA
+node and shared last-level cache, keeping SMT siblings together. Errors are
+typed `PlacementError` values. The policy keeps no global state and is not yet
+wired into the kernel scheduler.
+
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.
 Charge a blocked owner before deactivating it. Direct scheme execution remains
