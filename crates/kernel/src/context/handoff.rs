@@ -33,6 +33,25 @@ pub(crate) enum Handoff<C, A> {
     },
 }
 
+/// The scheduler's next action after resolving a selection against the
+/// physically running context.
+pub(crate) enum ResolvedHandoff<C, A> {
+    /// No physical switch: the selected owner is the running, non-idle context.
+    Continue,
+    /// No physical switch: the running context is the actual idle context and
+    /// no context is ready.
+    Idle,
+    /// No physical switch: the idle context passed over a runnable context that
+    /// was locked elsewhere.
+    Contended,
+    /// Switch to `next`, retaining any guards required by the handoff.
+    Switch {
+        previous: Option<C>,
+        next: C,
+        address_space: Option<A>,
+    },
+}
+
 impl<C, A> Scheduled<C, A> {
     /// Determines whether the selected owner is already the physical context.
     pub(crate) fn handoff(self, is_current: impl FnOnce(&C) -> bool) -> Handoff<C, A> {
@@ -65,13 +84,65 @@ impl<C, A> Scheduled<C, A> {
             }
         }
     }
+
+    /// Resolves the selection against the running context. Only the actual idle
+    /// context may report [`ResolvedHandoff::Idle`] or
+    /// [`ResolvedHandoff::Contended`]; retaining a running non-idle owner
+    /// continues it, and a retained owner that differs from the running context
+    /// is restored with a physical switch.
+    pub(crate) fn resolve(
+        self,
+        is_current: impl FnOnce(&C) -> bool,
+        current_is_idle: bool,
+        passed_over: bool,
+    ) -> ResolvedHandoff<C, A> {
+        match self.handoff(is_current) {
+            Handoff::RetainedCurrent if current_is_idle => {
+                if passed_over {
+                    ResolvedHandoff::Contended
+                } else {
+                    ResolvedHandoff::Idle
+                }
+            }
+            Handoff::RetainedCurrent | Handoff::SelectedCurrent => ResolvedHandoff::Continue,
+            Handoff::Switch {
+                previous,
+                next,
+                address_space,
+            } => ResolvedHandoff::Switch {
+                previous,
+                next,
+                address_space,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Handoff, Scheduled};
+    use super::{Handoff, ResolvedHandoff, Scheduled};
     use core::cell::Cell;
     use std::rc::Rc;
+
+    struct GuardedOwner {
+        id: u8,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl GuardedOwner {
+        fn new(id: u8, drops: &Rc<Cell<usize>>) -> Self {
+            Self {
+                id,
+                drops: Rc::clone(drops),
+            }
+        }
+    }
+
+    impl Drop for GuardedOwner {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
 
     #[test]
     fn a_client_woken_after_the_direct_switch_check_reclaims_its_timeslice() {
@@ -137,5 +208,88 @@ mod tests {
         assert_eq!(previous, Some(7));
         assert_eq!(next, 9);
         assert_eq!(address_space, Some(13));
+    }
+
+    #[test]
+    fn a_late_client_wake_keeps_the_guard_and_switches_from_the_parked_handler() {
+        let drops = Rc::new(Cell::new(0));
+        let client = GuardedOwner::new(1, &drops);
+        let handler_id = 2;
+        let selection: Scheduled<GuardedOwner, ()> = Scheduled::Retained(client);
+        let decision = selection.resolve(|owner| owner.id == handler_id, false, false);
+        let ResolvedHandoff::Switch {
+            previous,
+            next,
+            address_space,
+        } = decision
+        else {
+            panic!("a retained client differing from the running handler needs a switch");
+        };
+        assert!(previous.is_none());
+        assert_eq!(next.id, 1);
+        assert!(address_space.is_none());
+        assert_eq!(
+            drops.get(),
+            0,
+            "the retained owner guard stays locked through the handoff decision"
+        );
+        drop(next);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn a_retained_running_owner_continues_without_reporting_idleness() {
+        let selection: Scheduled<_, ()> = Scheduled::Retained(7);
+        assert!(matches!(
+            selection.resolve(|owner| *owner == 7, false, true),
+            ResolvedHandoff::Continue
+        ));
+    }
+
+    #[test]
+    fn only_the_idle_context_reports_idle_or_contended() {
+        let idle: Scheduled<_, ()> = Scheduled::Retained(7);
+        assert!(matches!(
+            idle.resolve(|owner| *owner == 7, true, false),
+            ResolvedHandoff::Idle
+        ));
+        let contended: Scheduled<_, ()> = Scheduled::Retained(7);
+        assert!(matches!(
+            contended.resolve(|owner| *owner == 7, true, true),
+            ResolvedHandoff::Contended
+        ));
+    }
+
+    #[test]
+    fn a_replaced_selection_switches_and_keeps_both_guards() {
+        let selection: Scheduled<_, _> = Scheduled::Replaced {
+            previous: 7,
+            next: 9,
+            address_space: 13,
+        };
+        let ResolvedHandoff::Switch {
+            previous,
+            next,
+            address_space,
+        } = selection.resolve(|owner| *owner == 7, false, false)
+        else {
+            panic!("a replacement owner differing from the running context needs a switch");
+        };
+        assert_eq!(previous, Some(7));
+        assert_eq!(next, 9);
+        assert_eq!(address_space, Some(13));
+    }
+
+    #[test]
+    fn a_replaced_selection_for_the_running_context_continues() {
+        let selection: Scheduled<_, ()> = Scheduled::Replaced {
+            previous: 7,
+            next: 9,
+            address_space: (),
+        };
+        assert!(matches!(
+            selection.resolve(|owner| *owner == 9, false, false),
+            ResolvedHandoff::Continue
+        ));
     }
 }

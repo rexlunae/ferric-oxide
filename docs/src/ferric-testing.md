@@ -250,7 +250,8 @@ file-comparison checks plus the exact Ion smoke fragment.
 The included `context/handoff.rs` tests distinguish a timeslice owner from
 the physically running scheme handler. They cover a client becoming runnable
 after the direct-switch check, retention of the running owner, selection of
-an already-running handler, and preservation of the previous/next context and
+an already-running handler, replaced-owner selection, idle-only reporting of
+idle or contended returns, and preservation of the previous/next context and
 address-space guards when a switch is needed. These are the actual handoff
 decisions used by the kernel; host tests do not execute the architecture switch.
 The included `context/reweight.rs` tests cover priority clamping at 39,
