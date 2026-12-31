@@ -24,6 +24,17 @@
 //!   so a periodic refresh cannot slide the one-shot forward; a wake or a
 //!   switch off the idle context clears tick suppression and the next
 //!   application re-arms the one-shot timer.
+//! - A CPU starts **disabled**: boot PIT and IPI ticks (`init_cpu`'s lateness
+//!   series and the BSP selftest) run before the scheduler owns the timer, so
+//!   [`TicklessState::apply`] does nothing until the scheduler loop calls
+//!   [`TicklessState::enable`]. Boot ticks therefore leave the selftest
+//!   deadline armed and its fired flag untouched.
+//! - Each tickless preemption fire delivers pending signals with its switch.
+//!   `switch::tick` runs `signal_handler` every three PIT ticks, and `schedule`
+//!   resets the PIT tick counter on every switch; the busy one-shot deadline is
+//!   that same three-tick interval, so a one-shot fire between PIT ticks must
+//!   run the signal pass itself or pending signals (including `SIGKILL`) would
+//!   starve.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +49,20 @@ use ferric_sched_core::{
 /// busy CPU in tickless-idle mode keeps the same preemption cadence when its
 /// next preemption is expressed as a one-shot deadline.
 pub(crate) const PREEMPT_INTERVAL_NS: u64 = 12_186_741;
+
+/// Whether a tickless preemption fire delivers pending signals with its switch.
+///
+/// The periodic path (`switch::tick`) runs `signal_handler` every three PIT
+/// ticks (`TICK_INTERVAL` in `context/switch.rs`), but `schedule` resets the
+/// PIT tick counter on every switch. A busy CPU's one-shot preemption deadline
+/// is that same three-tick interval ([`PREEMPT_INTERVAL_NS`]), so one-shot
+/// fires between PIT ticks would keep resetting the counter before the
+/// periodic path reached its signal cadence. Running the signal pass on each
+/// tickless preemption preserves the periodic cadence instead of starving
+/// pending signals, including `SIGKILL`.
+pub(crate) const fn preemption_delivers_signals() -> bool {
+    true
+}
 
 /// Deadline inputs for one CPU.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -143,38 +168,62 @@ where
 ///
 /// `apply` records whether the periodic scheduler tick is suppressed and marks
 /// the path active (so timer interrupts can distinguish tickless arming from
-/// the boot selftest). `on_wake` clears suppression immediately when a wake
-/// arrives, before the next plan re-arms the one-shot timer.
+/// the boot selftest), but only after [`Self::enable`] says the scheduler owns
+/// the timer. `on_wake` clears suppression immediately when a wake arrives,
+/// before the next plan re-arms the one-shot timer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TicklessState {
     tick_suppressed: bool,
     active: bool,
+    enabled: bool,
 }
 
 impl TicklessState {
-    /// A state before the scheduler has applied its first tickless plan.
+    /// A disabled state before the scheduler has taken ownership of the timer.
     pub(crate) const fn new() -> Self {
         Self {
             tick_suppressed: false,
             active: false,
+            enabled: false,
         }
     }
 
-    /// Applies a plan and updates the suppression and active flags.
+    /// Lets the scheduler's tickless path program the timer on this CPU.
+    ///
+    /// Called from the scheduler loop once the boot lateness series and
+    /// selftest have finished, so boot PIT and IPI ticks cannot disarm the
+    /// selftest deadline or consume its fired flag.
+    pub(crate) fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    /// Whether the scheduler owns the timer on this CPU.
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Applies a plan and updates the suppression and active flags, once the
+    /// scheduler has enabled tickless operation on this CPU.
+    ///
+    /// Returns `None` without touching `event` or this state while disabled,
+    /// so boot ticks leave the selftest timer alone.
     pub(crate) fn apply<C, E>(
         &mut self,
         clock: &C,
         event: &mut E,
         sources: DeadlineSources,
-    ) -> TimerPlan
+    ) -> Option<TimerPlan>
     where
         C: ClockSource + ?Sized,
         E: ClockEvent + ?Sized,
     {
+        if !self.enabled {
+            return None;
+        }
         let plan = apply(clock, event, sources);
         self.tick_suppressed = plan.suppress_tick;
         self.active = true;
-        plan
+        Some(plan)
     }
 
     /// Whether the periodic scheduler tick is currently suppressed.
@@ -215,6 +264,13 @@ mod tests {
         }
     }
 
+    /// A state whose scheduler has taken ownership of the timer.
+    fn enabled_state() -> TicklessState {
+        let mut state = TicklessState::new();
+        state.enable();
+        state
+    }
+
     /// A one-shot event with the kernel adapter's `rearm` rule: an already
     /// armed future deadline is kept, and a reached deadline is replaced.
     struct RefreshEvent<'a> {
@@ -237,7 +293,10 @@ mod tests {
                 self.armed.set(None);
             }
             let keep_existing = self.armed.get().is_some_and(|armed| {
-                matches!(deadline_action(armed, Some(deadline)), TimerAction::Arm { .. })
+                matches!(
+                    deadline_action(armed, Some(deadline)),
+                    TimerAction::Arm { .. }
+                )
             });
             if !keep_existing {
                 self.armed.set(Some(deadline));
@@ -271,9 +330,11 @@ mod tests {
     fn idle_with_no_deadlines_leaves_timer_disarmed() {
         let clock = FakeClock::new(1_000);
         let mut event = FakeClockEvent::new();
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
 
-        let plan = state.apply(&clock, &mut event, sources(None, None, true));
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, true))
+            .expect("enabled tickless plan");
 
         assert_eq!(plan.action, TimerAction::Disarm);
         assert_eq!(plan.deadline, None);
@@ -341,10 +402,12 @@ mod tests {
     fn idle_suppresses_tick_and_wake_rearms() {
         let clock = FakeClock::new(1_000);
         let mut event = FakeClockEvent::new();
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
 
         // Idle with no deadlines: tick suppressed and timer disarmed.
-        let plan = state.apply(&clock, &mut event, sources(None, None, true));
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, true))
+            .expect("enabled tickless plan");
         assert!(state.tick_suppressed());
         assert_eq!(plan.action, TimerAction::Disarm);
         assert_eq!(event.armed_deadline(), None);
@@ -352,7 +415,9 @@ mod tests {
         // A wake ends suppression at once; the busy plan re-arms the one-shot.
         state.on_wake();
         assert!(!state.tick_suppressed());
-        let plan = state.apply(&clock, &mut event, sources(None, None, false));
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
         assert!(!state.tick_suppressed());
         assert!(!plan.suppress_tick);
         assert_eq!(
@@ -369,14 +434,18 @@ mod tests {
         // An idle CPU with a wake deadline arms that deadline, still suppressing
         // the periodic tick; when the deadline arrives the busy plan re-arms.
         let waking = 5_000;
-        let plan = state.apply(&clock, &mut event, sources(Some(waking), None, true));
+        let plan = state
+            .apply(&clock, &mut event, sources(Some(waking), None, true))
+            .expect("enabled tickless plan");
         assert!(state.tick_suppressed());
         assert_eq!(plan.action, TimerAction::Arm { deadline: waking });
         assert_eq!(event.armed_deadline(), Some(waking));
 
         clock.set(waking);
         state.on_wake();
-        let plan = state.apply(&clock, &mut event, sources(None, None, false));
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
         assert!(!state.tick_suppressed());
         assert_eq!(
             plan.action,
@@ -394,9 +463,11 @@ mod tests {
     fn refresh_keeps_earlier_future_preemption_deadline() {
         let clock = FakeClock::new(1_000_000);
         let mut event = RefreshEvent::new(&clock);
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
 
-        let first_plan = state.apply(&clock, &mut event, sources(None, None, false));
+        let first_plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
         let first = first_plan
             .deadline
             .expect("a busy plan has a preemption deadline");
@@ -407,8 +478,12 @@ mod tests {
         // The earlier future deadline must stay armed instead of sliding.
         for _ in 0..3 {
             clock.advance(4_060_000);
-            let plan = state.apply(&clock, &mut event, sources(None, None, false));
-            let later = plan.deadline.expect("a busy plan has a preemption deadline");
+            let plan = state
+                .apply(&clock, &mut event, sources(None, None, false))
+                .expect("enabled tickless plan");
+            let later = plan
+                .deadline
+                .expect("a busy plan has a preemption deadline");
             assert!(later > first);
             assert!(!armed_reached(clock.now(), Some(first)));
             assert_eq!(event.armed_deadline(), Some(first));
@@ -424,27 +499,31 @@ mod tests {
     fn idle_without_one_shot_backend_does_not_suppress_tick() {
         let clock = FakeClock::new(1_000);
         let mut event = FakeClockEvent::new();
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
         let no_backend = DeadlineSources {
             one_shot_available: false,
             ..sources(None, None, true)
         };
 
-        let plan = state.apply(&clock, &mut event, no_backend);
+        let plan = state
+            .apply(&clock, &mut event, no_backend)
+            .expect("enabled tickless plan");
         assert_eq!(plan.action, TimerAction::Disarm);
         assert!(!plan.suppress_tick);
         assert!(!state.tick_suppressed());
 
         // An idle CPU with a pending deadline still cannot suppress when the
         // one-shot backend is missing.
-        let plan = state.apply(
-            &clock,
-            &mut event,
-            DeadlineSources {
-                one_shot_available: false,
-                ..sources(Some(5_000), None, true)
-            },
-        );
+        let plan = state
+            .apply(
+                &clock,
+                &mut event,
+                DeadlineSources {
+                    one_shot_available: false,
+                    ..sources(Some(5_000), None, true)
+                },
+            )
+            .expect("enabled tickless plan");
         assert_eq!(plan.action, TimerAction::Arm { deadline: 5_000 });
         assert!(!plan.suppress_tick);
         assert!(!state.tick_suppressed());
@@ -454,9 +533,11 @@ mod tests {
     fn unsupported_arm_does_not_suppress_tick() {
         let clock = FakeClock::new(1_000);
         let mut event = UnsupportedEvent;
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
 
-        let plan = state.apply(&clock, &mut event, sources(Some(5_000), None, true));
+        let plan = state
+            .apply(&clock, &mut event, sources(Some(5_000), None, true))
+            .expect("enabled tickless plan");
         assert_eq!(plan.action, TimerAction::Arm { deadline: 5_000 });
         assert!(!plan.suppress_tick);
         assert!(!state.tick_suppressed());
@@ -467,11 +548,13 @@ mod tests {
     fn leaving_idle_clears_cached_suppression_before_next_plan() {
         let clock = FakeClock::new(1_000);
         let mut event = FakeClockEvent::new();
-        let mut state = TicklessState::new();
+        let mut state = enabled_state();
 
         // `before_halt`: an idle CPU with a due run-queue deadline suppresses
         // the tick and disarms its event for the caller to service.
-        let plan = state.apply(&clock, &mut event, sources(Some(1_000), None, true));
+        let plan = state
+            .apply(&clock, &mut event, sources(Some(1_000), None, true))
+            .expect("enabled tickless plan");
         assert_eq!(plan.action, TimerAction::FireNow);
         assert!(plan.fire_now);
         assert!(state.tick_suppressed());
@@ -483,11 +566,109 @@ mod tests {
         assert!(!state.tick_suppressed());
 
         clock.advance(100);
-        let plan = state.apply(&clock, &mut event, sources(None, None, false));
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
         assert!(!plan.suppress_tick);
         assert!(!state.tick_suppressed());
         let armed = clock.now().wrapping_add(PREEMPT_INTERVAL_NS);
         assert_eq!(plan.action, TimerAction::Arm { deadline: armed });
         assert_eq!(event.armed_deadline(), Some(armed));
+    }
+
+    #[test]
+    fn boot_tick_before_scheduler_enable_leaves_selftest_timer_alone() {
+        let clock = FakeClock::new(1_000);
+        let mut event = RefreshEvent::new(&clock);
+        // The boot selftest owns the one-shot timer until the scheduler does.
+        let selftest_deadline = 500_000;
+        event.arm_absolute(selftest_deadline);
+        let mut state = TicklessState::new();
+        assert!(!state.is_enabled());
+
+        // A boot PIT tick while kmain is idle and the run queue is empty must
+        // not disarm the selftest deadline, activate the path or consume the
+        // fired flag.
+        let plan = state.apply(&clock, &mut event, sources(None, None, true));
+        assert_eq!(plan, None);
+        assert_eq!(event.armed_deadline(), Some(selftest_deadline));
+        assert!(!state.is_active());
+        assert!(!state.tick_suppressed());
+
+        // Once the scheduler loop enables tickless operation, the same idle
+        // refresh applies the plan normally.
+        state.enable();
+        assert!(state.is_enabled());
+        let plan = state
+            .apply(&clock, &mut event, sources(None, None, true))
+            .expect("enabled tickless plan");
+        assert_eq!(plan.action, TimerAction::Disarm);
+        assert_eq!(event.armed_deadline(), None);
+        assert!(state.is_active());
+        assert!(state.tick_suppressed());
+    }
+
+    /// Periodic PIT ticks in one preemption interval, mirroring `TICK_INTERVAL`
+    /// in `context/switch.rs`.
+    const PIT_TICKS: usize = 3;
+
+    /// One CPU's scheduling cadence across the periodic PIT tick path
+    /// (`switch::tick`) and the tickless one-shot fire path (`on_timer_fire`).
+    struct SignalCadenceModel {
+        pit_ticks: usize,
+        signals: usize,
+    }
+
+    impl SignalCadenceModel {
+        fn new() -> Self {
+            Self {
+                pit_ticks: 0,
+                signals: 0,
+            }
+        }
+
+        /// Mirrors `switch::tick`: every third PIT tick switches and runs
+        /// `signal_handler`, and `schedule` resets the PIT tick count.
+        fn pit_tick(&mut self) {
+            self.pit_ticks += 1;
+            if self.pit_ticks >= PIT_TICKS {
+                self.pit_ticks = 0;
+                self.signals += 1;
+            }
+        }
+
+        /// Mirrors `on_timer_fire`: `switch(Preempt)` resets the PIT tick
+        /// count through `schedule`, so the tickless path delivers signals
+        /// itself when [`preemption_delivers_signals`] says so.
+        fn one_shot_fire(&mut self) {
+            self.pit_ticks = 0;
+            if preemption_delivers_signals() {
+                self.signals += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn tickless_preemption_preserves_pit_signal_cadence() {
+        // The periodic path alone delivers one signal pass every three ticks.
+        let mut periodic = SignalCadenceModel::new();
+        for _ in 0..2 * PIT_TICKS {
+            periodic.pit_tick();
+        }
+        assert_eq!(periodic.signals, 2);
+
+        // On a busy tickless CPU a one-shot fire lands one preemption interval
+        // after the last switch, resetting the PIT count before the periodic
+        // path reaches its third tick. The tickless path must deliver the
+        // signal pass itself or pending signals (including SIGKILL) starve.
+        let mut tickless = SignalCadenceModel::new();
+        for _ in 0..4 {
+            for _ in 0..PIT_TICKS - 1 {
+                tickless.pit_tick();
+            }
+            tickless.one_shot_fire();
+        }
+        assert_eq!(tickless.signals, 4);
+        assert_eq!(tickless.pit_ticks, 0);
     }
 }

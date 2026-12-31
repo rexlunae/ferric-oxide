@@ -23,7 +23,10 @@ use crate::{
     arch,
     context::{
         self,
-        tickless::{DeadlineSources, TicklessState, TimerPlan, PREEMPT_INTERVAL_NS},
+        tickless::{
+            DeadlineSources, TicklessState, TimerPlan, PREEMPT_INTERVAL_NS,
+            preemption_delivers_signals,
+        },
         timeout, ScheduleReason,
     },
     cpu_set::LogicalCpuId,
@@ -94,19 +97,41 @@ fn update_state(percpu: &PercpuBlock, state: TicklessState) {
     percpu.one_shot.tickless.set(state);
 }
 
+/// Lets this CPU's tickless path program the one-shot timer.
+///
+/// Called from the scheduler loop (`startup::run_userspace`) once the boot
+/// lateness series and selftest have finished. Boot PIT and IPI ticks before
+/// this point leave the selftest deadline and its fired flag to the selftest.
+pub(crate) fn enable() {
+    let percpu = PercpuBlock::current();
+    let mut state = percpu.one_shot.tickless.get();
+    state.enable();
+    update_state(percpu, state);
+}
+
+/// Whether the scheduler has enabled tickless operation on this CPU.
+fn enabled() -> bool {
+    PercpuBlock::current().one_shot.tickless.get().is_enabled()
+}
+
 /// Recomputes this CPU's next timer deadline and programs the one-shot timer.
 ///
 /// Call with interrupts disabled and no ordered lock held. Updates the per-CPU
-/// tick-suppression state and returns the selected plan.
-pub(crate) fn refresh(token: &mut CleanLockToken) -> TimerPlan {
+/// tick-suppression state and returns the selected plan, or `None` while the
+/// scheduler has not yet enabled tickless operation (`enable`), leaving the
+/// timer and fired flag to the boot selftest.
+pub(crate) fn refresh(token: &mut CleanLockToken) -> Option<TimerPlan> {
     let percpu = PercpuBlock::current();
+    let mut state = percpu.one_shot.tickless.get();
+    if !state.is_enabled() {
+        return None;
+    }
     let idle = current_is_idle(percpu);
     let sources = collect_sources(percpu, idle, token);
     let mut event = KernelClockEvent;
-    let mut state = percpu.one_shot.tickless.get();
-    let plan = state.apply(&KernelClock, &mut event, sources);
+    let plan = state.apply(&KernelClock, &mut event, sources)?;
     update_state(percpu, state);
-    plan
+    Some(plan)
 }
 
 /// Whether this CPU's periodic scheduler tick is currently suppressed.
@@ -146,7 +171,7 @@ fn leave_idle(update: impl FnOnce(&mut TicklessState)) {
     let mut state = percpu.one_shot.tickless.get();
     update(&mut state);
     update_state(percpu, state);
-    if !state.is_active() {
+    if !state.is_enabled() || !state.is_active() {
         return;
     }
     let now = KernelClock.now();
@@ -157,28 +182,43 @@ fn leave_idle(update: impl FnOnce(&mut TicklessState)) {
 /// Handles a local APIC timer interrupt when the tickless path is active.
 ///
 /// The boot selftest consumes its own fired flag, so a fire before the
-/// scheduler activates tickless operation is left to it. Otherwise a due fire
-/// delivers time-scheme timeouts, reconsiders scheduling and re-arms.
+/// scheduler enables tickless operation is left to it. Otherwise a due fire
+/// delivers time-scheme timeouts, reconsiders scheduling, delivers pending
+/// signals (see [`preemption_delivers_signals`]) and re-arms.
 pub(crate) fn on_timer_fire() {
-    if !active() || !arch::timer::take_fired() {
+    if !enabled() || !active() || !arch::timer::take_fired() {
         return;
     }
     // SAFETY: the timer interrupt handler runs with interrupts disabled on
     // this CPU and holds no ordered lock when it enters the scheduling path.
     let mut token = unsafe { CleanLockToken::new() };
     timeout::trigger(&mut token);
-    let _ = context::switch(ScheduleReason::Preempt, &mut token);
-    let plan = refresh(&mut token);
+    preempt_with_signals(&mut token);
+    let Some(plan) = refresh(&mut token) else {
+        return;
+    };
     if plan.fire_now {
         timeout::trigger(&mut token);
-        let _ = context::switch(ScheduleReason::Preempt, &mut token);
+        preempt_with_signals(&mut token);
         let _ = refresh(&mut token);
+    }
+}
+
+/// Preempts and delivers pending signals, as the periodic tick path does every
+/// three PIT ticks. `schedule` resets the PIT tick counter on every switch, so
+/// a one-shot fire between PIT ticks must run the signal pass itself.
+fn preempt_with_signals(token: &mut CleanLockToken) {
+    let _ = context::switch(ScheduleReason::Preempt, token);
+    if preemption_delivers_signals() {
+        crate::context::signal::signal_handler(token);
     }
 }
 
 /// Re-arms after a periodic fallback tick on a busy CPU.
 pub(crate) fn on_tick(token: &mut CleanLockToken) {
-    let plan = refresh(token);
+    let Some(plan) = refresh(token) else {
+        return;
+    };
     if matches!(plan.action, TimerAction::FireNow) {
         timeout::trigger(token);
         let _ = refresh(token);
@@ -189,7 +229,9 @@ pub(crate) fn on_tick(token: &mut CleanLockToken) {
 /// deadline was serviced synchronously (`true` means retry the idle loop
 /// instead of halting).
 pub(crate) fn before_halt(token: &mut CleanLockToken) -> bool {
-    let plan = refresh(token);
+    let Some(plan) = refresh(token) else {
+        return false;
+    };
     if plan.fire_now {
         timeout::trigger(token);
         return true;
