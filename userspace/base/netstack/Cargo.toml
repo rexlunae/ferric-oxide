@@ -17,6 +17,7 @@ libredox = { workspace = true, features = ["mkns"] }
 anyhow.workspace = true
 redox-scheme.workspace = true
 scheme-utils = { path = "../scheme-utils" }
+simple_endian.workspace = true
 
 [dependencies.log]
 workspace = true

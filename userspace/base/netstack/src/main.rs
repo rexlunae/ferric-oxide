@@ -17,6 +17,7 @@ mod logger;
 mod port_set;
 mod router;
 mod scheme;
+mod wire;
 
 fn get_network_adapter() -> Result<String> {
     use std::fs;
