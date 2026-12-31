@@ -41,12 +41,17 @@
 //! ```
 //! use ferric_trace::kernel::{SYSCALL_ENTER, SYSCALL_EXIT};
 //! use ferric_trace_cli::capture::{Capture, CpuCapture};
+//! use simple_endian::{FromSlice, LittleEndian};
 //!
 //! let mut bytes = Vec::new();
 //! for (event, ts, args) in [(&SYSCALL_ENTER, 10, &[3u64, 0, 0, 0, 0][..]), (&SYSCALL_EXIT, 20, &[3, 0])] {
 //!     let mut words = [0u64; ferric_trace::record::MAX_RECORD_WORDS];
 //!     let n = ferric_trace::record::encode(&mut words, event.id(), ts, args).expect("fits");
-//!     bytes.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+//!     for word in &words[..n] {
+//!         LittleEndian::<u64>::from(*word)
+//!             .write_to_extend(&mut bytes)
+//!             .expect("a word fits its eight bytes");
+//!     }
 //! }
 //! let capture = Capture::from_cpus(vec![CpuCapture::decode(0, &bytes).expect("valid")]);
 //! assert_eq!(capture.entries().len(), 2);
@@ -74,3 +79,4 @@ pub mod spans;
 pub mod svg;
 pub mod text;
 pub mod tsc;
+mod wire;

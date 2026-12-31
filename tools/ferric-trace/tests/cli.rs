@@ -8,13 +8,24 @@ use ferric_trace::kernel::{
     SCHED_SWITCH, SCHEME_REQUEST, SCHEME_RESPONSE, SYSCALL_ENTER, SYSCALL_EXIT,
 };
 use ferric_trace::record::{MAX_RECORD_WORDS, encode};
+use simple_endian::{FromSlice, LittleEndian};
+
+fn word_bytes(words: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(std::mem::size_of_val(words));
+    for word in words {
+        LittleEndian::<u64>::from(*word)
+            .write_to_extend(&mut out)
+            .expect("a word fits its eight bytes");
+    }
+    out
+}
 
 fn bytes(records: &[(&Event, u64, &[u64])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (event, ts, args) in records {
         let mut words = [0u64; MAX_RECORD_WORDS];
         let n = encode(&mut words, event.id(), *ts, args).expect("valid record");
-        out.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+        out.extend(word_bytes(&words[..n]));
     }
     out
 }
@@ -346,7 +357,7 @@ fn draws_a_flamegraph() {
         2,
         3,
     ];
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = word_bytes(&words);
     fs::write(profile.join("samples0"), bytes).expect("write");
     fs::write(profile.join("names"), "3 /usr/bin/ion\n").expect("write");
     let svg = dir.path().join("out.svg");
