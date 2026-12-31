@@ -37,7 +37,7 @@ use crate::{
     },
 };
 
-use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
+use super::{CallerCtx, FileHandle, KernelScheme, OpenResult, completion::BlockedCall};
 
 pub struct UserInner {
     root_id: SchemeId,
@@ -54,7 +54,7 @@ enum State {
         context: Weak<ContextLock>,
         fds: Vec<Arc<LockedFileDescription>>,
         callee_responsible: PageSpan,
-        canceling: bool,
+        completion: BlockedCall,
     },
     Responded(Response),
     Fmap(Weak<ContextLock>),
@@ -269,7 +269,7 @@ impl UserInner {
                 states[sqe.tag as usize] = State::Waiting {
                     context: Arc::downgrade(&current_context),
                     fds,
-                    canceling: false,
+                    completion: BlockedCall::dispatched(),
 
                     // This is the part that the scheme handler will deallocate when responding. It
                     // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
@@ -334,15 +334,15 @@ impl UserInner {
                     Some(o) => match mem::replace(o, State::Placeholder) {
                         // signal wakeup while awaiting cancelation
                         State::Waiting {
-                            canceling: true,
+                            completion,
                             mut callee_responsible,
                             context,
                             fds,
-                        } => {
+                        } if completion.cancel_requested() => {
                             let maybe_eintr =
                                 eintr_if_sigkill(&mut callee_responsible, &mut token.token());
                             *o = State::Waiting {
-                                canceling: true,
+                                completion,
                                 callee_responsible,
                                 context,
                                 fds,
@@ -361,7 +361,7 @@ impl UserInner {
                         }
                         // spurious wakeup
                         State::Waiting {
-                            canceling: false,
+                            mut completion,
                             fds,
                             context,
                             mut callee_responsible,
@@ -369,14 +369,27 @@ impl UserInner {
                             let maybe_eintr = eintr_if_sigkill(&mut callee_responsible, &mut token);
                             let current_context = context::current();
 
+                            // Currently we treat all spurious wakeups to have the same behavior
+                            // as signals (i.e., we send a cancellation request). It is not something
+                            // that should happen, but it certainly can happen, for example if a context
+                            // is awoken through its thread handle without setting any sig bits, or if the
+                            // caller clears its own sig bits. If it actually is a signal, then it is the
+                            // intended behavior.
+                            if completion.request_cancel().is_err() {
+                                // A stale wake cannot re-arm an already settled or
+                                // released request under its old owner.
+                                *o = State::Waiting {
+                                    completion,
+                                    fds,
+                                    context,
+                                    callee_responsible,
+                                };
+                                drop(states);
+                                return Err(Error::new(EBADFD));
+                            }
+
                             *o = State::Waiting {
-                                // Currently we treat all spurious wakeups to have the same behavior
-                                // as signals (i.e., we send a cancellation request). It is not something
-                                // that should happen, but it certainly can happen, for example if a context
-                                // is awoken through its thread handle without setting any sig bits, or if the
-                                // caller clears its own sig bits. If it actually is a signal, then it is the
-                                // intended behavior.
-                                canceling: true,
+                                completion,
                                 fds,
                                 context,
                                 callee_responsible,
@@ -1228,9 +1241,10 @@ impl UserInner {
                     State::Waiting {
                         context,
                         fds,
-                        canceling,
+                        mut completion,
                         callee_responsible,
                     } => {
+                        let canceling = completion.cancel_requested();
                         // Convert ECANCELED to EINTR if a request was being canceled (currently always
                         // due to signals).
                         if let Response::Regular(ref mut res, _, _) = response
@@ -1249,6 +1263,24 @@ impl UserInner {
                             // This is because the userspace signal trampoline will be invoked after a
                             // syscall returns EINTR.
                             *res = Err(Error::new(EIO));
+                        }
+
+                        // A handler reply settles completion, or acknowledges the
+                        // caller's cancellation request, before ownership is
+                        // released exactly once. A stale reply is rejected and
+                        // the waiting state is restored.
+                        if completion
+                            .settle_reply()
+                            .and_then(|()| completion.release())
+                            .is_err()
+                        {
+                            *o = State::Waiting {
+                                context,
+                                fds,
+                                completion,
+                                callee_responsible,
+                            };
+                            return Err(Error::new(EBADFD));
                         }
 
                         // Ferric Oxide: the scheme.response tracepoint (`kernel.trace`), only

@@ -56,6 +56,9 @@ pub mod dtb;
 /// Ferric Oxide: which `fchown` calls are passed on to user schemes
 pub mod chown;
 
+/// Ferric Oxide: completion ownership for a blocked user-scheme call
+pub(crate) mod completion;
+
 /// `debug:` - provides access to serial console
 pub mod debug;
 

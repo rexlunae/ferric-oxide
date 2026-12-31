@@ -49,6 +49,8 @@ mod ibpb_policy;
 mod idle;
 #[path = "../src/sync/records.rs"]
 mod records;
+#[cfg(test)]
+mod scheme_completion;
 #[path = "../src/context/reweight.rs"]
 mod reweight;
 #[path = "../src/sync/spin_wait.rs"]

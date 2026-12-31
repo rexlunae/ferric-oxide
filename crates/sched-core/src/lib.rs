@@ -36,8 +36,9 @@
 //! owned while a handler is blocked, cancellation after dispatch waits for the
 //! handler to observe and acknowledge it, exactly one outcome wins, and
 //! ownership is released once after a terminal outcome. It is allocation-free
-//! and host-tested; wiring it into the kernel's scheme paths remains follow-up
-//! work.
+//! and host-tested; the kernel's blocked scheme call path binds it in
+//! `crates/kernel/src/scheme/completion.rs`, while future waiters and ring
+//! teardown remain follow-up work.
 //!
 //! The [`clock`] module defines the portable monotonic [`ClockSource`] and
 //! per-CPU one-shot [`ClockEvent`] traits plus the deadline arithmetic that
