@@ -29,12 +29,16 @@
 //!   [`TicklessState::apply`] does nothing until the scheduler loop calls
 //!   [`TicklessState::enable`]. Boot ticks therefore leave the selftest
 //!   deadline armed and its fired flag untouched.
-//! - Each tickless preemption fire delivers pending signals with its switch.
-//!   `switch::tick` runs `signal_handler` every three PIT ticks, and `schedule`
-//!   resets the PIT tick counter on every switch; the busy one-shot deadline is
-//!   that same three-tick interval, so a one-shot fire between PIT ticks must
-//!   run the signal pass itself or pending signals (including `SIGKILL`) would
-//!   starve.
+//! - A tickless preemption fire **never delivers signals itself**. The local
+//!   APIC timer vector is installed with `interrupt!`, whose partial frame
+//!   saves the scratch registers and the `iret` frame but not the preserved
+//!   registers that Linux signal delivery copies into the `rt_sigframe` and
+//!   restores on `rt_sigreturn`. A one-shot fire therefore records a pending
+//!   signal check on this CPU ([`TicklessState::request_signal_check`]);
+//!   `switch::tick` consumes it on the next full-frame PIT tick
+//!   (`interrupt_stack!`) and runs `signal_handler` there, so pending signals
+//!   (including `SIGKILL`) are delivered promptly without corrupting saved
+//!   registers.
 
 #![forbid(unsafe_code)]
 
@@ -49,20 +53,6 @@ use ferric_sched_core::{
 /// busy CPU in tickless-idle mode keeps the same preemption cadence when its
 /// next preemption is expressed as a one-shot deadline.
 pub(crate) const PREEMPT_INTERVAL_NS: u64 = 12_186_741;
-
-/// Whether a tickless preemption fire delivers pending signals with its switch.
-///
-/// The periodic path (`switch::tick`) runs `signal_handler` every three PIT
-/// ticks (`TICK_INTERVAL` in `context/switch.rs`), but `schedule` resets the
-/// PIT tick counter on every switch. A busy CPU's one-shot preemption deadline
-/// is that same three-tick interval ([`PREEMPT_INTERVAL_NS`]), so one-shot
-/// fires between PIT ticks would keep resetting the counter before the
-/// periodic path reached its signal cadence. Running the signal pass on each
-/// tickless preemption preserves the periodic cadence instead of starving
-/// pending signals, including `SIGKILL`.
-pub(crate) const fn preemption_delivers_signals() -> bool {
-    true
-}
 
 /// Deadline inputs for one CPU.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -176,6 +166,7 @@ pub(crate) struct TicklessState {
     tick_suppressed: bool,
     active: bool,
     enabled: bool,
+    signal_check_pending: bool,
 }
 
 impl TicklessState {
@@ -185,6 +176,7 @@ impl TicklessState {
             tick_suppressed: false,
             active: false,
             enabled: false,
+            signal_check_pending: false,
         }
     }
 
@@ -234,6 +226,22 @@ impl TicklessState {
     /// Whether the scheduler has started arming the one-shot timer.
     pub(crate) const fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Records that this CPU owes a pending signal check on the next full-frame
+    /// scheduler tick.
+    ///
+    /// The tickless one-shot handler runs on the partial `interrupt!` LAPIC
+    /// frame, which does not save the preserved registers Linux signal
+    /// delivery reads and restores, so it defers `signal_handler` instead of
+    /// running it there.
+    pub(crate) fn request_signal_check(&mut self) {
+        self.signal_check_pending = true;
+    }
+
+    /// Takes the pending signal check, clearing it for the next tick.
+    pub(crate) fn take_signal_check(&mut self) -> bool {
+        core::mem::replace(&mut self.signal_check_pending, false)
     }
 
     /// Records that this CPU left its idle context for a busy one: cached idle
@@ -614,61 +622,120 @@ mod tests {
 
     /// One CPU's scheduling cadence across the periodic PIT tick path
     /// (`switch::tick`) and the tickless one-shot fire path (`on_timer_fire`).
+    ///
+    /// The real LAPIC interrupt frame cannot be exercised on the host: it is
+    /// produced by the kernel's x86-64 assembly entry stub (`interrupt!` versus
+    /// `interrupt_stack!`). This model encodes the decision each path makes:
+    /// a tickless one-shot fire only records a pending check, and the next
+    /// full-frame PIT tick consumes it and runs the signal pass.
     struct SignalCadenceModel {
         pit_ticks: usize,
-        signals: usize,
+        signal_passes: usize,
+        pending_signal_check: bool,
+        sigkill_pending: bool,
+        sigkill_delivered: bool,
     }
 
     impl SignalCadenceModel {
         fn new() -> Self {
             Self {
                 pit_ticks: 0,
-                signals: 0,
+                signal_passes: 0,
+                pending_signal_check: false,
+                sigkill_pending: false,
+                sigkill_delivered: false,
             }
         }
 
         /// Mirrors `switch::tick`: every third PIT tick switches and runs
-        /// `signal_handler`, and `schedule` resets the PIT tick count.
+        /// `signal_handler`, and `schedule` resets the PIT tick count. A
+        /// pending check from a tickless fire is consumed on the very next
+        /// full-frame PIT tick instead, so a pending `SIGKILL` is not delayed.
         fn pit_tick(&mut self) {
             self.pit_ticks += 1;
-            if self.pit_ticks >= PIT_TICKS {
+            let deferred = core::mem::replace(&mut self.pending_signal_check, false);
+            if deferred || self.pit_ticks >= PIT_TICKS {
                 self.pit_ticks = 0;
-                self.signals += 1;
+                self.deliver_signal_pass();
             }
         }
 
-        /// Mirrors `on_timer_fire`: `switch(Preempt)` resets the PIT tick
-        /// count through `schedule`, so the tickless path delivers signals
-        /// itself when [`preemption_delivers_signals`] says so.
+        /// Mirrors `on_timer_fire` on the partial LAPIC frame: the switch
+        /// resets the PIT count, but signal delivery is deferred, never run on
+        /// that frame.
         fn one_shot_fire(&mut self) {
             self.pit_ticks = 0;
-            if preemption_delivers_signals() {
-                self.signals += 1;
+            self.pending_signal_check = true;
+        }
+
+        fn deliver_signal_pass(&mut self) {
+            self.signal_passes += 1;
+            if self.sigkill_pending {
+                self.sigkill_pending = false;
+                self.sigkill_delivered = true;
             }
         }
     }
 
     #[test]
-    fn tickless_preemption_preserves_pit_signal_cadence() {
-        // The periodic path alone delivers one signal pass every three ticks.
+    fn periodic_pit_signal_cadence_is_unchanged() {
         let mut periodic = SignalCadenceModel::new();
         for _ in 0..2 * PIT_TICKS {
             periodic.pit_tick();
         }
-        assert_eq!(periodic.signals, 2);
+        assert_eq!(periodic.signal_passes, 2);
+    }
 
-        // On a busy tickless CPU a one-shot fire lands one preemption interval
-        // after the last switch, resetting the PIT count before the periodic
-        // path reaches its third tick. The tickless path must deliver the
-        // signal pass itself or pending signals (including SIGKILL) starve.
+    #[test]
+    fn tickless_fire_defers_signal_check_to_a_full_frame() {
         let mut tickless = SignalCadenceModel::new();
-        for _ in 0..4 {
-            for _ in 0..PIT_TICKS - 1 {
-                tickless.pit_tick();
-            }
-            tickless.one_shot_fire();
-        }
-        assert_eq!(tickless.signals, 4);
+        assert!(!tickless.sigkill_delivered);
+
+        // A tickless one-shot fire never runs the signal pass on the partial
+        // LAPIC frame: it records a pending check only.
+        tickless.sigkill_pending = true;
+        tickless.one_shot_fire();
+        assert_eq!(tickless.signal_passes, 0);
+        assert!(tickless.pending_signal_check);
+        assert!(!tickless.sigkill_delivered);
+
+        // The next full-frame PIT tick consumes the check immediately rather
+        // than waiting for the three-tick cadence, so pending signals
+        // (including SIGKILL) are delivered promptly.
+        tickless.pit_tick();
+        assert_eq!(tickless.signal_passes, 1);
+        assert!(!tickless.pending_signal_check);
+        assert!(tickless.sigkill_delivered);
         assert_eq!(tickless.pit_ticks, 0);
+
+        // Repeated one-shot fires keep deferring and keep being consumed by
+        // the following PIT tick, so signals never starve.
+        for round in 2..=4 {
+            tickless.one_shot_fire();
+            assert_eq!(tickless.signal_passes, round - 1);
+            tickless.pit_tick();
+            assert_eq!(tickless.signal_passes, round);
+        }
+    }
+
+    #[test]
+    fn pending_signal_check_survives_refresh_and_wake_state_updates() {
+        let clock = FakeClock::new(1_000);
+        let mut event = FakeClockEvent::new();
+        let mut state = enabled_state();
+
+        state.request_signal_check();
+        assert!(state.signal_check_pending);
+        // Refresh and wake updates must not clear a pending check.
+        state
+            .apply(&clock, &mut event, sources(None, None, true))
+            .expect("enabled tickless plan");
+        assert!(state.signal_check_pending);
+        state.on_wake();
+        assert!(state.signal_check_pending);
+        // Taking the check clears it exactly once.
+        assert!(state.take_signal_check());
+        assert!(!state.signal_check_pending);
+        assert!(!state.take_signal_check());
     }
 }

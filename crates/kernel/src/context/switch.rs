@@ -124,8 +124,16 @@ pub fn tick(token: &mut CleanLockToken) {
     let new_ticks = ticks_cell.get() + 1;
     ticks_cell.set(new_ticks);
 
+    // A tickless one-shot fire cannot run signal delivery on its partial LAPIC
+    // frame; it records this pending check, which the next full-frame PIT tick
+    // consumes immediately instead of waiting for the three-tick cadence.
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    let deferred_signal_check = crate::context::tickless_kernel::take_pending_signal_check();
+    #[cfg(not(all(target_arch = "x86_64", feature = "time_tickless_idle")))]
+    let deferred_signal_check = false;
+
     // Preserve the legacy three-interrupt cadence; elapsed time is measured.
-    if new_ticks >= TICK_INTERVAL {
+    if new_ticks >= TICK_INTERVAL || deferred_signal_check {
         switch(ScheduleReason::Preempt, token);
         crate::context::signal::signal_handler(token);
     }

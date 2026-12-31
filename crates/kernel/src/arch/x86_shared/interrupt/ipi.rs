@@ -88,13 +88,16 @@ crate::interrupt!(switch, || {
     let _ = context::switch(context::ScheduleReason::Preempt, &mut token);
 });
 
-crate::interrupt!(pit, || {
+crate::interrupt_stack!(pit, |_stack| {
     // Ferric Oxide: the sched.ipi_pit tracepoint (`kernel.trace`): one record per
     // periodic Pit broadcast IPI this CPU receives.
     crate::trace::trace_event!(ferric_trace::kernel::SCHED_IPI_PIT);
     local_apic::eoi();
 
     // Switch after a sufficient amount of time since the last switch.
+    // Full register frame: `switch::tick`'s signal pass, including a signal
+    // check deferred by the tickless one-shot path, copies and restores the
+    // whole `InterruptStack`.
     let mut token = unsafe { CleanLockToken::new() };
     context::switch::tick(&mut token);
 });
