@@ -32,6 +32,11 @@
 //! [`SystemSbom`] merges the installed packages of a root into one
 //! document, with each package's files and the crates from its build SBOM.
 //!
+//! Serial numbers are version 8 UUIDs taken from BLAKE3. The hash inputs are
+//! canonical byte streams; their fixed-width little-endian lengths, counts
+//! and file mode and size use private `simple_endian` wire records pinned by
+//! literal-byte fixtures.
+//!
 //! [`vex`] reads CycloneDX VEX documents: statements that a vulnerability
 //! does or does not affect a fox package.
 //!
@@ -62,6 +67,7 @@
 mod build;
 mod system;
 pub mod vex;
+mod wire;
 
 use std::io::Write;
 

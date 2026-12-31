@@ -10,6 +10,10 @@ publish = false
 blake3 = { workspace = true, features = ["std"] }
 cyclonedx-bom = "0.8.1"
 fox-core = { path = "../fox-core" }
+# Little-endian identity wire records (`#[derive(Endianize)]`): the derive, endian wrappers,
+# integer and byte impls, and the no_std slice read/write codec. Never enable `io-std`:
+# features unify across the graph and only the slice codec is needed.
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "byte_impls", "io-core"] }
 thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
