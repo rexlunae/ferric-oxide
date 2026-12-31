@@ -184,13 +184,7 @@ where
     let now = clock.now();
     let plan = plan(now, sources);
     let armed = event.armed_deadline();
-    if armed_stale(
-        now,
-        armed,
-        plan.deadline,
-        sources.idle,
-        sources.event_fired,
-    ) {
+    if armed_stale(now, armed, plan.deadline, sources.idle, sources.event_fired) {
         event.disarm();
     }
     let action = program_next_deadline(clock, event, plan.deadline);
@@ -611,7 +605,12 @@ mod tests {
         let next = plan
             .deadline
             .expect("a busy plan has a preemption deadline");
-        assert_eq!(next, fired_deadline.wrapping_sub(1).wrapping_add(PREEMPT_INTERVAL_NS));
+        assert_eq!(
+            next,
+            fired_deadline
+                .wrapping_sub(1)
+                .wrapping_add(PREEMPT_INTERVAL_NS)
+        );
         assert_eq!(event.armed_deadline(), Some(next));
         assert_ne!(event.armed_deadline(), Some(fired_deadline));
         assert_eq!(event.arm_count(), arms_before + 1);
