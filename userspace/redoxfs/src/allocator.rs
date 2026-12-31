@@ -1,6 +1,6 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{fmt, mem, ops, slice};
-use endian_num::Le;
+use simple_endian::LittleEndian;
 
 use crate::{BlockAddr, BlockLevel, BlockMeta, BlockPtr, BlockTrait, Node, TreePtr, BLOCK_SIZE};
 
@@ -32,7 +32,7 @@ pub struct Allocator {
     /// - item 0: free level 0 blocks (with size [`BLOCK_SIZE`])
     /// - item 1: free level 1 blocks (with size 2*[`BLOCK_SIZE`])
     /// - item 2: free level 2 blocks (with size 4*[`BLOCK_SIZE`])
-    /// ...and so on.
+    ///   ...and so on.
     ///
     /// Each inner array contains a list of free block indices,
     levels: Vec<BTreeSet<u64>>,
@@ -46,9 +46,9 @@ impl Allocator {
     /// Count the number of free [`BLOCK_SIZE`] available to this [`Allocator`].
     pub fn free(&self) -> u64 {
         let mut free = 0;
-        for level in 0..self.levels.len() {
+        for (level, blocks) in self.levels.iter().enumerate() {
             let level_size = 1 << level;
-            free += self.levels[level].len() as u64 * level_size;
+            free += blocks.len() as u64 * level_size;
         }
         free
     }
@@ -146,14 +146,15 @@ impl Allocator {
             for &level_index in self.levels[level].iter() {
                 // - the block we just freed aligns with the next largest block, and
                 // - the second block we're looking at is the right sibling of this block
-                if index % next_size == 0 && index + level_size == level_index {
+                if index.is_multiple_of(next_size) && index + level_size == level_index {
                     // "alloc" the next highest block, repeat deallocation process.
                     self.levels[level].remove(&level_index);
                     found = true;
                     break;
                 // - the index of this block doesn't align with the next largest block, and
                 // - the block we're looking at is the left neighbor of this block
-                } else if level_index % next_size == 0 && level_index + level_size == index {
+                } else if level_index.is_multiple_of(next_size) && level_index + level_size == index
+                {
                     // "alloc" the next highest block, repeat deallocation process.
                     self.levels[level].remove(&level_index);
                     index = level_index; // index moves to left block
@@ -180,11 +181,11 @@ impl Allocator {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct AllocEntry {
     /// The index of the first block this [`AllocEntry`] refers to
-    index: Le<u64>,
+    index: LittleEndian<u64>,
 
     /// The number of blocks after (and including) `index` that are are free or used.
     /// If negative, they are used; if positive, they are free.
-    count: Le<i64>,
+    count: LittleEndian<i64>,
 }
 
 impl AllocEntry {
@@ -204,11 +205,11 @@ impl AllocEntry {
     }
 
     pub fn index(&self) -> u64 {
-        self.index.to_ne()
+        u64::from(self.index)
     }
 
     pub fn count(&self) -> i64 {
-        self.count.to_ne()
+        i64::from(self.count)
     }
 
     pub fn is_null(&self) -> bool {
@@ -347,6 +348,29 @@ fn alloc_node_size_test() {
 }
 
 #[test]
+fn alloc_entry_little_endian_fixture() {
+    let mut list = AllocList::empty(BlockLevel::default()).unwrap();
+    let entries_at = mem::size_of::<BlockPtr<AllocList>>();
+
+    list.entries[0] = AllocEntry::new(0x0102_0304_0506_0708, -2);
+    assert_eq!(
+        &list[entries_at..entries_at + 16],
+        &[
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // index, little-endian
+            0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // count, little-endian
+        ]
+    );
+
+    // Decode literal little-endian bytes through the accessors.
+    list[entries_at..entries_at + 8]
+        .copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+    list[entries_at + 8..entries_at + 16]
+        .copy_from_slice(&[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(list.entries[0].index(), 0x0807_0605_0403_0201);
+    assert_eq!(list.entries[0].count(), -2);
+}
+
+#[test]
 fn release_node_size_test() {
     assert_eq!(mem::size_of::<ReleaseList>(), crate::BLOCK_SIZE as usize);
 }
@@ -369,13 +393,13 @@ fn allocator_test() {
     }
 
     assert_eq!(alloc.levels.len(), 11);
-    for level in 0..alloc.levels.len() {
+    for (level, blocks) in alloc.levels.iter().enumerate() {
         if level == 0 {
-            assert_eq!(alloc.levels[level], [1023].into());
+            assert_eq!(blocks, &BTreeSet::from([1023u64]));
         } else if level == 10 {
-            assert_eq!(alloc.levels[level], [1024].into());
+            assert_eq!(blocks, &BTreeSet::from([1024u64]));
         } else {
-            assert_eq!(alloc.levels[level], [0u64; 0].into());
+            assert_eq!(blocks, &BTreeSet::new());
         }
     }
 
@@ -388,7 +412,7 @@ fn allocator_test() {
     assert_eq!(alloc.allocate(BlockMeta::default()), None);
 
     assert_eq!(alloc.levels.len(), 11);
-    for level in 0..alloc.levels.len() {
-        assert_eq!(alloc.levels[level], [0u64; 0].into());
+    for blocks in &alloc.levels {
+        assert_eq!(blocks, &BTreeSet::new());
     }
 }

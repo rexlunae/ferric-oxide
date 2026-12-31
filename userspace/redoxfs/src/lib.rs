@@ -71,6 +71,7 @@ mod transaction;
 mod tree;
 #[cfg(feature = "std")]
 mod unmount;
+mod wire;
 
 #[cfg(all(feature = "std", test))]
 mod tests;

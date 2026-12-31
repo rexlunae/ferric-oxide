@@ -29,6 +29,7 @@ impl DiskSparse {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path));
         Ok(DiskSparse { file, max_size })
     }

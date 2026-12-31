@@ -47,7 +47,6 @@ aes = { version = "0.8", default-features = false }
 argon2 = { version = "0.4", default-features = false, features = ["alloc"] }
 base64ct = { version = "1", default-features = false }
 bitflags = "2"
-endian-num = "0.1"
 env_logger = { version = "0.11", optional = true, default-features = false }
 getrandom = { version = "0.4", optional = true }
 humansize = { version = "2", optional = true }
@@ -58,6 +57,7 @@ parse-size = { version = "1", optional = true }
 range-tree = { version = "0.1.1", optional = true } # Ferric Oxide: 0.1.0 dropped all but the first range a removal covered
 redox_syscall = "0.9.0"
 seahash = { version = "4.1.0", default-features = false }
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "little_endian", "comparisons", "byte_impls", "io-core"] }
 smallvec = { version = "1.15.2", optional = true }
 termion = { version = "4", optional = true }
 uuid = { version = "1.4", default-features = false }

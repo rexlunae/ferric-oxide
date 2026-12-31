@@ -1,7 +1,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::{fmt, mem, ops, slice};
-use endian_num::Le;
+use simple_endian::LittleEndian;
 use syscall::error::{Error, Result, EEXIST, EIO};
 
 use crate::{
@@ -14,18 +14,20 @@ const HTREE_IDX_PADDING: usize =
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(C, packed)]
-pub struct HTreeHash(Le<u32>);
+pub struct HTreeHash(LittleEndian<u32>);
 
 impl HTreeHash {
-    // Create a MAX constant populated iwth the maximum value of Le<u32> minus 1
-    pub const MAX: HTreeHash = HTreeHash(Le(u32::MAX - 1));
+    /// The largest valid hash value, with [`HTreeHash::default`] (`u32::MAX`) reserved.
+    pub fn max_value() -> Self {
+        Self((u32::MAX - 1).into())
+    }
 
     #[cfg(not(test))]
     pub fn from_name(name: &str) -> Self {
         let hash = seahash::hash(name.as_bytes()) as u32;
         // Don't allow the default hash value to be calculated for a real hash
         if hash == u32::MAX {
-            return Self::MAX;
+            return Self::max_value();
         }
         Self(hash.into())
     }
@@ -42,7 +44,7 @@ impl HTreeHash {
 
         // Don't allow the default hash value to be calculated for a real hash
         if hash == u32::MAX {
-            return Self::MAX;
+            return Self::max_value();
         }
         Self(hash.into())
     }
@@ -224,7 +226,7 @@ pub fn add_inner_node<T>(
     for ptr in parent.ptrs.iter_mut() {
         if ptr.is_null() {
             *ptr = new_ptr;
-            parent.ptrs.sort_by(|a, b| a.htree_hash.cmp(&b.htree_hash));
+            parent.ptrs.sort_by_key(|a| a.htree_hash);
             return Ok(None);
         }
     }
@@ -235,7 +237,7 @@ pub fn add_inner_node<T>(
         all_ptrs.push(*ptr);
     }
     all_ptrs.push(new_ptr);
-    all_ptrs.sort_by(|a, b| a.htree_hash.cmp(&b.htree_hash));
+    all_ptrs.sort_by_key(|a| a.htree_hash);
     let half_idx = all_ptrs.len() / 2;
 
     // Find if there are duplicate name hashes on the boundary of where we want to split
@@ -302,7 +304,7 @@ pub fn add_dir_entry(
         ));
     }
     entries_with_name_hash.push((HTreeHash::from_name(dirent.name().unwrap()), dirent));
-    entries_with_name_hash.sort_by(|a, b| a.0.cmp(&b.0));
+    entries_with_name_hash.sort_by_key(|a| a.0);
     let half = entries_with_name_hash.len() / 2;
     let half_name_hash = entries_with_name_hash[half].0;
 
@@ -377,7 +379,21 @@ mod tests {
 
     #[test]
     fn htree_hash_max_test() {
-        assert_eq!(HTreeHash::MAX, HTreeHash((u32::MAX - 1).into()));
+        assert_eq!(HTreeHash::max_value(), HTreeHash((u32::MAX - 1).into()));
+    }
+
+    #[test]
+    fn htree_hash_little_endian_fixture() {
+        let mut node: HTreeNode<String> = HTreeNode::empty(BlockLevel::default()).unwrap();
+        node.ptrs[0].htree_hash = HTreeHash(0x0403_0201u32.into());
+        assert_eq!(&node[..4], &[0x01, 0x02, 0x03, 0x04]);
+
+        node[..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let hash = node.ptrs[0].htree_hash;
+        assert_eq!(u32::from(hash.0), 0x0403_0201);
+
+        // Ordering follows the decoded little-endian value, not the raw bytes.
+        assert!(HTreeHash(1u32.into()) < HTreeHash(0x0403_0201u32.into()));
     }
 
     #[test]
@@ -560,14 +576,14 @@ mod tests {
         expected_names.push("test_split".to_string());
         expected_names.sort();
 
-        let mut dir_list_entry_count = 0;
+        let mut dir_list_entry_count = 0i32;
         for entry in dir_list.entries() {
             dir_list_entry_count += 1;
             let name = entry.name().unwrap().to_string();
             let _ = expected_names.remove(expected_names.binary_search(&name).unwrap());
         }
 
-        let mut new_sibling_entry_count = 0;
+        let mut new_sibling_entry_count = 0i32;
         for entry in new_sibling_dir_list.entries() {
             new_sibling_entry_count += 1;
             let name = entry.name().unwrap().to_string();
@@ -576,7 +592,7 @@ mod tests {
         assert!(expected_names.is_empty());
 
         // Confirm that the split is in half
-        assert!((dir_list_entry_count as i32 - new_sibling_entry_count).abs() <= 1);
+        assert!((dir_list_entry_count - new_sibling_entry_count).abs() <= 1);
     }
 
     #[test]
@@ -633,7 +649,7 @@ mod tests {
                 break;
             }
             let idx = expected_hashes
-                .binary_search(&ptr.htree_hash.0.into())
+                .binary_search(&u32::from(ptr.htree_hash.0))
                 .unwrap();
             expected_hashes.remove(idx);
         }
@@ -655,26 +671,26 @@ mod tests {
         let new_sibling = new_sibling.expect("new_sibling should be created");
 
         // Confirm all the entries exist across both htree_nodes
-        let mut htree_node_entry_count = 0;
+        let mut htree_node_entry_count = 0i32;
         for ptr in htree_node.ptrs.iter() {
             if ptr.ptr.is_null() {
                 break;
             }
             htree_node_entry_count += 1;
             let idx = expected_hashes
-                .binary_search(&ptr.htree_hash.0.into())
+                .binary_search(&u32::from(ptr.htree_hash.0))
                 .unwrap();
             expected_hashes.remove(idx);
         }
 
-        let mut new_sibling_entry_count = 0;
+        let mut new_sibling_entry_count = 0i32;
         for ptr in new_sibling.1.ptrs.iter() {
             if ptr.ptr.is_null() {
                 break;
             }
             new_sibling_entry_count += 1;
             let idx = expected_hashes
-                .binary_search(&ptr.htree_hash.0.into())
+                .binary_search(&u32::from(ptr.htree_hash.0))
                 .unwrap();
             expected_hashes.remove(idx);
         }
@@ -686,6 +702,6 @@ mod tests {
         );
 
         // Confirm that the split is in half
-        assert!((htree_node_entry_count as i32 - new_sibling_entry_count).abs() <= 1);
+        assert!((htree_node_entry_count - new_sibling_entry_count).abs() <= 1);
     }
 }

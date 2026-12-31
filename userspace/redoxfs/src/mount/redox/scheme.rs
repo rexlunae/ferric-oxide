@@ -1444,8 +1444,9 @@ fn get_uid_gid_from_pid(cap_fd: &Fd, target_pid: usize) -> Result<(u32, u32, u32
 fn read_u32(buffer: &[u8], offset: usize) -> Result<u32> {
     let bytes = buffer
         .get(offset..offset + 4)
-        .and_then(|slice| slice.try_into().ok())
         .ok_or_else(|| Error::new(EINVAL))?;
 
-    Ok(u32::from_le_bytes(bytes))
+    crate::wire::read_le::<u32>(bytes)
+        .map(u32::from)
+        .ok_or_else(|| Error::new(EINVAL))
 }

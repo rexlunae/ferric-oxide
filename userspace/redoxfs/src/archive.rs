@@ -32,10 +32,10 @@ pub fn archive_at<D: Disk, P: AsRef<Path>>(
         } else if file_type.is_symlink() {
             Node::MODE_SYMLINK
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("Does not support parsing {:?}", file_type),
-            ));
+            return Err(io::Error::other(format!(
+                "Does not support parsing {:?}",
+                file_type
+            )));
         };
 
         let node_ptr;
@@ -93,10 +93,10 @@ pub fn archive_at<D: Disk, P: AsRef<Path>>(
                 panic!("symlink write count {} != {}", count, data.len());
             }
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("Does not support creating {:?}", file_type),
-            ));
+            return Err(io::Error::other(format!(
+                "Does not support creating {:?}",
+                file_type
+            )));
         }
     }
 

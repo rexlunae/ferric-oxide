@@ -1,5 +1,5 @@
 use core::{fmt, mem, ops, slice};
-use endian_num::Le;
+use simple_endian::LittleEndian;
 
 use crate::{BlockLevel, BlockList, BlockPtr, BlockTrait, RecordRaw, BLOCK_SIZE, RECORD_LEVEL};
 
@@ -144,39 +144,39 @@ pub struct Node {
     /// - next four bits are permissions for the node's user
     /// - next four bits are permissions for the node's group
     /// - four least significant bits are permissions for everyone else
-    pub mode: Le<u16>,
+    pub mode: LittleEndian<u16>,
 
     /// The uid that owns this file
-    pub uid: Le<u32>,
+    pub uid: LittleEndian<u32>,
 
     /// The gid that owns this file
-    pub gid: Le<u32>,
+    pub gid: LittleEndian<u32>,
 
     /// The number of hard links to this file
-    pub links: Le<u32>,
+    pub links: LittleEndian<u32>,
 
     /// The length of this file, in bytes
-    pub size: Le<u64>,
+    pub size: LittleEndian<u64>,
     /// The disk usage of this file, in blocks
-    pub blocks: Le<u64>,
+    pub blocks: LittleEndian<u64>,
 
     /// Creation time
-    pub ctime: Le<u64>,
-    pub ctime_nsec: Le<u32>,
+    pub ctime: LittleEndian<u64>,
+    pub ctime_nsec: LittleEndian<u32>,
 
     /// Modification time
-    pub mtime: Le<u64>,
-    pub mtime_nsec: Le<u32>,
+    pub mtime: LittleEndian<u64>,
+    pub mtime_nsec: LittleEndian<u32>,
 
     /// Access time
-    pub atime: Le<u64>,
-    pub atime_nsec: Le<u32>,
+    pub atime: LittleEndian<u64>,
+    pub atime_nsec: LittleEndian<u32>,
 
     /// Record level
-    pub record_level: Le<u32>,
+    pub record_level: LittleEndian<u32>,
 
     /// Flags
-    pub flags: Le<u32>,
+    pub flags: LittleEndian<u32>,
 
     /// Padding
     pub padding: [u8; BLOCK_SIZE as usize - 4042],
@@ -271,53 +271,53 @@ impl Node {
     /// - next four bits are permissions for the node's group
     /// - four least significant bits are permissions for everyone else
     pub fn mode(&self) -> u16 {
-        self.mode.to_ne()
+        u16::from(self.mode)
     }
 
     /// The uid that owns this file
     pub fn uid(&self) -> u32 {
-        self.uid.to_ne()
+        u32::from(self.uid)
     }
 
     /// The gid that owns this file
     pub fn gid(&self) -> u32 {
-        self.gid.to_ne()
+        u32::from(self.gid)
     }
 
     /// The number of links to this file
     /// (directory entries, symlinks, etc)
     pub fn links(&self) -> u32 {
-        self.links.to_ne()
+        u32::from(self.links)
     }
 
     /// The length of this file, in bytes.
     pub fn size(&self) -> u64 {
-        self.size.to_ne()
+        u64::from(self.size)
     }
 
     /// The disk usage of this file, in blocks.
     pub fn blocks(&self) -> u64 {
-        self.blocks.to_ne()
+        u64::from(self.blocks)
     }
 
     pub fn ctime(&self) -> (u64, u32) {
-        (self.ctime.to_ne(), self.ctime_nsec.to_ne())
+        (u64::from(self.ctime), u32::from(self.ctime_nsec))
     }
 
     pub fn mtime(&self) -> (u64, u32) {
-        (self.mtime.to_ne(), self.mtime_nsec.to_ne())
+        (u64::from(self.mtime), u32::from(self.mtime_nsec))
     }
 
     pub fn atime(&self) -> (u64, u32) {
-        (self.atime.to_ne(), self.atime_nsec.to_ne())
+        (u64::from(self.atime), u32::from(self.atime_nsec))
     }
 
     pub fn record_level(&self) -> BlockLevel {
-        BlockLevel(self.record_level.to_ne() as usize)
+        BlockLevel(u32::from(self.record_level) as usize)
     }
 
     pub fn flags(&self) -> NodeFlags {
-        NodeFlags::from_bits_retain(self.flags.to_ne())
+        NodeFlags::from_bits_retain(u32::from(self.flags))
     }
 
     pub fn set_mode(&mut self, mode: u16) {
@@ -500,6 +500,182 @@ impl ops::DerefMut for Node {
 #[test]
 fn node_size_test() {
     assert_eq!(mem::size_of::<Node>(), crate::BLOCK_SIZE as usize);
+}
+
+#[test]
+fn node_fields_little_endian_fixture() {
+    fn write_at(node: &mut Node, offset: usize, bytes: &[u8]) {
+        node[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    let mut node = Node::default();
+    write_at(&mut node, mem::offset_of!(Node, mode), &[0x34, 0x12]);
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, uid),
+        &[0x01, 0x02, 0x03, 0x04],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, gid),
+        &[0x05, 0x06, 0x07, 0x08],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, links),
+        &[0x09, 0x0a, 0x0b, 0x0c],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, size),
+        &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, blocks),
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, ctime),
+        &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, ctime_nsec),
+        &[0x31, 0x32, 0x33, 0x34],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, mtime),
+        &[0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, mtime_nsec),
+        &[0x51, 0x52, 0x53, 0x54],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, atime),
+        &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, atime_nsec),
+        &[0x71, 0x72, 0x73, 0x74],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, record_level),
+        &[0x05, 0x00, 0x00, 0x00],
+    );
+    write_at(
+        &mut node,
+        mem::offset_of!(Node, flags),
+        &[0x01, 0x00, 0x00, 0x00],
+    );
+
+    assert_eq!(node.mode(), 0x1234);
+    assert_eq!(node.uid(), 0x0403_0201);
+    assert_eq!(node.gid(), 0x0807_0605);
+    assert_eq!(node.links(), 0x0c0b_0a09);
+    assert_eq!(node.size(), 0x0807_0605_0403_0201);
+    assert_eq!(node.blocks(), 0x1817_1615_1413_1211);
+    assert_eq!(node.ctime(), (0x2827_2625_2423_2221, 0x3433_3231));
+    assert_eq!(node.mtime(), (0x4847_4645_4443_4241, 0x5453_5251));
+    assert_eq!(node.atime(), (0x6867_6665_6463_6261, 0x7473_7271));
+    assert_eq!(node.record_level().0, 5);
+    assert_eq!(node.flags().bits(), 1);
+
+    // Encode through the fields and check the same little-endian bytes.
+    let encoded = Node {
+        mode: 0x1234u16.into(),
+        uid: 0x0403_0201u32.into(),
+        gid: 0x0807_0605u32.into(),
+        links: 0x0c0b_0a09u32.into(),
+        size: 0x0807_0605_0403_0201u64.into(),
+        blocks: 0x1817_1615_1413_1211u64.into(),
+        ctime: 0x2827_2625_2423_2221u64.into(),
+        ctime_nsec: 0x3433_3231u32.into(),
+        mtime: 0x4847_4645_4443_4241u64.into(),
+        mtime_nsec: 0x5453_5251u32.into(),
+        atime: 0x6867_6665_6463_6261u64.into(),
+        atime_nsec: 0x7473_7271u32.into(),
+        record_level: 0x0000_0005u32.into(),
+        flags: 0x0000_0001u32.into(),
+        ..Default::default()
+    };
+
+    let mut expected = Node::default();
+    write_at(&mut expected, mem::offset_of!(Node, mode), &[0x34, 0x12]);
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, uid),
+        &[0x01, 0x02, 0x03, 0x04],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, gid),
+        &[0x05, 0x06, 0x07, 0x08],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, links),
+        &[0x09, 0x0a, 0x0b, 0x0c],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, size),
+        &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, blocks),
+        &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, ctime),
+        &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, ctime_nsec),
+        &[0x31, 0x32, 0x33, 0x34],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, mtime),
+        &[0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, mtime_nsec),
+        &[0x51, 0x52, 0x53, 0x54],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, atime),
+        &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, atime_nsec),
+        &[0x71, 0x72, 0x73, 0x74],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, record_level),
+        &[0x05, 0x00, 0x00, 0x00],
+    );
+    write_at(
+        &mut expected,
+        mem::offset_of!(Node, flags),
+        &[0x01, 0x00, 0x00, 0x00],
+    );
+    let fields_len = mem::offset_of!(Node, flags) + mem::size_of::<u32>();
+    assert_eq!(&encoded[..fields_len], &expected[..fields_len]);
 }
 
 #[test]

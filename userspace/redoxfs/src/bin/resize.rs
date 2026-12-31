@@ -112,10 +112,10 @@ fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), Strin
         for index in start..end {
             if shrink {
                 //TODO: replace assert with error?
-                let addr = BlockAddr::new(index as u64, BlockMeta::default());
+                let addr = BlockAddr::new(index, BlockMeta::default());
                 assert_eq!(allocator.allocate_exact(addr), Some(addr));
             } else {
-                let addr = BlockAddr::new(index as u64, BlockMeta::default());
+                let addr = BlockAddr::new(index, BlockMeta::default());
                 allocator.deallocate(addr);
             }
         }
