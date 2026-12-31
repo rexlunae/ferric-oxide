@@ -1,0 +1,6 @@
+[verification]
+guidance = [
+    "bash scripts/ferric-ci/pre-push-check.sh",
+    "bash scripts/ferric-ci/pre-push-check.sh --full  # also runs cargo test --locked --workspace",
+    "cargo fmt --all --check",
+]

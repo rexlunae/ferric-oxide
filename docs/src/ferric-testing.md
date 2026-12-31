@@ -57,6 +57,16 @@ and `ferric-exfat`'s fixture tests on exFAT images
 exfatprogs (`EXFAT_FIXTURES`), and lints and documents fatd both ways for the
 host and for `x86_64-unknown-redox`.
 
+### Local pre-push gate
+
+`scripts/ferric-ci/pre-push-check.sh` runs the fast host gate locally:
+`cargo fmt --all --check`, strict Clippy and Rustdoc for the Ferric
+tools/libraries packages in `host-tools.yml`, and their `cargo test --locked`
+runs. It stops at the first failure and prints a per-step PASS/FAIL summary.
+Use it before pushing host-workspace changes. `--full` adds
+`cargo test --locked --workspace`; use that when the change touches shared
+crates or the workspace as a whole. Neither mode builds an image or boots QEMU.
+
 The exFAT regressions reject oversized and odd-length up-case streams before
 reading their payload, and check generated wire layouts against literal byte
 fixtures. CI also checks `ferric-fat-types` on the host and bare metal and verifies
