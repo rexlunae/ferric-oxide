@@ -205,7 +205,10 @@ Minimum Arm architecture version for userspace code.
 
   armv8.0-a  generic; runs on every 64-bit Arm core.
   armv8.2-a  + LSE atomics, FP16, RAS. Cortex-A55/A75, Neoverse N1, Apple M1.
-  armv9-a    + SVE2. Cortex-A510/A710, Neoverse N2/V2."""
+  armv9-a    Cortex-A510/A710, Neoverse N2/V2, without SVE codegen. The kernel
+             does not yet enable or save SVE state, and Apple Silicon has no
+             SVE, so armv9-a images currently run without SVE codegen. Any
+             future SVE use requires SVE-capable hardware."""
 choices = [
   { value = "armv8.0-a", title = "ARMv8.0-A (generic)" },
   { value = "armv8.2-a", title = "ARMv8.2-A" },
@@ -218,7 +221,7 @@ make_append = { FERRIC_TARGET_RUSTFLAGS = "-C target-feature=+v8.2a", FERRIC_TAR
 
 [[option.effect]]
 when = "target.arch == 'aarch64' && value == 'armv9-a'"
-make_append = { FERRIC_TARGET_RUSTFLAGS = "-C target-feature=+v9a", FERRIC_TARGET_CPPFLAGS = "-march=armv9-a" }
+make_append = { FERRIC_TARGET_RUSTFLAGS = "-C target-feature=+v9a,-sve,-sve2", FERRIC_TARGET_CPPFLAGS = "-march=armv9-a+nosve" }
 
 [[option]]
 id = "cpu.x86_64_v3"
