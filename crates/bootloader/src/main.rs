@@ -3,6 +3,27 @@
 
 extern crate alloc;
 
+// Host test builds have no UEFI console; route console macros to the host's std.
+#[cfg(all(
+    any(test, doc),
+    not(any(target_os = "uefi", target_os = "none", target_arch = "riscv64"))
+))]
+extern crate std;
+#[cfg(all(
+    any(test, doc),
+    not(any(target_os = "uefi", target_os = "none", target_arch = "riscv64"))
+))]
+macro_rules! print {
+    ($($arg:tt)*) => { ::std::print!($($arg)*) };
+}
+#[cfg(all(
+    any(test, doc),
+    not(any(target_os = "uefi", target_os = "none", target_arch = "riscv64"))
+))]
+macro_rules! println {
+    ($($arg:tt)*) => { ::std::println!($($arg)*) };
+}
+
 #[cfg(any(target_arch = "riscv64", target_os = "uefi"))]
 #[macro_use]
 extern crate uefi_std as std;

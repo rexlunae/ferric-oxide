@@ -52,7 +52,6 @@ ferric-boot-time = { path = "../boot-time" }
 x86 = "0.52.0"
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]
-byteorder = { version = "1", default-features = false }
 ferric-devicetree = { path = "../devicetree" }
 
 [features]
