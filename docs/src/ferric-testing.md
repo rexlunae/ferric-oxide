@@ -765,11 +765,13 @@ remapping requires QEMU 10 or later; the workflow uses a newer-QEMU container
 for that variant. `OVMF_FIRMWARE` selects a firmware file instead of searching
 the usual paths. `BOOT_DRIVE_OPTS` appends extra QEMU `-drive` options to the
 NVMe disk; unset adds nothing. The image workflow's boot job sets it to
-`aio=io_uring` for the NVMe queue-policy A/B boots: QEMU's emulated NVMe with
-the default `aio=threads` runs commands one at a time, so the same-boot A/B
-measured interrupt overhead rather than queue overlap (#272), while io_uring
-lets the drive complete commands concurrently and makes the A/B measure queue
-parallelism.
+`aio=io_uring` for every matrix boot (each runs the NVMe queue-policy A/B):
+QEMU's emulated NVMe with the default `aio=threads` runs commands one at a
+time, so the same-boot A/B measured interrupt overhead rather than queue
+overlap (#272), while io_uring lets the drive complete commands concurrently
+and makes the A/B measure queue parallelism. The AMD-Vi container runs with
+`--security-opt seccomp=unconfined` because Docker's default seccomp profile
+denies the io_uring syscalls.
 
 The third argument is the QEMU `-cpu` model. The image workflow's boot matrix
 also runs `host,-x2apic` (the last line above, KVM only): with x2APIC hidden
