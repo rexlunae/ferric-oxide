@@ -63,6 +63,21 @@ A running entity stays running and out of the queue. Reweighting to the same
 weight is a no-op, and an unknown or removed id returns a typed
 `RunQueueError::UnknownEntity`.
 
+The allocation-free `completion` module models the scheme request completion
+and cancellation ownership protocol for issue
+[#182](https://github.com/rexlunae/ferric-oxide/issues/182). `SchemeRequest`
+tracks `Pending`, `Dispatched`, `CancelRequested`, `Completed`, `Cancelled` and
+`Released` with typed `CompletionError` transitions. The kernel keeps resource
+ownership (`owns_resources`) while a handler is blocked; cancellation before
+dispatch settles immediately, while cancellation after dispatch waits for the
+handler to observe `cancel_requested` and acknowledge it before release is
+allowed. Completion and cancellation races produce exactly one outcome, the
+first accepted transition wins, duplicate or contradictory transitions return
+typed errors, and `release` succeeds exactly once after a terminal outcome.
+`outcome` stays readable after release for a wake/resume path. The handle is
+deliberately not `Clone` or `Copy`, so one value carries the release right. The
+module is host-tested and not yet wired into the kernel's scheme paths.
+
 The kernel still owns runnable selection, affinity, locks, direct handoffs and
 architecture switching. Its wake-up lists remain lock-protected per-CPU state,
 and the kernel performs IPI delivery and run-queue admission; `wakeup` holds the
@@ -98,10 +113,17 @@ still drains on the target's next schedule while idle or blocked, forwarded
 contexts enqueue before one IPI per distinct target, and missing/current/offline
 targets fall back locally. These tests use the same routing, forwarding and drain
 functions as the kernel, but do not execute its locks, IPI handlers, run queues or
-timer path. The competing-task model selects independently of the kernel: it does
-not validate `select_next_context`, queue-key maintenance, direct physical
-handoffs or native fairness. Kernel priority writes still need wiring to the
-reweight event under
+timer path. The `completion` tests cover kernel ownership across a blocked
+handler, cancellation before dispatch, cancellation after dispatch with handler
+observation and acknowledgement, handler-side cancellation, the completion vs.
+cancellation race with a single winner and single release, typed errors for
+every duplicate or contradictory transition (including double complete and
+double release), wake/resume outcome observation before and after release, and
+an acceptance test for #182's exactly-once completion and late-reply cleanup.
+They exercise the shared state machine, not the kernel's own scheme path. The
+competing-task model selects independently of the kernel: it does not validate
+`select_next_context`, queue-key maintenance, direct physical handoffs or native
+fairness. Kernel priority writes still need wiring to the reweight event under
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187).
 
 The example compares the old runnable-owner arithmetic with the new accounting

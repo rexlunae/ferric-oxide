@@ -15,9 +15,11 @@ placement policy is implemented beyond what [Scheduling](./scheduling.md) and
 [Timers and timekeeping](./ferric-architecture.md#timers-and-timekeeping)
 describe. The periodic PIT still schedules the kernel; `kernel.time.one_shot`
 provides continuous clocks and per-CPU one-shot hardware but nothing schedules
-from it, `crates/exec-core` is host-tested without a kernel binding, and the
+from it, `crates/exec-core` is host-tested without a kernel binding, the
 `crates/sched-core` topology snapshot is prepared in PR [#475] without kernel
-discovery or placement wiring. This page claims no runtime, hardware or
+discovery or placement wiring, and its `completion` module host-tests the
+scheme request completion and cancellation ownership state machine without a
+kernel scheme binding. This page claims no runtime, hardware or
 benchmark result; the proposed latency profiles below are finalized after the
 baseline characterization of [#179]/[#185], before candidate tuning.
 
@@ -938,6 +940,47 @@ The async runtime's full ownership contract, including the ring worker's
 existing `Job` fields (files, weak address space, caller credentials) and the
 planned nonblocking scheme-completion representation ([#182]), is in [Request-
 scoped ownership](./ferric-async.md#request-scoped-ownership).
+
+### Scheme completion and cancellation ownership
+
+The first host-testable [#182] slice is `ferric_sched_core::completion`:
+`SchemeRequest` is an allocation-free, `no_std`, safe-Rust state machine for
+one scheme request shared between the kernel owner and a scheme handler. Its
+states are `Pending` (created, not dispatched), `Dispatched` (handed to a
+handler, which may run or block), `CancelRequested` (cancellation requested
+after dispatch, awaiting handler acknowledgement), `Completed`, `Cancelled` and
+`Released`.
+
+- **Kernel ownership while the handler is blocked.** `owns_resources()` is true
+  in every state except `Released`. While the request is `Pending`,
+  `Dispatched` or `CancelRequested`, `release()` returns
+  `CompletionError::Outstanding`: the handler may still reference caller
+  mappings, buffers or descriptors, and dropping a waiting future does not free
+  them.
+- **Cancellation before dispatch settles immediately.** A `Pending` request
+  has no handler, so `cancel()` moves it to `Cancelled`. After dispatch,
+  `cancel()` moves to `CancelRequested`; the handler observes
+  `cancel_requested()` and then calls `acknowledge_cancel()` (or
+  `handler_cancel()` when it aborts). Only then is `Cancelled` committed and
+  release allowed.
+- **One winner for completion/cancellation races.** Serialized transitions
+  commit `Completed` or `Cancelled` exactly once; after that, contradictory or
+  duplicate actions return typed `CompletionError` values (`AlreadyCompleted`,
+  `AlreadyCancelled`, `CancelPending`, `AlreadyReleased`, and so on). A late
+  reply cannot replace the winning outcome.
+- **Release exactly once; outcome stays observable.** `release()` succeeds once
+  from `Completed` or `Cancelled`, moves to `Released`, and rejects later
+  attempts with `AlreadyReleased`; every mutation after release is likewise
+  rejected. `outcome()` remains readable after release so a wake/resume path
+  observes the terminal outcome without touching released resources. The handle
+  is deliberately not `Clone` or `Copy`, so one value carries the release
+  right.
+
+Host tests cover every transition, both race orders, duplicate actions and an
+acceptance test mirroring #182's exactly-once completion and late-reply
+cleanup. Wiring this state machine into `UserInner::call_inner`, response
+dispatch, future waiters, cancellation messages and teardown remains follow-up
+[#182] work; no kernel scheme path behaviour changes yet.
 
 ## Real-time class: partitioned EDF with CBS reservations
 
