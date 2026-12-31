@@ -567,6 +567,15 @@ which you can do by invoking the `autotools_recursive_regenerate` helper functio
 This is to make sure the build system uses our `libtool` fork. In other cases, more
 recipe-specific modification may be required.
 
+Regenerate in the build script from a copy of the source when the recipe's
+`configure.ac` uses m4 macros supplied by a build `dev-dependencies` recipe
+(for example `XTRANS_CONNECTION_FLAGS` from `xtrans.m4`). The `[source]`
+script runs before the build sysroot with those dev dependencies exists, so
+it cannot find their macros unless the build host happens to provide them.
+Copying into the build directory makes `${COOKBOOK_SYSROOT}` available, and
+`-I"${COOKBOOK_SYSROOT}/share/aclocal"` lets `autoreconf` find the sysroot
+macros.
+
 #### Example
 
 ```diff
@@ -582,16 +591,18 @@ cookbook_configure
 
 ```diff
 # <...snip...>
-[source]
-+script = """
-+autotools_recursive_regenerate
-+"""
 
 [build]
+dev-dependencies = [
+    "xtrans",
+]
 template = "custom"
 script = """
 +DYNAMIC_INIT
-+cookbook_configure
++cp -r "${COOKBOOK_SOURCE}"/. ./
++autotools_recursive_regenerate -I"${COOKBOOK_SYSROOT}/share/aclocal"
++COOKBOOK_CONFIGURE="./configure"
+cookbook_configure
 """
 ```
 
@@ -679,15 +690,25 @@ cookbook_configure
 """
 ```
 
-Sometimes the application tarball or repository is lacking the `configure` script or it needs to be recreated for dynamic linking, so you will need to generate this script.
-
-- Add the following code below the `[source]` section
+Sometimes the application tarball or repository is lacking the `configure` script or it needs to be recreated for dynamic linking, so you will need to generate this script. Prefer generating it in the build script from a copy of the source, where the build sysroot and its dev-dependency macros are available:
 
 ```toml
+[build]
+template = "custom"
 script = """
+DYNAMIC_INIT
+cp -r "${COOKBOOK_SOURCE}"/. ./
 autotools_recursive_regenerate
+COOKBOOK_CONFIGURE="./configure"
+cookbook_configure
 """
 ```
+
+If `configure.ac` needs m4 macros from a build dependency, pass the sysroot's
+`aclocal` directory to `autotools_recursive_regenerate` as shown under
+[Dynamically Linked Applications](#dynamically-linked-applications). Running
+regeneration in a `[source]` script is only safe when the source already
+contains every macro it needs, because the build sysroot does not exist yet.
 
 ### CMake script
 
