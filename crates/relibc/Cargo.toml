@@ -73,6 +73,7 @@ plain = "0.2"
 redox-path = "0.4.0"
 redox_protocols = { package = "libredox", version = "0.1.25", default-features = false, features = ["protocol"] }
 redox_syscall = "0.9.4"
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 
 [build-dependencies]
 cc = "1"
@@ -106,6 +107,7 @@ chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 libm = "0.2"
 log = "0.4"
 spin = "0.9.8"
+simple_endian.workspace = true
 argon2 = "0.5.3"
 redox-rings = { git = "https://github.com/rexlunae/redox-rings.git", rev = "8a83b108b58e05270c7ec00ddb77c194467f5920", default-features = false, features = ["sync"] } # Ferric mirror of redox-os/redox-rings
 redox-buffer-pool = { git = "https://github.com/rexlunae/redox-buffer-pool.git", default-features = false, features = ["redox", "spinning"]} # Ferric mirror of redox-os/redox-buffer-pool

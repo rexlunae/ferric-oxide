@@ -5,7 +5,7 @@
 //! derives the mmap floor from ELF image spans, leaving other free holes usable
 //! even when arguments and environment are placed above the randomized stack.
 
-use core::{cell::SyncUnsafeCell, cmp, fmt::Debug, ops::Range};
+use core::{cell::SyncUnsafeCell, cmp, fmt::Debug, mem::size_of, ops::Range};
 
 use crate::{
     DYNAMIC_PROC_INFO, RtTcb, StaticProcInfo,
@@ -19,6 +19,7 @@ use redox_protocols::protocol::{O_CLOEXEC, ProcCall, ThreadCall};
 use alloc::{boxed::Box, vec};
 
 use goblin::elf::header::ET_DYN;
+use simple_endian::{FromSlice, LittleEndian};
 //TODO: allow use of either 32-bit or 64-bit programs
 #[cfg(target_pointer_width = "32")]
 use goblin::elf32::{
@@ -1021,16 +1022,30 @@ impl FileBufReader {
             return Ok(None);
         }
 
-        if self.cap - self.pos < 8 {
+        if self.cap - self.pos < LENGTH_WORD_BYTES {
             unreachable!();
         }
 
-        let num = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        let num = decode_length_word(&self.buf[self.pos..self.pos + LENGTH_WORD_BYTES])
+            .expect("an eight-byte length word always decodes");
 
-        self.pos += 8;
+        self.pos += LENGTH_WORD_BYTES;
 
         Ok(Some(num))
     }
+}
+
+/// The width in bytes of a little-endian `u64` length word.
+const LENGTH_WORD_BYTES: usize = size_of::<u64>();
+
+/// Decodes one little-endian `u64` length word from the start of `bytes`.
+fn decode_length_word(bytes: &[u8]) -> Option<u64> {
+    let bytes = bytes.get(..LENGTH_WORD_BYTES)?;
+    Some(
+        LittleEndian::<u64>::read_from_slice(bytes)
+            .ok()?
+            .to_native(),
+    )
 }
 #[repr(transparent)]
 pub struct FdGuard<const UPPER: bool = false> {
@@ -1534,3 +1549,22 @@ pub(crate) static STATIC_PROC_INFO: SyncUnsafeCell<StaticProcInfo> =
         pid: 0,
         proc_fd: None,
     });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_word_has_literal_little_endian_bytes() {
+        let fixture = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        assert_eq!(decode_length_word(&fixture), Some(0x0102_0304_0506_0708));
+        assert_eq!(decode_length_word(&fixture[..LENGTH_WORD_BYTES - 1]), None);
+        assert_eq!(
+            LittleEndian::<u64>::from(0x0102_0304_0506_0708)
+                .to_bits()
+                .to_ne_bytes(),
+            fixture
+        );
+        assert_eq!(size_of::<LittleEndian<u64>>(), LENGTH_WORD_BYTES);
+    }
+}

@@ -19,6 +19,13 @@ use core::{
     ptr::{self},
 };
 
+use simple_endian::BigEndian;
+
+/// Encodes a wide character in the big-endian byte order `chars_from_bytes` expects.
+fn big_endian_wint_bytes(wc: wint_t) -> [u8; size_of::<wint_t>()] {
+    BigEndian::<wint_t>::from(wc).to_bits().to_ne_bytes()
+}
+
 pub struct BufferReader<'a, T: Kind> {
     buf: NulStr<'a, T>,
 }
@@ -106,7 +113,7 @@ impl<'a, T: Kind> FileReader<'a, T> {
     }
 
     fn get_char_from_wint(wc: wint_t) -> Result<T::Char, i32> {
-        if let Some(wc_char) = T::chars_from_bytes(&wc.to_be_bytes())
+        if let Some(wc_char) = T::chars_from_bytes(&big_endian_wint_bytes(wc))
             && wc_char.len() == 1
         {
             Ok(wc_char[0])
@@ -176,5 +183,21 @@ impl<'a> From<WStr<'a>> for Reader<'a, Wide> {
 impl<'a> From<CStr<'a>> for Reader<'a, Thin> {
     fn from(buff: CStr<'a>) -> Self {
         Self::BUFFER(buff.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wint_big_endian_bytes_match_literal_fixture() {
+        let fixture = [0x11, 0x22, 0x33, 0x44];
+        assert_eq!(big_endian_wint_bytes(0x1122_3344), fixture);
+        assert_eq!(
+            BigEndian::<wint_t>::from_bits(wint_t::from_ne_bytes(fixture)).to_native(),
+            0x1122_3344
+        );
+        assert_eq!(size_of::<BigEndian<wint_t>>(), size_of::<wint_t>());
     }
 }
