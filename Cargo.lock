@@ -1563,6 +1563,7 @@ version = "0.1.0"
 name = "ferric-svm"
 version = "0.1.0"
 dependencies = [
+ "simple_endian",
  "thiserror 2.0.17",
 ]
 
