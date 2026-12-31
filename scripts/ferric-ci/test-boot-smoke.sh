@@ -206,3 +206,38 @@ grep -q -- '-device ich9-intel-hda,id=hda0' "$FAKE_QEMU_ARGS" \
     && grep -q -- '-device ich9-intel-hda,id=hda1' "$FAKE_QEMU_ARGS" \
     || { echo "runner did not add both HDA controllers" >&2; exit 1; }
 echo "PASS: two HDA controllers"
+
+# The NVMe drive options hook: unset leaves the drive line exactly as before,
+# and BOOT_DRIVE_OPTS appends options to the NVMe disk's -drive argument (the
+# image workflow sets aio=io_uring so the emulated drive overlaps commands).
+check_drive() {
+    local name="$1" expected="$2"
+    shift 2
+    : > "$FAKE_QEMU_ARGS"
+    printf '%s\n' $'FERRIC_TEST_PASS xstate\nFERRIC_SMOKE_OK' > "$FAKE_QEMU_LOG"
+    local status=0
+    env "$@" bash "$runner" "$work/image" "$work/serial" host \
+        > "$work/output" 2>&1 || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "$name: runner failed with $status" >&2
+        tail -c 12000 "$work/output" | tail -n 60 >&2
+        exit 1
+    fi
+    local drive
+    drive="$(python3 - "$FAKE_QEMU_ARGS" <<'PY'
+import sys
+line = open(sys.argv[1]).read().splitlines()[-1]
+args = line.split()
+drive = args[args.index("-drive") + 1]
+print(drive)
+PY
+)"
+    if ! [[ "$drive" =~ ^file=.+,format=raw,if=none,id=drv0${expected}$ ]]; then
+        echo "$name: unexpected -drive argument: $drive" >&2
+        exit 1
+    fi
+    echo "PASS: $name"
+}
+check_drive drive-opts-default '' -u BOOT_DRIVE_OPTS
+check_drive drive-opts-empty '' BOOT_DRIVE_OPTS=
+check_drive drive-opts-hook ',aio=io_uring' BOOT_DRIVE_OPTS=aio=io_uring

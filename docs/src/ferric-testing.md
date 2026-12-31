@@ -763,7 +763,13 @@ otherwise TCG with `max`. `BOOT_TIMEOUT` changes the default 300-second limit.
 `BOOT_IOMMU=vtd` requests interrupt remapping and a split irqchip. AMD DMA
 remapping requires QEMU 10 or later; the workflow uses a newer-QEMU container
 for that variant. `OVMF_FIRMWARE` selects a firmware file instead of searching
-the usual paths.
+the usual paths. `BOOT_DRIVE_OPTS` appends extra QEMU `-drive` options to the
+NVMe disk; unset adds nothing. The image workflow's boot job sets it to
+`aio=io_uring` for the NVMe queue-policy A/B boots: QEMU's emulated NVMe with
+the default `aio=threads` runs commands one at a time, so the same-boot A/B
+measured interrupt overhead rather than queue overlap (#272), while io_uring
+lets the drive complete commands concurrently and makes the A/B measure queue
+parallelism.
 
 The third argument is the QEMU `-cpu` model. The image workflow's boot matrix
 also runs `host,-x2apic` (the last line above, KVM only): with x2APIC hidden
@@ -945,7 +951,9 @@ a line. A large UTF-8/ANSI console fixture has a ten-second host deadline: the
 final loader-failure check scans records once, avoiding Bash glob removal over
 the entire log, which took minutes on a repeated-launch console. NUL padding
 and carriage returns are removed before matching. The fixtures also require timeout NMI context rows (and only
-those) on stderr and both HDA controllers in QEMU's arguments. A Unix monitor
+those) on stderr, both HDA controllers in QEMU's arguments, and the NVMe
+`-drive` argument to stay unchanged when `BOOT_DRIVE_OPTS` is unset (or empty)
+and to gain `aio=io_uring` when it is set. A Unix monitor
 socket fixture supplies CPL 3 registers and a user frame; it checks the emitted
 return address and that unaligned, out-of-range and halted-CPU frame pointers are
 not read.
