@@ -4,7 +4,7 @@ use syscall::MmioPtr;
 
 use crate::{
     devices::{serial::SerialKind, uart_16550, uart_meson, uart_pl011},
-    dtb::{diag_uart_params, diag_uart_range},
+    dtb::{be_cells, diag_uart_params, diag_uart_range},
     memory::{RmmA, RmmArch},
 };
 
@@ -23,18 +23,17 @@ fn stdout_baud(dtb: &Fdt) -> Option<u32> {
     params.get(..digits)?.parse().ok()
 }
 
-fn named_clock_rate(dtb: &Fdt, node: ferric_devicetree::Node<'_>, name: &str) -> Option<u32> {
+pub(super) fn named_clock_rate(
+    dtb: &Fdt,
+    node: ferric_devicetree::Node<'_>,
+    name: &str,
+) -> Option<u32> {
     // Initial Meson support only handles clocks whose provider exposes a
     // fixed rate directly through clock-frequency. It does not evaluate
     // outputs from programmable clock controllers.
     let names = node.property("clock-names")?.iter_str();
     let clocks = node.property("clocks")?;
-    let mut cells = clocks
-        .value
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|cell| u32::from_be_bytes(*cell));
+    let mut cells = be_cells(clocks.value);
 
     for clock_name in names {
         let provider = dtb.find_phandle(cells.next()?)?;
