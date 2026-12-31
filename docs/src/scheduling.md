@@ -105,6 +105,40 @@ With [kernel tracing](./ferric-tracing.md) enabled, the `sched.switch`,
 lifecycle event and futex wait and wake, and `ferric-trace` can turn a capture
 into a Perfetto timeline.
 
+## Clock and one-shot deadline core
+
+The portable half of Phase S timekeeping lives in `crates/sched-core/src/clock.rs`
+and is host-tested without hardware. `ClockSource` exposes a continuous
+monotonic `now()` in nanoseconds, and `ClockEvent` is the per-CPU absolute
+one-shot timer with `arm_absolute(deadline)`, `disarm()` and
+`armed_deadline()`. Neither trait depends on the kernel or a timer backend.
+
+`deadline_action(now, next_deadline)` computes the timer action from the
+scheduler's earliest pending deadline:
+
+- no pending deadline disarms the event;
+- a future deadline arms at that exact absolute value;
+- a deadline equal to or before `now` fires immediately instead of programming
+  a stale timer.
+
+Comparisons use the wrapping signed distance `deadline - now`, so deadlines up
+to `i64::MAX` nanoseconds ahead remain exact across the `u64` counter boundary,
+while a deadline in the far half-range is conservatively treated as due rather
+than armed as a far-future or wrapped timer; no arithmetic panics.
+`earliest_deadline` orders several pending deadlines the same way, and
+`program_next_deadline` applies the action while skipping redundant writes and
+disarming on immediate fire. `clock::test_support` provides allocation-free
+`FakeClock` and `FakeClockEvent` doubles.
+
+The kernel will consume this through the shared deadline service: read its
+continuous monotonic clock, take the earliest deadline from the ordered timer
+service, and program each CPU's one-shot event with this arithmetic after
+initialization. The crate does not implement the hardware clock-source or
+clock-event backends, the shared deadline registry, or the scheduler rearm
+protocol; those remain [#186](https://github.com/rexlunae/ferric-oxide/issues/186)
+and [#187](https://github.com/rexlunae/ferric-oxide/issues/187) work. Until they
+are wired, the kernel keeps the periodic PIT fallback described above.
+
 ## Planned: tickless, asynchronous and real-time scheduling
 
 Issue [#177](https://github.com/rexlunae/ferric-oxide/issues/177) proposes the
