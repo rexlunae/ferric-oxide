@@ -29,16 +29,14 @@
 //!   [`TicklessState::apply`] does nothing until the scheduler loop calls
 //!   [`TicklessState::enable`]. Boot ticks therefore leave the selftest
 //!   deadline armed and its fired flag untouched.
-//! - A tickless preemption fire **never delivers signals itself**. The local
-//!   APIC timer vector is installed with `interrupt!`, whose partial frame
-//!   saves the scratch registers and the `iret` frame but not the preserved
-//!   registers that Linux signal delivery copies into the `rt_sigframe` and
-//!   restores on `rt_sigreturn`. A one-shot fire therefore records a pending
-//!   signal check on this CPU ([`TicklessState::request_signal_check`]);
-//!   `switch::tick` consumes it on the next full-frame PIT tick
-//!   (`interrupt_stack!`) and runs `signal_handler` there, so pending signals
-//!   (including `SIGKILL`) are delivered promptly without corrupting saved
-//!   registers.
+//! - A tickless preemption fire delivers signals on the preempted context's
+//!   own full interrupt frame. The local APIC timer vector is installed with
+//!   `interrupt_stack!`, so its frame holds the complete `InterruptStack` that
+//!   Linux signal delivery copies into the `rt_sigframe` and restores on
+//!   `rt_sigreturn`. `context::switch` returns to the outgoing context only
+//!   when it is selected again, so the signal pass after the switch belongs to
+//!   that context and runs before it can return to user space; a later PIT
+//!   tick on another context cannot consume it.
 
 #![forbid(unsafe_code)]
 
@@ -166,7 +164,6 @@ pub(crate) struct TicklessState {
     tick_suppressed: bool,
     active: bool,
     enabled: bool,
-    signal_check_pending: bool,
 }
 
 impl TicklessState {
@@ -176,7 +173,6 @@ impl TicklessState {
             tick_suppressed: false,
             active: false,
             enabled: false,
-            signal_check_pending: false,
         }
     }
 
@@ -226,22 +222,6 @@ impl TicklessState {
     /// Whether the scheduler has started arming the one-shot timer.
     pub(crate) const fn is_active(&self) -> bool {
         self.active
-    }
-
-    /// Records that this CPU owes a pending signal check on the next full-frame
-    /// scheduler tick.
-    ///
-    /// The tickless one-shot handler runs on the partial `interrupt!` LAPIC
-    /// frame, which does not save the preserved registers Linux signal
-    /// delivery reads and restores, so it defers `signal_handler` instead of
-    /// running it there.
-    pub(crate) fn request_signal_check(&mut self) {
-        self.signal_check_pending = true;
-    }
-
-    /// Takes the pending signal check, clearing it for the next tick.
-    pub(crate) fn take_signal_check(&mut self) -> bool {
-        core::mem::replace(&mut self.signal_check_pending, false)
     }
 
     /// Records that this CPU left its idle context for a busy one: cached idle
@@ -620,122 +600,133 @@ mod tests {
     /// in `context/switch.rs`.
     const PIT_TICKS: usize = 3;
 
-    /// One CPU's scheduling cadence across the periodic PIT tick path
-    /// (`switch::tick`) and the tickless one-shot fire path (`on_timer_fire`).
-    ///
-    /// The real LAPIC interrupt frame cannot be exercised on the host: it is
-    /// produced by the kernel's x86-64 assembly entry stub (`interrupt!` versus
-    /// `interrupt_stack!`). This model encodes the decision each path makes:
-    /// a tickless one-shot fire only records a pending check, and the next
-    /// full-frame PIT tick consumes it and runs the signal pass.
-    struct SignalCadenceModel {
-        pit_ticks: usize,
-        signal_passes: usize,
-        pending_signal_check: bool,
-        sigkill_pending: bool,
-        sigkill_delivered: bool,
-    }
-
-    impl SignalCadenceModel {
-        fn new() -> Self {
-            Self {
-                pit_ticks: 0,
-                signal_passes: 0,
-                pending_signal_check: false,
-                sigkill_pending: false,
-                sigkill_delivered: false,
-            }
-        }
-
-        /// Mirrors `switch::tick`: every third PIT tick switches and runs
-        /// `signal_handler`, and `schedule` resets the PIT tick count. A
-        /// pending check from a tickless fire is consumed on the very next
-        /// full-frame PIT tick instead, so a pending `SIGKILL` is not delayed.
-        fn pit_tick(&mut self) {
-            self.pit_ticks += 1;
-            let deferred = core::mem::replace(&mut self.pending_signal_check, false);
-            if deferred || self.pit_ticks >= PIT_TICKS {
-                self.pit_ticks = 0;
-                self.deliver_signal_pass();
-            }
-        }
-
-        /// Mirrors `on_timer_fire` on the partial LAPIC frame: the switch
-        /// resets the PIT count, but signal delivery is deferred, never run on
-        /// that frame.
-        fn one_shot_fire(&mut self) {
-            self.pit_ticks = 0;
-            self.pending_signal_check = true;
-        }
-
-        fn deliver_signal_pass(&mut self) {
-            self.signal_passes += 1;
-            if self.sigkill_pending {
-                self.sigkill_pending = false;
-                self.sigkill_delivered = true;
-            }
-        }
-    }
-
     #[test]
     fn periodic_pit_signal_cadence_is_unchanged() {
-        let mut periodic = SignalCadenceModel::new();
+        let mut pit_ticks = 0;
+        let mut signal_passes = 0;
         for _ in 0..2 * PIT_TICKS {
-            periodic.pit_tick();
+            pit_ticks += 1;
+            if pit_ticks >= PIT_TICKS {
+                pit_ticks = 0;
+                signal_passes += 1;
+            }
         }
-        assert_eq!(periodic.signal_passes, 2);
+        assert_eq!(signal_passes, 2);
+    }
+
+    /// One CPU's tickless one-shot preemption and the resume of the preempted
+    /// context.
+    ///
+    /// The real LAPIC interrupt frame is produced by the x86-64 assembly entry
+    /// stub, so the host models the decisions around it. `one_shot_preempt`
+    /// mirrors `on_timer_fire` -> `preempt_with_signals`: `context::switch`
+    /// saves the outgoing context's kernel stack and switches to the other
+    /// context, returning into the outgoing context only when that context is
+    /// selected again. The full-frame `interrupt_stack!` handler means the
+    /// `signal_handler` call after the switch runs on that context's own
+    /// resume path, before it can return to user space.
+    struct PreemptResumeModel {
+        current: usize,
+        switched_out_in_one_shot: [bool; 2],
+        fatal_pending: [bool; 2],
+        fatal_delivered: [bool; 2],
+        returned_to_user_before_signal_pass: [bool; 2],
+        resume_signal_passes: [usize; 2],
+        signal_passes: usize,
+    }
+
+    impl PreemptResumeModel {
+        const VICTIM: usize = 0;
+        const OTHER: usize = 1;
+
+        fn new() -> Self {
+            let mut model = Self {
+                current: Self::VICTIM,
+                switched_out_in_one_shot: [false; 2],
+                fatal_pending: [false; 2],
+                fatal_delivered: [false; 2],
+                returned_to_user_before_signal_pass: [false; 2],
+                resume_signal_passes: [0; 2],
+                signal_passes: 0,
+            };
+            model.fatal_pending[Self::VICTIM] = true;
+            model
+        }
+
+        /// A tickless one-shot fire preempts the current context. The switch
+        /// selects the other context; the outgoing context has not yet run the
+        /// statement after `context::switch`.
+        fn one_shot_preempt(&mut self) {
+            let outgoing = self.current;
+            self.switched_out_in_one_shot[outgoing] = true;
+            self.current = if outgoing == Self::VICTIM {
+                Self::OTHER
+            } else {
+                Self::VICTIM
+            };
+        }
+
+        /// A PIT tick runs the signal pass for the context current on this CPU
+        /// (`switch::tick` calls `signal_handler` after its switch). It must
+        /// never consume a switched-out context's pending check.
+        fn pit_tick(&mut self) {
+            let ctx = self.current;
+            assert!(!self.switched_out_in_one_shot[ctx]);
+            self.signal_pass(ctx);
+        }
+
+        /// The scheduler selects `ctx` again: its saved kernel stack resumes
+        /// inside `context::switch`, returns to the handler, and the handler
+        /// finishes before `ctx` returns to user space.
+        fn resume(&mut self, ctx: usize) {
+            self.current = ctx;
+            if self.switched_out_in_one_shot[ctx] {
+                self.switched_out_in_one_shot[ctx] = false;
+                self.resume_signal_passes[ctx] += 1;
+                self.signal_pass(ctx);
+            }
+            if self.fatal_pending[ctx] {
+                self.returned_to_user_before_signal_pass[ctx] = true;
+            }
+        }
+
+        fn signal_pass(&mut self, ctx: usize) {
+            self.signal_passes += 1;
+            if self.fatal_pending[ctx] {
+                self.fatal_pending[ctx] = false;
+                self.fatal_delivered[ctx] = true;
+            }
+        }
     }
 
     #[test]
-    fn tickless_fire_defers_signal_check_to_a_full_frame() {
-        let mut tickless = SignalCadenceModel::new();
-        assert!(!tickless.sigkill_delivered);
+    fn one_shot_preemption_delivers_pending_signal_on_its_own_resume_path() {
+        let mut model = PreemptResumeModel::new();
 
-        // A tickless one-shot fire never runs the signal pass on the partial
-        // LAPIC frame: it records a pending check only.
-        tickless.sigkill_pending = true;
-        tickless.one_shot_fire();
-        assert_eq!(tickless.signal_passes, 0);
-        assert!(tickless.pending_signal_check);
-        assert!(!tickless.sigkill_delivered);
+        // The victim has SIGKILL pending when the tickless one-shot preempts
+        // it and switches to the other context.
+        model.one_shot_preempt();
+        assert_eq!(model.current, PreemptResumeModel::OTHER);
+        assert!(model.switched_out_in_one_shot[PreemptResumeModel::VICTIM]);
+        assert!(!model.fatal_delivered[PreemptResumeModel::VICTIM]);
 
-        // The next full-frame PIT tick consumes the check immediately rather
-        // than waiting for the three-tick cadence, so pending signals
-        // (including SIGKILL) are delivered promptly.
-        tickless.pit_tick();
-        assert_eq!(tickless.signal_passes, 1);
-        assert!(!tickless.pending_signal_check);
-        assert!(tickless.sigkill_delivered);
-        assert_eq!(tickless.pit_ticks, 0);
-
-        // Repeated one-shot fires keep deferring and keep being consumed by
-        // the following PIT tick, so signals never starve.
-        for round in 2..=4 {
-            tickless.one_shot_fire();
-            assert_eq!(tickless.signal_passes, round - 1);
-            tickless.pit_tick();
-            assert_eq!(tickless.signal_passes, round);
+        // PIT ticks on the other context cannot consume or deliver the
+        // victim's pending signal.
+        for _ in 0..PIT_TICKS {
+            model.pit_tick();
         }
-    }
+        assert!(model.switched_out_in_one_shot[PreemptResumeModel::VICTIM]);
+        assert!(!model.fatal_delivered[PreemptResumeModel::VICTIM]);
+        assert!(!model.returned_to_user_before_signal_pass[PreemptResumeModel::VICTIM]);
+        assert_eq!(model.signal_passes, PIT_TICKS);
 
-    #[test]
-    fn pending_signal_check_survives_refresh_and_wake_state_updates() {
-        let clock = FakeClock::new(1_000);
-        let mut event = FakeClockEvent::new();
-        let mut state = enabled_state();
-
-        state.request_signal_check();
-        assert!(state.signal_check_pending);
-        // Refresh and wake updates must not clear a pending check.
-        state
-            .apply(&clock, &mut event, sources(None, None, true))
-            .expect("enabled tickless plan");
-        assert!(state.signal_check_pending);
-        state.on_wake();
-        assert!(state.signal_check_pending);
-        // Taking the check clears it exactly once.
-        assert!(state.take_signal_check());
-        assert!(!state.signal_check_pending);
-        assert!(!state.take_signal_check());
+        // Resuming the victim returns into its saved `context::switch`, and the
+        // signal pass runs before it can return to user space.
+        model.resume(PreemptResumeModel::VICTIM);
+        assert_eq!(model.resume_signal_passes[PreemptResumeModel::VICTIM], 1);
+        assert_eq!(model.signal_passes, PIT_TICKS + 1);
+        assert!(model.fatal_delivered[PreemptResumeModel::VICTIM]);
+        assert!(!model.fatal_pending[PreemptResumeModel::VICTIM]);
+        assert!(!model.returned_to_user_before_signal_pass[PreemptResumeModel::VICTIM]);
     }
 }

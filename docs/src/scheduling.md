@@ -215,10 +215,11 @@ monotonic clock as a `ClockSource`, the per-CPU local APIC one-shot timer as a
 with no deadline disarms its one-shot timer and suppresses its periodic
 scheduler tick; a wake clears the suppression and re-arms the one-shot. A due
 deadline is served synchronously, and a tickless timer interrupt delivers
-timeouts, reconsiders scheduling and re-arms. Its local APIC interrupt frame
-saves only the scratch registers, so it never runs Linux signal delivery itself:
-it records a pending signal check, and the next full-frame PIT tick consumes it
-and runs the signal pass promptly.
+timeouts, reconsiders scheduling, runs the signal pass and re-arms. Its local
+APIC timer handler uses the full `interrupt_stack!` frame, so Linux signal
+delivery copies and restores the complete `InterruptStack`; the signal pass
+runs when the preempted context resumes on its own frame, before it returns to
+user space.
 
 The periodic PIT path remains the default and the fallback when the option is
 off. This slice does not yet silence the PIT interrupt or its broadcast, remove

@@ -182,8 +182,9 @@ fn leave_idle(update: impl FnOnce(&mut TicklessState)) {
 ///
 /// The boot selftest consumes its own fired flag, so a fire before the
 /// scheduler enables tickless operation is left to it. Otherwise a due fire
-/// delivers time-scheme timeouts, reconsiders scheduling, records a pending
-/// signal check (see [`preempt_with_signals`]) and re-arms.
+/// delivers time-scheme timeouts, reconsiders scheduling and re-arms; the
+/// preemption's signal pass runs when the preempted context resumes (see
+/// [`preempt_with_signals`]).
 pub(crate) fn on_timer_fire() {
     if !enabled() || !active() || !arch::timer::take_fired() {
         return;
@@ -203,40 +204,20 @@ pub(crate) fn on_timer_fire() {
     }
 }
 
-/// Preempts and records that a signal check is owed on the next full-frame
-/// tick.
+/// Preempts and runs the signal pass on the outgoing context's resume path.
 ///
-/// The LAPIC timer vector is installed with `interrupt!`, whose partial frame
-/// saves the scratch registers and the `iret` frame but not the preserved
-/// registers Linux signal delivery copies into the `rt_sigframe` and restores
-/// on `rt_sigreturn`. This path must therefore never run `signal_handler`
-/// here. `schedule` resets the PIT tick counter on every switch, so the
-/// pending check makes the very next full-frame PIT tick (`switch::tick`) run
-/// the signal pass instead of waiting for the three-tick cadence, keeping
-/// signals (including `SIGKILL`) prompt without starving them.
+/// The LAPIC timer vector is installed with `interrupt_stack!`, so its frame
+/// holds the complete `InterruptStack` that Linux signal delivery copies into
+/// the `rt_sigframe` and restores on `rt_sigreturn`. `context::switch` saves
+/// the outgoing context's kernel stack and returns there only when that
+/// context is selected again, so the `signal_handler` call after it belongs to
+/// the preempted context and runs before that context can return to user
+/// space. `schedule` resets the PIT tick counter on every switch, so this pass
+/// keeps pending signals (including `SIGKILL`) prompt without relying on a
+/// later PIT tick on some other context.
 fn preempt_with_signals(token: &mut CleanLockToken) {
     let _ = context::switch(ScheduleReason::Preempt, token);
-    request_signal_check();
-}
-
-/// Records that this CPU owes a pending signal check on the next full-frame
-/// scheduler tick.
-pub(crate) fn request_signal_check() {
-    let percpu = PercpuBlock::current();
-    let mut state = percpu.one_shot.tickless.get();
-    state.request_signal_check();
-    update_state(percpu, state);
-}
-
-/// Consumes a pending signal check recorded by the tickless one-shot path.
-pub(crate) fn take_pending_signal_check() -> bool {
-    let percpu = PercpuBlock::current();
-    let mut state = percpu.one_shot.tickless.get();
-    let pending = state.take_signal_check();
-    if pending {
-        update_state(percpu, state);
-    }
-    pending
+    crate::context::signal::signal_handler(token);
 }
 
 /// Re-arms after a periodic fallback tick on a busy CPU.

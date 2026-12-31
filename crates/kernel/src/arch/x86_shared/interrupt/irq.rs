@@ -311,9 +311,11 @@ crate::interrupt!(ata2, || {
     }
 });
 
-crate::interrupt!(lapic_timer, || {
+crate::interrupt_stack!(lapic_timer, |_stack| {
     // The one-shot scheduler timer (kernel.time.one_shot): the handler marks
-    // the armed deadline fired; the periodic path kept the log before.
+    // the armed deadline fired; the periodic path kept the log before. It uses
+    // the full `interrupt_stack!` frame so the tickless preemption path can
+    // run the signal pass on the context's own complete `InterruptStack`.
     #[cfg(feature = "time_one_shot")]
     {
         crate::arch::timer::handle_fire();
