@@ -1616,6 +1616,7 @@ dependencies = [
 name = "ferric-vm"
 version = "0.1.0"
 dependencies = [
+ "simple_endian",
  "thiserror 2.0.17",
 ]
 

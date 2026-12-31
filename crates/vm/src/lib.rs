@@ -54,3 +54,5 @@ pub mod cpuid;
 pub mod msi;
 pub mod regs;
 pub mod run;
+
+mod wire;

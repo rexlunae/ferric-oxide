@@ -6,4 +6,6 @@ license = "MIT"
 description = "The kernel.vm scheme ABI shared by the Ferric Oxide hypervisor and its user-space VMM: calls, register and CPUID records, MSI decoding and the run page"
 
 [dependencies]
+# Little-endian wire layouts (`#[derive(Endianize)]` and the `no_std` `FromSlice` slice codec):
+simple_endian = { version = "0.4.11", default-features = false, features = ["derive", "integer_impls", "byte_impls", "io-core"] }
 thiserror.workspace = true
