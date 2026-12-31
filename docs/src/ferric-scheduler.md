@@ -1073,7 +1073,10 @@ A reservation carries:
   but preserves the remaining q and d. A block recorded after measured
   execution exhausted the budget (the reservation is already throttled) is
   still accepted and clears pending work, so replenishment does not make the
-  blocked reservation runnable until an explicit wake. Blocked time does not
+  blocked reservation runnable until an explicit wake. An early I/O wake
+  before d on such an exhausted cycle marks the reservation `Throttled` with
+  pending work, so it is ineligible and `dispatch` reports `Throttled` until
+  replenishment at d restores Q. Blocked time does not
   manufacture budget and returning from IPC does not replenish it. Only
   replenishment at d restores Q; becoming inactive at replenishment lets the
   next release start a new cycle, so repeated block/wake I/O cannot amplify

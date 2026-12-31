@@ -523,8 +523,10 @@ impl Reservation {
     /// and `d = now + D`. If the reservation is already active with backlog,
     /// or is running or throttled, the wake joins the current cycle without
     /// resetting budget or moving `d` earlier. A blocked reservation joins its
-    /// preserved cycle; if its deadline passed while blocked, replenishment
-    /// made it inactive first, so this starts a new cycle.
+    /// preserved cycle; if its budget was already exhausted, an early wake
+    /// before `d` becomes `Throttled` with pending work until replenishment
+    /// rather than `Active`. If its deadline passed while blocked,
+    /// replenishment made it inactive first, so this starts a new cycle.
     pub fn wake(&mut self, now: u128) {
         self.service_deadlines(now, true);
         match self.state {
@@ -551,6 +553,12 @@ impl Reservation {
                 if !self.pending {
                     self.pending = true;
                     self.eligible_since = Some(now);
+                }
+                // A wake before replenishment cannot make an exhausted cycle
+                // eligible; keep reporting it as throttled until `d`.
+                if self.remaining == 0 {
+                    self.state = ReservationState::Throttled;
+                    self.eligible_since = None;
                 }
             }
             ReservationState::Running | ReservationState::Throttled => {
@@ -1239,6 +1247,38 @@ mod tests {
         assert_eq!(reservation.remaining(), Duration::from_nanos(3));
         assert_eq!(reservation.deadline(), Some(31));
         assert!(reservation.is_eligible());
+    }
+
+    #[test]
+    fn early_wake_after_exhausted_block_is_throttled_until_replenishment() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.account(3, Duration::from_nanos(3)).unwrap();
+        reservation.block(3).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+
+        // The I/O completes before replenishment; the reservation has pending
+        // work but no budget, so it must report Throttled, not Active.
+        reservation.wake(5);
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), Some(10));
+        assert!(!reservation.is_eligible());
+        assert_eq!(
+            reservation.dispatch(5),
+            Err(ReservationError::NotEligible(ReservationState::Throttled))
+        );
+
+        // Replenishment at the deadline restores budget and eligibility.
+        reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(20));
+        assert!(reservation.is_eligible());
+        reservation.dispatch(10).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Running);
     }
 
     #[test]
