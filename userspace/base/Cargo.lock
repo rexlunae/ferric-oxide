@@ -2796,6 +2796,7 @@ dependencies = [
  "plain",
  "redox_event",
  "redox_syscall 0.9.4",
+ "simple_endian",
  "thiserror 2.0.20",
  "xhcid",
 ]

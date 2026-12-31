@@ -16,6 +16,7 @@ driver-block = { path = "../driver-block" }
 daemon = { path = "../../../daemon" }
 redox_event.workspace = true
 redox_syscall = { workspace = true, features = ["std"] }
+simple_endian = { workspace = true, features = ["derive", "integer_impls", "both_endian", "byte_impls", "io-core"] }
 thiserror.workspace = true
 xhcid = { path = "../../usb/xhcid" }
 
