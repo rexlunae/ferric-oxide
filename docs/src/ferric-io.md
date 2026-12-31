@@ -134,14 +134,17 @@ it logs an event.
 On x86, PCI INTx lines use the legacy line assigned by firmware, or line 9 when
 the device leaves it at `0xFF`; `pcid` passes that number to drivers, which open
 `/scheme/irq/N` through the PIC or I/O APIC. Other architectures have no
-implicit line numbering. `pcid` routes INTx only through the device tree's
-`interrupt-map`, read from `/scheme/kernel.dtb`. This applies even when the PCIe
-ECAM base comes from an ACPI MCFG table, so an aarch64 ACPI boot uses the device
-tree mapping when firmware still provides one. If no mapping exists, `pcid` logs
-an error and leaves the function without a legacy interrupt line instead of
-assigning an unrelated number. MSI and MSI-X are not implemented on non-x86, so
-NVMe, xHCI and HDA controllers need that device-tree INTx route; with
-`QEMU_MACHINE=virt,acpi=off` the device-tree path is used directly.
+implicit line numbering. When the bootloader hands the kernel a device tree,
+`pcid` routes INTx through the `interrupt-map` of the `pci-host-ecam-generic`
+node in `/scheme/kernel.dtb`. On an ACPI-only aarch64 boot the bootloader
+provides only an ACPI descriptor (preferring a device tree when one exists), so
+`/scheme/kernel.dtb` is empty, `pcid` has no interrupt map, and devices get no
+legacy INTx route. ACPI `_PRT` routing is not implemented and is tracked in
+issue #283. If a mapping is missing, `pcid` refuses to invent a line number and
+leaves the function without a legacy interrupt line. MSI and MSI-X are not
+implemented on non-x86, so NVMe, xHCI and HDA controllers need the device-tree
+INTx route; with `QEMU_MACHINE=virt,acpi=off` the device-tree path is used
+directly.
 
 ## Per-CPU interrupt delivery
 

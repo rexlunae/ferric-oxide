@@ -208,11 +208,23 @@ impl Mcfg {
                 match Mcfg::parse(&*bytes) {
                     Some((_mcfg, allocs)) => {
                         log::debug!("MCFG ALLOCS {:?}", allocs.0);
-                        // Ferric Oxide: even when ECAM comes from ACPI, a DT that firmware
-                        // still provides carries the INTx interrupt-map (aarch64).
+                        // Ferric Oxide: read the aarch64 INTx interrupt-map from the device
+                        // tree the bootloader supplied, even when ECAM comes from ACPI MCFG.
+                        // An ACPI-only boot supplies no DTB (issue #283).
                         let (interrupt_map, interrupt_map_mask) = match dt_interrupt_routing() {
-                            Ok(routing) => routing,
+                            Ok(routing) => {
+                                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                                if routing.0.is_empty() {
+                                    // Issue #283: ACPI _PRT routing is not implemented, so an
+                                    // ACPI-only aarch64 boot cannot route PCI INTx.
+                                    log::warn!(
+                                        "pcid: device-tree PCI interrupt map is empty; INTx routing is unavailable on ACPI-only boots (issue #283)"
+                                    );
+                                }
+                                routing
+                            }
                             Err(err) => {
+                                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                                 if err.kind() == io::ErrorKind::NotFound {
                                     log::debug!(
                                         "pcid: no device-tree PCI interrupt routing: {err}"
@@ -222,6 +234,12 @@ impl Mcfg {
                                         "pcid: could not read PCI interrupt routing from the device tree: {err}"
                                     );
                                 }
+                                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                                log::warn!(
+                                    "pcid: no device-tree PCI interrupt map ({err}); INTx routing is unavailable on ACPI-only boots (issue #283)"
+                                );
+                                // Issue #283: ACPI-only boots have no DT interrupt map and ACPI
+                                // _PRT routing is not implemented.
                                 (Vec::new(), [u32::MAX, u32::MAX, u32::MAX, u32::MAX])
                             }
                         };
@@ -299,10 +317,16 @@ impl Pcie {
                         acpi_error,
                         fdt_error
                     );
+                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                    log::warn!(
+                        "pcid: no device-tree PCI interrupt map; INTx routing is unavailable on ACPI-only boots (issue #283)"
+                    );
                     Self {
                         lock: Mutex::new(()),
                         allocs: Vec::new(),
                         fallback: Pci::new(),
+                        // Issue #283: without a device tree or ACPI _PRT parsing there is no
+                        // PCI INTx routing (for example on an ACPI-only aarch64 boot).
                         interrupt_map: Vec::new(),
                         interrupt_map_mask: [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
                     }
