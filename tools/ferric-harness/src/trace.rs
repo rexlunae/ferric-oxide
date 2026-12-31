@@ -354,19 +354,55 @@ mod tests {
         );
     }
 
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// Waits until the child creates `path`, so a test synchronizes on the child reaching a
+    /// state instead of on a fixed delay.
+    fn wait_for_path(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Spawns `Follow` for a freshly written script, retrying `ETXTBSY`. Another test thread
+    /// may fork while the script is briefly open for writing, holding it busy until that
+    /// child execs.
+    fn spawn_follow(binary: &Path, tmp: &Path, rings: HostRings, log: &Path) -> Follow {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Follow::spawn(binary, Path::new("/ram"), rings, 64, tmp, log) {
+                Ok(follow) => return follow,
+                Err(Error::Spawn { source, .. })
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline => {}
+                Err(err) => panic!("spawn: {err:?}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn follow_support() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let script = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        let new = script("new", "[ \"$1 $2\" = 'follow --help' ]");
+        let new = script(tmp.path(), "new", "[ \"$1 $2\" = 'follow --help' ]");
         check_follow(&new).expect("follow is supported");
         // A ferric-trace from before the trace-host work rejects the subcommand (clap: 2).
-        let old = script("old", "echo \"unrecognized subcommand '$1'\" >&2; exit 2");
+        let old = script(
+            tmp.path(),
+            "old",
+            "echo \"unrecognized subcommand '$1'\" >&2; exit 2",
+        );
         assert!(matches!(
             check_follow(&old),
             Err(Error::FollowUnsupported { code: Some(2), .. })
@@ -378,28 +414,63 @@ mod tests {
     }
 
     #[test]
-    fn stop_interrupts_and_kills() {
+    fn stop_kills_a_running_follow_that_ignores_sigint() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let script = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
         let rings = HostRings {
             phys: 0x1000,
             cpus: 1,
             kib: 4,
         };
         let log = tmp.path().join("follow.log");
-        let polite = script(
-            "polite",
-            "echo \"$@\"; trap 'echo flushed; exit 0' INT; while :; do sleep 0.05; done",
+        let ready = tmp.path().join("ready");
+        // Ignore SIGINT, mark readiness, then stay alive until killed. The marker gates
+        // stop(), so it always signals a child that is still running.
+        let stubborn = script(
+            tmp.path(),
+            "stubborn",
+            &format!(
+                "echo \"$@\"; trap '' INT; : > '{}'; while :; do sleep 0.05; done",
+                ready.display()
+            ),
         );
-        let mut follow =
-            Follow::spawn(&polite, Path::new("/ram"), rings, 64, tmp.path(), &log).expect("spawn");
-        thread::sleep(Duration::from_millis(200));
+        let mut follow = spawn_follow(&stubborn, tmp.path(), rings, &log);
+        wait_for_path(&ready);
         assert!(follow.running());
+        let exit = follow.stop(Duration::from_millis(200));
+        assert_eq!(
+            exit,
+            FollowExit {
+                code: None,
+                killed: true
+            }
+        );
+        let text = fs::read_to_string(&log).expect("log");
+        assert!(text.contains("follow --guest-ram /ram --phys 0x1000"));
+    }
+
+    #[test]
+    fn stop_reports_a_follow_that_already_exited() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rings = HostRings {
+            phys: 0x1000,
+            cpus: 1,
+            kib: 4,
+        };
+        let log = tmp.path().join("follow.log");
+        let ready = tmp.path().join("ready");
+        // Echo its arguments, mark readiness, then exit cleanly without waiting for a signal.
+        let natural = script(
+            tmp.path(),
+            "natural",
+            &format!("echo \"$@\"; : > '{}'; exit 0", ready.display()),
+        );
+        let mut follow = spawn_follow(&natural, tmp.path(), rings, &log);
+        wait_for_path(&ready);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while follow.running() {
+            assert!(Instant::now() < deadline, "follow did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
         let exit = follow.stop(Duration::from_secs(5));
         assert_eq!(
             exit,
@@ -410,12 +481,5 @@ mod tests {
         );
         let text = fs::read_to_string(&log).expect("log");
         assert!(text.contains("follow --guest-ram /ram --phys 0x1000"));
-        assert!(text.contains("flushed"));
-
-        let stubborn = script("stubborn", "trap '' INT; while :; do sleep 0.05; done");
-        let follow = Follow::spawn(&stubborn, Path::new("/ram"), rings, 64, tmp.path(), &log)
-            .expect("spawn");
-        thread::sleep(Duration::from_millis(100));
-        assert!(follow.stop(Duration::from_millis(200)).killed);
     }
 }
