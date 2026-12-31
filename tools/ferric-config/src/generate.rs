@@ -997,6 +997,63 @@ mod tests {
         assert!(!mk.contains("x86_kvm_pv"), "{mk}");
     }
 
+    #[test]
+    fn armv9_a_flags_disable_sve() {
+        let s = real_schema();
+        let user = BTreeMap::from([
+            ("target.arch".to_owned(), Value::Str("aarch64".into())),
+            ("cpu.aarch64_level".to_owned(), Value::Str("armv9-a".into())),
+        ]);
+        let r = resolve(&s, &user);
+        let plan = plan(&s, &r, &root(), Path::new("build/ferric")).unwrap();
+        let mk = file(&plan, "config.mk");
+        let line = |key: &str| {
+            mk.lines()
+                .find(|line| line.contains(key))
+                .unwrap_or_else(|| panic!("missing {key} in {mk}"))
+        };
+
+        // +v9a implies SVE/SVE2 in LLVM, so the explicit disables must come after it.
+        let rustflags = line("FERRIC_TARGET_RUSTFLAGS");
+        let mut sve = false;
+        let mut sve2 = false;
+        for token in rustflags.split(|c: char| c.is_whitespace() || c == ',') {
+            match token.strip_prefix('+') {
+                Some("v9a") => {
+                    sve = true;
+                    sve2 = true;
+                }
+                Some("sve") => sve = true,
+                Some("sve2") => sve2 = true,
+                Some(_) => {}
+                None => match token.strip_prefix('-') {
+                    Some("sve") => sve = false,
+                    Some("sve2") => sve2 = false,
+                    _ => {}
+                },
+            }
+        }
+        assert!(!sve && !sve2, "SVE left enabled: {rustflags}");
+
+        let cppflags = line("FERRIC_TARGET_CPPFLAGS");
+        assert!(
+            cppflags.contains("armv8.2-a") || cppflags.contains("armv9-a+nosve"),
+            "C flags leave SVE enabled: {cppflags}"
+        );
+
+        let option = s
+            .options
+            .iter()
+            .find(|o| o.id == "cpu.aarch64_level")
+            .unwrap();
+        let help = option.help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("kernel does not yet enable or save SVE state"),
+            "{}",
+            option.help
+        );
+    }
+
     fn trace_user(enable: &[&str], disable: &[&str], trace: bool) -> BTreeMap<String, Value> {
         let list = |items: &[&str]| Value::List(items.iter().map(|s| (*s).to_owned()).collect());
         [

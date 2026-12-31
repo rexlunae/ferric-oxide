@@ -248,6 +248,14 @@ other architecture is the active build target. Existing `cpu.x86_64_level` and
 `cpu.aarch64_level` settings retain their baseline meaning. Normal build/run
 commands use the selected architecture's baseline.
 
+The `armv9-a` ARM64 baseline currently compiles userspace with SVE and SVE2
+disabled (`-C target-feature=+v9a,-sve,-sve2` and `-march=armv9-a+nosve`). The
+kernel does not yet enable or save SVE state, and Apple Silicon has no SVE, so
+emitting SVE code would trap on SVE-less processors and fault on every Arm
+kernel until `CPACR_EL1.ZEN` and the Z/P/FFR state are managed. An `armv9-a`
+image therefore runs without SVE codegen; any future SVE use requires
+SVE-capable hardware and kernel support.
+
 Variant selections are `cpu.x86_64_v3`, `cpu.x86_64_v4`, `cpu.aarch64_v8_0`,
 `cpu.aarch64_v8_2` and `cpu.aarch64_v9`. Defaults select v3 and ARMv8.0-A;
 raising a minimum makes lower variants inactive and defaults its matching
