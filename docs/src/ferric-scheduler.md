@@ -493,6 +493,389 @@ invariants the scheduler relies on are:
   panics. Exactly-once results are stored until reaped; a detached task's slot
   is released on completion or cancellation.
 
+## Kernel preemption and interrupt latency bounds (S4)
+
+**Status: audit and implementation plan for [#188]; no kernel code is changed
+here.** The kernel still runs with maskable interrupts disabled outside user
+mode and a few boot/idle sites, and the timer handlers still dispatch with
+interrupts disabled. The proposed limits in [#188] (25 µs longest
+interrupt/preemption-off section and 100 µs release/IRQ-to-dispatch for an
+admitted 1 ms workload) remain targets to finalize from the baseline
+characterization of [#179]/[#185], not measured or proven bounds. The open
+tickless-idle slice in [#488] supplies earliest-deadline selection and
+one-shot rearming; it does not make kernel contexts preemptible. This section
+fixes terminology, lists the current nonpreemptible paths, defines the
+contract later PRs must meet, and bounds the follow-up work.
+
+### Current execution model
+
+- **System calls clear IF for the whole kernel path.** `syscall::init` writes
+  `IA32_FMASK` with `FLAGS_IF` set
+  (`crates/kernel/src/arch/x86_64/interrupt/syscall.rs:92-93`, `:110-118`), so
+  `SYSCALL` enters `__inner_syscall_instruction` with interrupts disabled
+  (`:125-173`). The entry stub saves the user frame and, with KPTI, switches
+  CR3 (`:183-190`); it dispatches the syscall, traces entry/exit, delivers
+  pending Linux signals and returns through `enter_usermode` (`:155-172`,
+  `:209-295`), restoring user RFLAGS (and therefore IF) with `SYSRETQ` or the
+  `IRETQ` fallback (`:253-294`). A maskable interrupt cannot run anywhere
+  inside a system call.
+- **Interrupt and exception handlers also run with IF cleared.** Every IDT
+  entry is an interrupt gate (`crates/kernel/src/trace/mod.rs:32-36`); the
+  `interrupt_stack!`, `interrupt!` and `interrupt_error!` macros enter, call
+  the Rust handler and return with `iretq` without enabling interrupts
+  (`crates/kernel/src/arch/x86_64/interrupt/handler.rs:557-611`, `:616-657`,
+  `:660-714`). `iretq` restores the interrupted context's RFLAGS, so a handler
+  that interrupted user mode returns with IF set, while every handler that
+  interrupted kernel code returns with IF still clear.
+- **Explicit interrupt enables are few.** `arch::interrupt` has `disable`,
+  `enable_and_nop` and `enable_and_halt`
+  (`crates/kernel/src/arch/x86_shared/interrupt/mod.rs:10-36`). They bracket
+  the idle loop's switch/halt (`crates/kernel/src/startup/mod.rs:279-315`),
+  the one-shot boot selftests (`crates/kernel/src/arch/x86_shared/timer.rs:482-495`)
+  and the profiling helper (`crates/kernel/src/profiling.rs:419`). `kmain` and
+  `kmain_ap` run with interrupts off (`crates/kernel/src/startup/mod.rs:157-234`,
+  `:238-277`); an AP waiting for the BSP serves TLB shootdowns by polling
+  because it cannot take an IPI (`:242-247`).
+- **Preemption guards are vestigial.** `Context::preempt_locks` and its
+  comment state the assumption that interrupts are disabled everywhere except
+  `kmain`, and call the field unnecessary
+  (`crates/kernel/src/context/context.rs:220-226`); `is_preemptable` only
+  checks that counter (`:533-535`). The only guard is `PreemptGuardL1`
+  (`crates/kernel/src/context/mod.rs:385-406`), used at one scheme
+  cancellation site (`crates/kernel/src/scheme/user.rs:390`), and the
+  `is_preemptable` check in `schedule` is commented out
+  (`crates/kernel/src/context/switch.rs:319-324`).
+- **Scheduling happens only from an explicit call or a user-mode
+  interrupt.** `switch::tick` counts three periodic PIT interrupts and calls
+  `switch(Preempt)` (`crates/kernel/src/context/switch.rs:48`, `:116-127`);
+  `schedule` and `switch_to` (`:298-564`, `:1471-1622`) select a context, take
+  the per-CPU run-queue `SpinMutex` (`:1664`, with lock sites at `:336-338`,
+  `:351-355`, `:374-379`, `:390-499`, `:641-720`, `:782-1052`, `:1075-1140`,
+  `:1345`) and two context write locks plus an address-space read guard, then
+  call the architecture switch
+  (`crates/kernel/src/context/arch/x86_64.rs:529-587`). `switch_finish_hook`
+  releases the retained `switch_result` guards after the stack switch
+  (`crates/kernel/src/context/switch.rs:136-149`, `:1573-1579`, `:1619-1622`).
+  The PIT, switch IPI and wake-up IPI handlers call `switch` directly
+  (`crates/kernel/src/arch/x86_shared/interrupt/irq.rs:173-195`,
+  `crates/kernel/src/arch/x86_shared/interrupt/ipi.rs:9-96`). A timer can
+  therefore preempt a user context, but not kernel code in the middle of a
+  syscall or exception.
+- **Locks spin, never block, and rely on IF being clear.** `sync::Mutex` and
+  `sync::RwLock` wrap `spin::Mutex` and `spin::RwLock`
+  (`crates/kernel/src/sync/ordered.rs:194-197`, `:344-345`). Their lock loops
+  spin and only call `PercpuBlock::maybe_handle_tlb_shootdown` between tries
+  (`:246-275`, `:400-419`, `:437-460`, `:583-593`, `:214-231`;
+  `crates/kernel/src/sync/spin_wait.rs:1-42`). They enforce a compile-time
+  `L1`–`L6` order (`crates/kernel/src/sync/ordered.rs:6-15`, `:76-130`) but have no
+  priority inheritance or ceiling, no timeout, and no notion of whether local
+  interrupts may be enabled while held. Other spin locks bypass the levels
+  (for example `KernelMapper`'s raw owner/count lock at
+  `crates/kernel/src/memory/kernel_mapper.rs:37-71`, the heap `spin::Mutex` at
+  `crates/kernel/src/allocator/linked_list.rs:13-15`, and the frame free lists
+  at `crates/kernel/src/memory/mod.rs:766-777`, `:150-170`, `:243-260`).
+- **Per-CPU state is unguarded by construction.** `ContextSwitchPercpu` holds
+  `RefCell`/`Cell` fields (`current_ctxt`, `sched_ctxt`, `idle_ctxt`,
+  `local_wakeup_list`, temporary vectors) and a `SpinMutex` run queue
+  (`crates/kernel/src/context/switch.rs:1637-1672`); `switch_arch_hook`
+  borrows `current_addrsp` reflectively while switching tables
+  (`crates/kernel/src/percpu.rs:315-380`). These are safe only while no
+  interrupt or second context on the same CPU can re-enter them.
+
+### Nonpreemptible and lock-holding path inventory
+
+Bound classes used below:
+
+- **Short** — expected bounded by a small constant, still requires measurement.
+- **Input-sized** — work scales with a request, page count, context count or
+  number of registered handles/timeouts; needs an explicit cap/checkpoint.
+- **Spin/blocking** — can wait on another CPU indefinitely or can block/switch
+  while holding state, so it cannot be a documented bound as written.
+- **Critical** — scheduler/context/address-space critical section or IRQ
+  handler that must be restructured before any preemption point is enabled.
+
+| Path | Current state (file:line) | Risk and bound class |
+| --- | --- | --- |
+| System call entry/exit | IF cleared by `IA32_FMASK` for the entire call: `crates/kernel/src/arch/x86_64/interrupt/syscall.rs:92-93`, `:110-118`, `:125-173`; exit `:209-295` restores user IF only at `SYSRETQ`/`IRETQ`. Voluntary switches at block/yield sites (`crates/kernel/src/syscall/fs.rs:420-435`, `crates/kernel/src/sync/wait_condition.rs:134-138`, `crates/kernel/src/syscall/time.rs:57`, `:84`). | No timer preemption inside a syscall; **Input-sized** work can run to completion. **Critical** for the preemption model because every return path must remain register/KPTI/CET correct. |
+| Context switch and scheduler | `tick` `crates/kernel/src/context/switch.rs:48`, `:116-127`; `schedule` `:298-564`; `switch_to` `:1471-1622`; guards retained across the stack switch and released in `switch_finish_hook` `:136-149`, `:1573-1579`, `:1619-1622`; direct switches `:1386-1457`; reweight lock sites `:641-720`; work-steal try-lock held together with own run queue `:1054-1140`. | **Critical**; locks, per-CPU `RefCell`s and retained context/address-space guards span the physical handoff. Run-queue sections are **Input-sized** by runnable contexts and steal targets; context `write_arc` waits are **Spin/blocking** (`crates/kernel/src/sync/ordered.rs:583-593`, `crates/kernel/src/sync/spin_wait.rs:14-22`). |
+| Run-queue lock | `SpinMutex<RunContextData>` `crates/kernel/src/context/switch.rs:1664`; held across timer extraction, wake admission, selection walks and work stealing (`:351-355`, `:390-499`, `:782-1052`, `:1075-1140`); `select_next_context` takes context `try_write_arc` while holding it (`:898-901`); `reweight_queued`/`reweight_running` (`:641`, `:705`). | **Input-sized** and **Critical**: queue traversal and context-lock acquisition under a spin lock with IF off; no lock hold budget exists. |
+| IPC/scheme call and request preparation | `crates/kernel/src/syscall/fs.rs:314-435` copies metadata, drops the current-context lock (`:420-421`) and calls a scheme; `UserInner::call_inner` (`crates/kernel/src/scheme/user.rs:241-310`) records waiting state, enqueues the SQE, triggers the event and blocks/direct-switches to the handler (`:290-309`); cancellation loop takes `states`/`PreemptGuardL1` (`:329-430`, `:390`); kernel-owned payload path `crates/kernel/src/scheme/user.rs:2911-2970`; wait queue `crates/kernel/src/sync/wait_condition.rs:124-138`. | **Blocking** by design (not a hard-IRQ path), with user-controlled payload copy and scheme wake fan-out; **Input-sized** usercopy and **Critical** direct-switch handoff. Needs audited checkpoints before/after copy and in wait/cancel loops. |
+| Usercopy | `UserSlice` calls `arch_copy_from_user`/`arch_copy_to_user` (`crates/kernel/src/syscall/usercopy.rs:95-108`, `:149-162`); x86-64 runs `rep movsb` over the whole slice (`crates/kernel/src/arch/x86_64/mod.rs:46-73`); page faults inside `__usercopy_start..__usercopy_end` are recovered as `EFAULT` (`crates/kernel/src/memory/mod.rs:1549-1594`). | **Input-sized** by user length, and each page may fault-and-block (next row). A single syscall can hold IF off for an arbitrarily large copy. |
+| Page-fault and fault-in path | Page handler runs in the exception gate (`crates/kernel/src/arch/x86_shared/interrupt/exception.rs:245-296`, `crates/kernel/src/memory/mod.rs:1470-1514`, `:1542-1599`); correction takes the address-space write lock (`crates/kernel/src/context/memory.rs:3896-3914`) and may allocate frames/tables (`crates/kernel/src/memory/mod.rs:1613-1626`), flush TLBs (below), and for `FmapBorrowed` send a scheme request and call `context::switch(Block)` (`crates/kernel/src/context/memory.rs:4184-4249`, `:4221-4234`). | **Spin/blocking** and **Critical**: a kernel usercopy fault can block inside the exception handler; frame allocation and TLB flush run with IF off under the address-space lock. |
+| Mapping and physmap | `MemoryScheme::physmap` takes the address-space write lock and installs up to `MAX_EAGER_PAGES = 4096` pages (`crates/kernel/src/scheme/memory.rs:135-189`; `crates/kernel/src/context/memory.rs:2195-2314`, `:2234`, `:2283-2299`); `Grant::zeroed` installs 16 (`:2364-2400`); `physmap_run::map_run` is a per-page loop (`crates/kernel/src/memory/physmap_run.rs:50-87`); `Flusher` may flush mid-batch at 32 queued entries (`crates/kernel/src/context/memory.rs:4591-4594`). | **Input-sized** by page count, with allocation and possible shootdowns while holding the address-space lock. Needs smaller/batched limits or checkpoints. |
+| TLB shootdown | `Flusher::flush` documents that the caller's lock must be held (`crates/kernel/src/context/memory.rs:4471-4472`), posts targeted IPIs and spins in `wait_for_tlb_acks` (`:4493-4517`; `crates/kernel/src/percpu.rs:179-229`, `:237-260`); `maybe_handle_tlb_shootdown` runs in the IPI handler and in every lock spin (`crates/kernel/src/percpu.rs:272-294`; `crates/kernel/src/sync/ordered.rs:214-231`); a CPU in an IF-off syscall cannot answer until a lock spin or return to user. | **Spin/blocking** and **Critical**: wait time depends on another CPU's longest IF-off section and scheduling; the held address-space lock can in turn block that CPU. |
+| Timer and IRQ handlers | PIT handler `crates/kernel/src/arch/x86_shared/interrupt/irq.rs:173-195` calls `timeout::trigger` (loops over due timeouts and event delivery, `crates/kernel/src/context/timeout.rs:114-122`; `crates/kernel/src/event.rs:337-374`) and `switch::tick`; LAPIC one-shot handler `irq.rs:314-322` calls `timer::handle_fire` (`crates/kernel/src/arch/x86_shared/timer.rs:333-380`); generic IRQ `irq.rs:336-346` calls `vector_trigger` before EOI; wake/switch/PIT IPIs `crates/kernel/src/arch/x86_shared/interrupt/ipi.rs:9-96` call `context::switch` directly; exception page handler above. | **Input-sized** by expired timeouts/events and **Critical**: scheduling, locks, wake fan-out and event delivery run in hard IRQ context with IF off; no allocation/callback rule is enforced. |
+| IRQ delivery/completion | `irq_trigger`/`vector_trigger` (`crates/kernel/src/scheme/irq.rs:151-162`) → `deliver` (`:179-214`): takes the `HANDLES` read lock, allocates a `SmallVec` up to 8 handles (spills to heap), traces, and calls `event::trigger` per handle; the hardware line is masked in `crates/kernel/src/arch/x86_shared/interrupt/irq.rs:73-85`; LAPIC timer EOI at `:321`, generic EOI at `:345`. | **Input-sized** and currently allocates/locks in hard IRQ; late EOI delays same-or-lower-priority interrupts. Move wake fan-out to a scheduled context and EOI after capturing the cause. |
+| Allocator | Global `HEAP` is a `spin::Mutex` (`crates/kernel/src/allocator/linked_list.rs:1-15`); growth maps a 1 MiB heap extension while holding it (`:46-79`; `crates/kernel/src/allocator/mod.rs:10-35`); frame free lists use per-node mutexes (`crates/kernel/src/memory/mod.rs:150-170`, `:243-260`). The allocator doc forbids hard-IRQ allocation because the lock owner could be preempted (`crates/kernel/src/allocator/linked_list.rs:4-5`). | **Spin/blocking** under fragmentation/growth; no priority protocol. For RT, preallocate/prefault the working set and keep allocation out of the RT execution and hard IRQ. |
+| IOMMU invalidation | Register and queue waits poll up to `POLL_LIMIT` while holding unit state (`crates/kernel/src/arch/x86_64/iommu.rs:102-116`, `:137-161`, `:255-310`); unmap/protect invalidate and wait before returning (`crates/kernel/src/arch/x86_64/iommu/domain.rs:337-374`; `crates/kernel/src/scheme/regbuf.rs:33-36`). | **Short/input-sized** by timeout budget, but can hold a CPU with IF off for the poll; device/DMA latency is outside host measurement. Cannot be in an admitted RT step without its own bound. |
+| Trace work | Tracepoints run with IF off; `emit` refuses with IF on and counts a lost record (`crates/kernel/src/trace/imp.rs:499-520`; `crates/kernel/src/trace/mod.rs:30-36`); per-CPU ring with static-key gate (`crates/kernel/src/trace/mod.rs:11-14`, `:55-66`). | **Short** fast path, but enabled tracing adds per-syscall/per-IRQ work and static-key patching is synchronized; measure overhead with tracing on/off and exclude it from RT profiles unless measured. |
+| `kmain`/boot | BSP `kmain` and AP `kmain_ap` run IF off (`crates/kernel/src/startup/mod.rs:157-234`, `:238-277`); AP wait polls shootdowns (`:242-247`); idle loop enables interrupts around switch/halt (`:279-315`); one-shot selftests open IF for single instructions (`crates/kernel/src/arch/x86_shared/timer.rs:482-495`). | Boot/self-test is outside the RT profile; **Critical** for lock-free correctness during boot and for not holding locks/spinlocks when a boot interrupt is taken. |
+| Shared ordered locks | `Mutex`/`RwLock` spin with TLB-shootdown service only (`crates/kernel/src/sync/ordered.rs:194-197`, `:246-275`, `:344-345`, `:400-460`, `:583-593`; `crates/kernel/src/sync/spin_wait.rs:1-42`); level ordering checked at compile time (`crates/kernel/src/sync/ordered.rs:6-15`, `:76-130`). | **Spin/blocking** with no timeout, priority ceiling or inheritance. Enabling IF in any section holding one of these needs an IRQ-save/preempt guard classification; RT sharing needs an explicit protocol. |
+
+### Target contract
+
+The end state for [#188] is not "interrupts on everywhere". It is a small set
+of rules that make the longest nonpreemptible section and the longest lock
+hold measurable constants, and make every admitted RT path pass through a
+bounded checkpoint.
+
+#### Preemptible paths and preemption points
+
+- **Preemption is opt-in per region.** Kernel code remains IF-off by default.
+  A region may enable interrupts only after proving: no `sync` lock or raw
+  spin lock held; no per-CPU `RefCell` borrow or context/sched pointer borrow
+  held; no context/address-space guard retained for the switch handoff; no
+  partially updated register/FPU/CET/KPTI state; no call back into the scheme
+  or scheduler while holding a guard. The mechanism is a typed
+  `PreemptGuard`/`IrqSaveGuard` (see the plan): schedule checks the guard in
+  debug/test builds and never switches with one held.
+- **Required preemption points:**
+  - syscall return, after the syscall body, `inside_syscall` clear, trace exit
+    and pending-signal delivery, before the pop/KPTI/sysret sequence
+    (`crates/kernel/src/arch/x86_64/interrupt/syscall.rs:155-172`, `:209-295`;
+    `crates/kernel/src/syscall/mod.rs:285-321`);
+  - existing voluntary switches (block, yield, direct scheme handoff), with
+    budget/accounting charged through the same path
+    (`crates/kernel/src/sync/wait_condition.rs:134-138`,
+    `crates/kernel/src/scheme/user.rs:295-309`,
+    `crates/kernel/src/syscall/time.rs:57`, `:84`,
+    `crates/kernel/src/syscall/process.rs:98`);
+  - interrupt return to user mode, where no kernel lock is held; for an
+    interrupt that interrupted kernel code, the ISR records `need_resched` or
+    budget expiry and defers the switch to a kernel preemption point (an
+    IRQ-return switch inside a proven leaf region may be added later, gated by
+    a region depth counter);
+  - mandatory bounded checkpoints inside long kernel work: usercopy chunks,
+    page-table/physical mapping batches, page-fault correction loops, TLB
+    shootdown wait/progress loops, allocator growth, scheme/ring copy and wait
+    loops, async worker poll boundaries, and the idle loop;
+  - `preempt_check` consumes `need_resched`/RT-budget-expired only when no
+    lock/guard is held, releases local temporary state, calls the scheduler,
+    then re-reads the deadline service before continuing.
+- **Which paths must become preemptible:** syscall-return and worker poll paths
+  first; usercopy/page-fault/mapping batches and allocator growth next;
+  scheme-call wait loops and IRQ deferred work after the scheduler/IRQ split;
+  TLB shootdown and IOMMU waits only after their lock/wait restructure. Boot,
+  panic, early bring-up, NMI/exception recovery and the hard-IRQ entry-to-EOI
+  prologue stay nonpreemptible and are measured as blocking terms. Other
+  architectures (aarch64/riscv64) and the PIT fallback are not covered by this
+  x86-64 contract until separately audited and declared.
+- **A checkpoint is not a yield.** Yield/block forfeits or preserves budget per
+  the RT rules; a preemption checkpoint records a policy event and charges the
+  elapsed interval to the running owner/reservation. A long non-checkpointed
+  poll or syscall cannot be made safe by adding a timer alone.
+
+#### Lock-hold and blocking-term bounds
+
+Provisional design budgets (to be replaced by baseline-derived numbers before
+candidate tuning):
+
+- any single interrupt-off or preemption-disabled section <=25 µs total;
+- a single shared spin-lock hold <=10 µs, and the per-CPU run-queue lock
+  <=5 µs on the declared reference profile, with no context-lock acquisition
+  while the run-queue lock is held;
+- hard-IRQ handler work (entry to EOI, excluding deferred wake) bounded and
+  allocation-free; IRQ entry-to-handler and release/IRQ-to-dispatch <=100 µs
+  for an admitted 1 ms workload;
+- every checkpoint interval <=25 µs measured (or the region is split until it
+  is), so `need_resched` cannot wait longer than the blocking term;
+- every TLB/IOMMU wait bounded by the target's own audited IRQ-off section plus
+  the declared IPI/dispatch overhead; a wait must not hold a lock that the
+  target needs to make progress.
+
+Rules:
+
+- **No lock across blocking or input-sized work.** No `sync`/spin lock,
+  run-queue lock, context lock or address-space lock is held across usercopy,
+  page-fault blocking, allocator growth, scheme request, IOMMU wait, or a
+  context switch; temporary locks are dropped after the page-table state is
+  published and revalidated after the wait.
+- **Local IRQ protection is separate from SMP locking.** Locks reachable from
+  hard IRQ contexts (event/timeout/trace/serial/scheme IRQ queues) take an
+  IRQ-saving guard (record/disable local IF and restore on drop); sleeping or
+  blocking mutexes are forbidden in IRQ and preempt-disabled regions. The
+  `L1`–`L6` order remains the SMP order; the IRQ/preemption guard is not a
+  lock level and must not be used to skip ordering.
+- **Priority inversion has a protocol.** Shared locks used by admitted RT work
+  need a declared priority ceiling, priority inheritance or bandwidth
+  inheritance (choose one protocol per lock class; do not mix). Locks without
+  such a protocol, or operations that touch unbounded paths, are listed as
+  unsupported for RT admission rather than given a weaker bound.
+- **Per-CPU state is guarded structurally.** Replace raw `RefCell`/`Cell`
+  borrows with typed per-CPU guards that disable local preemption (and IRQ
+  where needed) or atomics; audit `current`/`sched` context guards, register
+  and FPU state, `switch_result` ownership, and nested-interrupt assumptions
+  before enabling IF. A schedule with a guard, lock or borrow held is a bug
+  (panic in debug/test, counted diagnostic in release).
+- **One-shot deadline service interaction.** The deadline service
+  ([#485] core, open [#488] kernel slice) stays the single owner of the
+  earliest per-CPU deadline. Today [#488] selects the earliest run-queue wake,
+  time-scheme deadline, idle state and (for a busy CPU) the periodic three-tick
+  fairness deadline, and programs the per-CPU LAPIC one-shot; its handler
+  services due tickless fires and re-arms on local/remote wake. S4 changes the
+  dispatch boundary, not the deadline selection:
+  - the ISR records due events (`need_resched`, RT budget expired/replenish,
+    fairness event) and rearms; it does not run policy selection, a context
+    switch, event callbacks or allocation unless the interrupted frame is user
+    mode (or a later-proven leaf region);
+  - every `preempt_check`, block, wake, yield, budget throttle/replenish and
+    switch calls `reconsider(next_deadline)` and arms the next RT/fairness
+    event; a deadline that expires while interrupts are off stays due and is
+    served at the first safe point, never discarded;
+  - an admitted RT CPU must have a live budget-expiry event even when it is
+    the sole runnable entity, and a kernel RT step must reach a checkpoint
+    within the declared bound; if it cannot, the operation is not admitted (or
+    runs in a best-effort context and is reported unsupported);
+  - the periodic three-tick fairness event is a fallback for the periodic mode
+    only; tickless/event-driven mode arms fairness only when a competitor or
+    eligibility boundary exists. S4 must not add a periodic heartbeat to make
+    checkpoints work.
+
+#### Unsupported paths and profiles
+
+Unsupported paths and profiles are declared, not downgraded silently: any CPU
+without a validated one-shot backend, the PIT fallback, `kernel.profiling`
+with `kernel.time.one_shot`, non-x86-64 architectures, unmeasured topology
+classes (P/E/SMT/NUMA/cache), virtualization or firmware profiles without an
+interference bound, syscalls that perform unbounded usercopy/fault/physmap/
+IOMMU work, user-scheme round trips without an audited chain, and any path
+that still holds a lock across a block or wait. These may run best effort;
+they receive no real-time guarantee. A measured maximum is labelled measured;
+a proven worst-case bound requires the per-profile blocking-term argument and
+remains separate.
+
+### Prioritized implementation plan
+
+Each item is sized for one pull request and ordered so preemption is not
+enabled before its invariants and IRQ handlers are safe. Host verification is
+named where it can run without booting; timing and hardware evidence is
+in-guest and is listed under the host-only limits below.
+
+1. **S4.1 Baseline instrumentation and characterization (prerequisite).**
+   Add separate counters and tracepoints for IRQ-disabled versus
+   preemption-disabled depth, IRQ entry-to-handler, IRQ-to-reschedule,
+   reschedule-to-first-instruction/poll, lock wait and hold, and long
+   syscall/usercopy/fault/mapping/TLB/IOMMU/allocator/trace/IRQ-completion
+   intervals; publish baseline distributions and maxima under saturation,
+   interrupt storms, faults and concurrent kernel work on declared profiles.
+   *Acceptance:* no behavior change when disabled; counter state machine and
+   transitions pass host model tests; kernel lint/unsafe ratchet unchanged;
+   baseline distributions and reference-profile maxima reported. *Verification:*
+   host model tests plus target trace capture; timing is not verifiable in a
+   host-only environment.
+2. **S4.2 Typed lock, IRQ and preemption guards.** Introduce
+   `IrqSaveGuard`/`PreemptGuard` and per-CPU borrow guards with nesting checks;
+   classify every `sync` lock, raw spin lock, per-CPU `RefCell` and scheduler
+   guard as IRQ-reachable, preempt-disabled or sleepable; replace the
+   commented `is_preemptable` check with an enforced debug/test assertion and
+   typed schedule precondition; document lock/guard ordering. *Acceptance:*
+   guard nesting, underflow and "schedule with lock/guard held" tests pass in
+   the host model; kernel lint/unsafe ratchet unchanged; no IF change yet.
+   *Verification:* host unit/model tests and static audit; target boot
+   regression.
+3. **S4.3 Hard-IRQ split and deferred work.** Move timeout expiry delivery,
+   IRQ-scheme wake fan-out (including the `SmallVec`/event-trigger path) and
+   any other unbounded handler work to a scheduled context or bounded flag;
+   capture the interrupt cause and EOI early; enforce no allocation, arbitrary
+   destructor or context switch in hard IRQ. *Acceptance:* host fake-IRQ tests
+   prove bounded handler body, ordering and wake coalescing; interrupt-storm
+   and timeout/IRQ-wake target tests pass; maximum handler duration measured.
+   *Verification:* host model tests plus in-guest storm measurement.
+4. **S4.4 Checkpoint mechanism and syscall/worker safe points.** Add
+   `need_resched`/RT-budget-expired flags, a per-CPU `preempt_check` and safe
+   points at syscall return, blocking/yield/direct handoff, idle loop and async
+   worker polls; open IF only in audited leaf regions with no guard held; add
+   a forced-reschedule test hook. *Acceptance:* fake-clock tests cover flag
+   set/clear/race, dispatch ordering and refusal with a guard or lock; forced
+   rescheduling at each audited boundary in guest preserves #55/#57,
+   CET/KPTI/register state and lock order; no periodic tick is added.
+   *Verification:* host model tests plus in-guest forced-reschedule and
+   lock-order regressions.
+5. **S4.5 Bound usercopy, page-fault and mapping/physmap paths.** Chunk
+   usercopy with bounded chunks and checkpoints; replace blocking
+   `FmapBorrowed` fault handling with staged/pre-faulted preparation or an
+   explicit non-RT fallback; cap eager mapping/physmap batches and checkpoint
+   per batch; ensure no address-space lock is held across a shootdown or
+   blocking wait; add fault-outcome tests. *Acceptance:* host tests cover
+   chunk/limit arithmetic, rollback and `EFAULT`/OOM outcomes; target large
+   copy/fork/fault/physmap benchmarks stay under the blocking-section budget
+   and preserve failure semantics. *Verification:* host tests plus in-guest
+   measurement.
+6. **S4.6 Scheduler critical-section and lock-hold reduction.** Shrink
+   run-queue/unblock/selection/steal/reweight sections; never acquire context
+   locks or sleep while holding the run queue; split timer extraction/wake
+   admission from selection; separate local IRQ guards from SMP locks; add a
+   priority ceiling or inheritance hook only after its protocol is specified.
+   *Acceptance:* host model tests cover queue invariants and population
+   observations; compile-time lock order is preserved; target contended
+   create/close/migration/steal stress shows lock waits and holds within
+   budget. *Verification:* host tests plus in-guest measurement.
+7. **S4.7 TLB shootdown and IOMMU wait restructure.** Make shootdown
+   acknowledgement reachable at every preemptible point and IRQ-enabled
+   region; bound wait loops by the target section budget and report stalls;
+   release or revalidate address-space ownership before waiting and freeing;
+   move IOMMU poll waits out of RT paths or bound them; test deferred-free
+   correctness. *Acceptance:* host protocol tests cover deferred frees and
+   ticket acknowledgement; multi-CPU shootdown and IOMMU unmap stress in guest
+   meets the wait bound with no use-after-free. *Verification:* host tests plus
+   in-guest multi-CPU and emulated-IOMMU measurement.
+8. **S4.8 One-shot deadline/preemption integration with [#488].** Connect
+   `need_resched`, RT budget expiry and fairness events to the #488 deadline
+   selection and LAPIC one-shot handler; ISR only records and rearms;
+   checkpoints and the deadline service reconsider on every transition; remove
+   the periodic three-tick dependency in tickless mode; handle already-due,
+   stale and early fire. *Acceptance:* fake-clock race tests (due versus arm,
+   cancel, stale IRQ, idle suppress, rearm on wake) pass; guest one-shot
+   selftest and tickless idle/no-deadline window pass; target RT budget expiry
+   and remote-wake dispatch meet the declared dispatch budget. *Verification:*
+   host fake-clock tests plus in-guest tickless/RT measurement.
+9. **S4.9 RT lock protocol, preallocation and admission blocking terms.**
+   Preallocate and prefault the RT working set; keep allocation, arbitrary
+   destructors and unbounded callbacks out of RT execution and hard IRQ;
+   choose and implement priority ceiling, priority inheritance or bandwidth
+   inheritance for shared RT-accessed locks and scheme queues; reject RT
+   admission for a path or profile above the declared blocking term, in
+   cooperation with [#189] and [#491]. *Acceptance:* host tests cover
+   ceiling/inheritance calculations and admission rejection; guest RT workload
+   reports misses, lateness and blocking terms; unsupported paths are
+   explicitly refused. *Verification:* host model tests plus in-guest RT
+   measurement; a true worst-case bound still needs hardware evidence.
+10. **S4.10 Reference-profile bound publication and [#188] acceptance
+    evidence.** Publish baseline versus candidate distributions and maxima
+    under saturation, interrupt storms, faults and concurrent kernel work for
+    each admitted topology/core/memory profile; separate measured maxima from
+    proven bounds; document firmware/SMI/NMI, virtualization, cache/memory/DMA
+    and power-state exit limits and the unsupported list; add measured numbers
+    to this section only when reproducible. *Acceptance:* reproducible
+    commands/images/hardware profiles; no bound claimed from a host run; the
+    [#188] acceptance criteria are checked against the published evidence.
+    *Verification:* documentation checks plus guest and hardware runs
+    (impossible in a host-only environment).
+
+### What cannot be verified in a host-only environment
+
+Host checks can verify formatting, book links, host unit/model tests and
+compile-time lock/precedence checks. They cannot verify:
+
+- actual IRQ-disabled/preemption-disabled section durations, IRQ
+  entry-to-handler, IRQ-to-reschedule, reschedule-to-first-instruction/poll,
+  lock wait and hold times, or maxima under saturation, interrupt/timer
+  storms, page faults, concurrent kernel work or cross-CPU shootdowns;
+- real firmware and platform interference (SMI/NMI, virtualization or CPU
+  stealing, cache/memory/DMA contention, frequency and idle/power-state exit)
+  or topology/SMT/NUMA/cache-class differences;
+- target boot and regression behavior of forced rescheduling, CET/KPTI/register
+  state, one-shot timer selftests, tickless idle windows, RT budget expiry and
+  RT miss/lateness;
+- IOMMU hardware invalidation completion and device/DMA latency, or hardware
+  interrupt storms;
+- any hard real-time claim, which additionally needs a schedulability proof
+  and a measured or analysed platform-interference bound.
+
+Those require an image build and guest or hardware runs (`make all`/`make qemu`
+or the harness on declared profiles). A missing reference profile is reported
+as unsupported rather than inferred from host tests.
+
 ## Request-scoped ownership and suspension boundaries
 
 The rule from [#178] is that caller identity and resources belong to the
@@ -1007,6 +1390,9 @@ tests and publish actual results, never this document.
 [#430]: https://github.com/rexlunae/ferric-oxide/pull/430
 [#434]: https://github.com/rexlunae/ferric-oxide/pull/434
 [#475]: https://github.com/rexlunae/ferric-oxide/pull/475
+[#485]: https://github.com/rexlunae/ferric-oxide/pull/485
+[#488]: https://github.com/rexlunae/ferric-oxide/pull/488
+[#491]: https://github.com/rexlunae/ferric-oxide/pull/491
 [Intel SDM]: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 [FreeBSD eventtimer documentation]: https://man.freebsd.org/cgi/man.cgi?query=eventtimers&sektion=4
 [CBS paper]: https://retis.santannapisa.it/~giorgio/paps/2004/rtsj04-cbs.pdf
