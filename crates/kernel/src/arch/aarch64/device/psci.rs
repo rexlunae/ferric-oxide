@@ -5,6 +5,8 @@ use core::{
 
 use ferric_devicetree::Tree as Fdt;
 
+use crate::common::endian::read_le_u16;
+
 const PSCI_VERSION: u32 = 0x8400_0000;
 const PSCI_CPU_ON_64: u32 = 0xc400_0003;
 const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
@@ -162,10 +164,13 @@ pub(crate) fn init_acpi() {
         return;
     }
 
-    let arm_boot_arch = u16::from_le(unsafe {
-        ((fadt as *const crate::acpi::sdt::Sdt as *const u8).add(FADT_ARM_BOOT_ARCH_OFFSET)
-            as *const u16)
-            .read_unaligned()
+    let fadt_bytes = fadt as *const crate::acpi::sdt::Sdt as *const u8;
+    // SAFETY: the FADT length check above proves bytes 129..131 lie inside the mapped table.
+    let arm_boot_arch = read_le_u16(unsafe {
+        [
+            *fadt_bytes.add(FADT_ARM_BOOT_ARCH_OFFSET),
+            *fadt_bytes.add(FADT_ARM_BOOT_ARCH_OFFSET + 1),
+        ]
     });
     if arm_boot_arch & PSCI_COMPLIANT == 0 {
         crate::warn!("ACPI FADT does not advertise PSCI compliance");

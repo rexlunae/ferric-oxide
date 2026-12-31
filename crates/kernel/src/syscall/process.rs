@@ -5,6 +5,7 @@ use rmm::Arch;
 use syscall::data::GlobalSchemes;
 
 use crate::{
+    common::endian::read_le_u64,
     context::{
         context::SyscallFrame,
         file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
@@ -253,7 +254,11 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
         .copy_from_slice(bootstrap_slice)
         .expect("failed to copy memory to bootstrap");
 
-    let bootstrap_entry = u64::from_le_bytes(bootstrap_slice[0x1a..0x22].try_into().unwrap());
+    let bootstrap_entry = bootstrap_slice
+        .get(0x1a..0x22)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(read_le_u64)
+        .expect("bootstrap header carries an entry point");
     crate::debug!("Bootstrap entry point: {:X}", bootstrap_entry);
     assert_ne!(bootstrap_entry, 0);
 

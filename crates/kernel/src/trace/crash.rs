@@ -26,7 +26,7 @@ use core::{
 use ferric_trace::crash::{Dump, MessageBuf, Writer, REGION_BYTES};
 use spin::Once;
 
-use crate::{cpu_set::LogicalCpuId, reserved::Region};
+use crate::{common::endian::write_le_u64, cpu_set::LogicalCpuId, reserved::Region};
 
 /// The region's physical address without `trace.crash_base`.
 const DEFAULT_BASE: usize = 64 << 20;
@@ -98,7 +98,7 @@ pub fn init() {
 fn save(words: &[AtomicU64], len: usize) {
     let bytes: Vec<u8> = words
         .iter()
-        .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+        .flat_map(|word| write_le_u64(word.load(Ordering::Relaxed)))
         .take(len)
         .collect();
     let Ok(dump) = Dump::parse(&bytes) else {

@@ -1,11 +1,27 @@
 #![expect(clippy::identity_op)]
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use simple_endian::BigEndian;
+
 // Page attribute table is indexed by PAT(7) PCD(4) PWT(3)
 pub(crate) const _PAT_WB: usize = (0b0 << 7) + (0b00 << 3);
 pub(crate) const _PAT_WT: usize = (0b0 << 7) + (0b01 << 3);
 pub(crate) const PAT_UC_: usize = (0b0 << 7) + (0b10 << 3); // UC-
 pub(crate) const _PAT_UC: usize = (0b0 << 7) + (0b11 << 3); // UC
 pub(crate) const PAT_WC: usize = (0b1 << 7) + (0b00 << 3);
+
+/// Packs the eight IA32_PAT memory-type bytes into the low and high MSR words.
+///
+/// The SDM orders the low word as PA3:PA2:PA1:PA0 and the high word as PA7:PA6:PA5:PA4, with
+/// each byte most significant first, so each word is big-endian.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn pat_words(pat: [u8; 8]) -> (u32, u32) {
+    let [pat0, pat1, pat2, pat3, pat4, pat5, pat6, pat7] = pat;
+    let low = BigEndian::<u32>::from_bits(u32::from_ne_bytes([pat3, pat2, pat1, pat0])).to_native();
+    let high =
+        BigEndian::<u32>::from_bits(u32::from_ne_bytes([pat7, pat6, pat5, pat4])).to_native();
+    (low, high)
+}
 
 /// Setup page attribute table
 ///
@@ -35,9 +51,26 @@ pub unsafe fn init_pat() {
         let pat7 = pat3;
 
         let msr = 631; // IA32_PAT
-        let low = u32::from_be_bytes([pat3, pat2, pat1, pat0]);
-        let high = u32::from_be_bytes([pat7, pat6, pat5, pat4]);
+        let (low, high) = pat_words([pat0, pat1, pat2, pat3, pat4, pat5, pat6, pat7]);
         core::arch::asm!("wrmsr", in("ecx") msr, in("eax") low, in("edx") high);
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod tests {
+    use super::pat_words;
+
+    #[test]
+    fn pat_bytes_pack_big_endian_into_msr_words() {
+        let pat = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87];
+        assert_eq!(pat_words(pat), (0x4332_2110, 0x8776_6554));
+    }
+
+    #[test]
+    fn initial_pat_memory_types_match_ia32_pat_words() {
+        // PA0 WB, PA1 WT, PA2 UC-, PA3 UC; PA4 WC, PA5 WT, PA6 UC-, PA7 UC.
+        let pat = [0x06, 0x04, 0x07, 0x00, 0x01, 0x04, 0x07, 0x00];
+        assert_eq!(pat_words(pat), (0x0007_0406, 0x0007_0401));
     }
 }
 

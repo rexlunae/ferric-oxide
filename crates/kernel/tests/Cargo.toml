@@ -15,6 +15,7 @@ ferric-abi = { path = "../../abi" }
 rmm = { path = "../rmm", default-features = false }
 ferric-sched-core = { path = "../../sched-core", features = ["alloc"] }
 ferric-irq = { path = "../../irq", optional = true }
+simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls"] }
 spin = { version = "0.9.8", default-features = false, features = ["mutex", "spin_mutex", "rwlock"] }
 
 [features]
