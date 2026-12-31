@@ -117,9 +117,11 @@ package may contain several nodes. `TopologyBuilder::build` validates a
 description and returns typed `TopologyError` values instead of panicking. It
 rejects an empty CPU set, duplicate CPU/cache/node/device ids, a CPU without a
 package or node, unknown CPU/node/cache/device references, self-referential or
-non-reciprocal SMT siblings, and a distance matrix that is not square, symmetric
-or sized to the declared nodes. The snapshot sorts and de-duplicates its records
-for deterministic diagnostics and tests.
+non-reciprocal SMT siblings, SMT sibling lists that disagree with physical-core
+membership, a physical core split across packages, and a distance matrix that
+is not square, symmetric or sized to the declared nodes. Physical core ids are
+machine-wide, and the snapshot sorts and de-duplicates its records, including
+repeated affinity edges, for deterministic diagnostics and tests.
 
 Host tests cover single-socket SMT2, Intel hybrid P-core/E-core, AMD multi-CCX
 with two NUMA nodes, ARM big.LITTLE, non-contiguous NUMA membership, a socket

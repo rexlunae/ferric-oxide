@@ -24,11 +24,13 @@ die, cluster, cache level/id, SMT sibling set, core class, NUMA proximity
 domain and distance matrix, device and CPU/memory/device affinity edge. The
 `TopologyBuilder` validator returns typed `TopologyError` values instead of
 panicking and rejects empty topologies, duplicate ids, missing package/node
-placement, unknown references, inconsistent SMT siblings and malformed or
-asymmetric distance matrices. NUMA membership is independent of package, cache,
-core class and CPU-id order, so a node may span non-contiguous CPUs and one
-socket may contain two nodes. The model is host-tested and not yet wired into
-the kernel scheduler.
+placement, unknown references, inconsistent SMT siblings, a physical core split
+across packages and malformed or asymmetric distance matrices. Physical core
+ids are machine-wide and SMT sibling lists must match physical-core membership;
+repeated identical affinity edges are removed. NUMA membership is independent of
+package, cache, core class and CPU-id order, so a node may span non-contiguous
+CPUs and one socket may contain two nodes. The model is host-tested and not yet
+wired into the kernel scheduler.
 
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.

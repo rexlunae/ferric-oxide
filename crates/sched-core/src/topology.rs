@@ -10,7 +10,9 @@
 //! The model deliberately keeps these relations independent: a NUMA node is
 //! not a socket, an LLC, a core class or a contiguous range of CPU ids. A node
 //! may span non-contiguous logical CPUs, and one package may contain several
-//! NUMA nodes. [`TopologyBuilder`] validates every reference and invariant and
+//! NUMA nodes. A physical core id is machine-wide and belongs to one package,
+//! and each CPU's SMT sibling set must match the other CPUs on its physical
+//! core. [`TopologyBuilder`] validates every reference and invariant and
 //! returns typed [`TopologyError`] values instead of panicking; the resulting
 //! snapshot sorts and de-duplicates its records so host tests and diagnostics
 //! are deterministic.
@@ -53,7 +55,10 @@
 //! );
 //! ```
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use core::fmt;
 
 macro_rules! topology_id {
@@ -82,6 +87,9 @@ topology_id! {
     /// Sparsely assigned logical CPU identifier.
     LogicalCpuId,
     /// Identifier of a physical core; SMT siblings share one physical core.
+    ///
+    /// Physical core ids are machine-wide, so hardware identifiers scoped to a
+    /// socket must be normalized before building a snapshot.
     PhysicalCoreId,
     /// Identifier of a CPU package (socket).
     PackageId,
@@ -172,7 +180,8 @@ pub enum CacheKind {
 pub struct CpuSpec {
     /// Unique logical CPU identifier.
     pub cpu: LogicalCpuId,
-    /// Physical core identifier shared by SMT siblings.
+    /// Machine-wide physical core identifier shared by SMT siblings; every
+    /// CPU on one core must name the same package.
     pub physical_core: PhysicalCoreId,
     /// Package/socket identifier; must be `Some` to build a snapshot.
     pub package: Option<PackageId>,
@@ -184,8 +193,8 @@ pub struct CpuSpec {
     pub numa_node: Option<NumaNodeId>,
     /// Descriptive core class.
     pub core_class: CoreClass,
-    /// SMT sibling logical CPUs, excluding this CPU; must name known CPUs and
-    /// be reciprocal.
+    /// SMT sibling logical CPUs, excluding this CPU; must name known CPUs, be
+    /// reciprocal and list exactly the other CPUs on the same physical core.
     pub smt_siblings: Vec<LogicalCpuId>,
 }
 
@@ -277,7 +286,7 @@ impl AffinityEdge {
 pub struct CpuTopology {
     /// Logical CPU identifier.
     pub cpu: LogicalCpuId,
-    /// Physical core identifier shared by SMT siblings.
+    /// Machine-wide physical core identifier shared by SMT siblings.
     pub physical_core: PhysicalCoreId,
     /// Package/socket identifier.
     pub package: PackageId,
@@ -372,6 +381,30 @@ pub enum TopologyError {
         cpu: LogicalCpuId,
         /// Sibling that does not reference `cpu`.
         sibling: LogicalCpuId,
+    },
+    /// A CPU lists an SMT sibling that does not share its physical core.
+    SmtSiblingDifferentCore {
+        /// CPU holding the reference.
+        cpu: LogicalCpuId,
+        /// Sibling on a different physical core.
+        sibling: LogicalCpuId,
+    },
+    /// A CPU's SMT sibling list disagrees with the other CPUs on its physical
+    /// core: it omits a core sibling or lists a CPU outside the core.
+    InconsistentSmtSiblings {
+        /// CPU with the inconsistent sibling list.
+        cpu: LogicalCpuId,
+        /// Sibling that a consistent list would contain or omit.
+        sibling: LogicalCpuId,
+    },
+    /// CPUs with the same physical core identifier name different packages.
+    PhysicalCoreAcrossPackages {
+        /// Physical core identifier shared across packages.
+        core: PhysicalCoreId,
+        /// Package first associated with the core.
+        package: PackageId,
+        /// Conflicting package named by another CPU on the core.
+        conflicting_package: PackageId,
     },
     /// Two NUMA domain records use the same identifier.
     DuplicateNumaNode {
@@ -475,6 +508,29 @@ impl fmt::Display for TopologyError {
                 "logical CPU {} lists SMT sibling {} that does not list it back",
                 cpu.get(),
                 sibling.get()
+            ),
+            Self::SmtSiblingDifferentCore { cpu, sibling } => write!(
+                f,
+                "logical CPU {} lists SMT sibling {} on a different physical core",
+                cpu.get(),
+                sibling.get()
+            ),
+            Self::InconsistentSmtSiblings { cpu, sibling } => write!(
+                f,
+                "logical CPU {} has an SMT sibling list that disagrees with core membership of CPU {}",
+                cpu.get(),
+                sibling.get()
+            ),
+            Self::PhysicalCoreAcrossPackages {
+                core,
+                package,
+                conflicting_package,
+            } => write!(
+                f,
+                "physical core {} spans packages {} and {}",
+                core.get(),
+                package.get(),
+                conflicting_package.get()
             ),
             Self::DuplicateNumaNode { node } => {
                 write!(f, "duplicate NUMA node id {}", node.get())
@@ -675,7 +731,8 @@ impl TopologySnapshot {
             .and_then(|index| self.devices.get(index))
     }
 
-    /// Returns every validated affinity edge in insertion order.
+    /// Returns every validated affinity edge in insertion order, with repeated
+    /// identical edges removed.
     pub fn affinity_edges(&self) -> &[AffinityEdge] {
         &self.affinity_edges
     }
@@ -753,6 +810,9 @@ impl TopologyBuilder {
     }
 
     /// Adds one CPU/memory/device affinity edge.
+    ///
+    /// Building the snapshot keeps the first occurrence of each directed edge
+    /// and drops exact repeats; the reverse edge is a distinct relation.
     #[must_use]
     pub fn add_affinity_edge(mut self, edge: AffinityEdge) -> Self {
         self.affinity_edges.push(edge);
@@ -765,8 +825,9 @@ impl TopologyBuilder {
     ///
     /// Returns a [`TopologyError`] for an empty CPU set, duplicate identifiers,
     /// a CPU without a package or NUMA node, an unknown CPU/node/cache/device
-    /// reference, a malformed or asymmetric distance matrix, or a
-    /// non-reciprocal SMT sibling relation.
+    /// reference, a malformed or asymmetric distance matrix, a non-reciprocal
+    /// SMT sibling relation, an SMT sibling list that disagrees with physical
+    /// core membership, or a physical core split across packages.
     pub fn build(self) -> Result<TopologySnapshot, TopologyError> {
         let Self {
             epoch,
@@ -803,10 +864,24 @@ impl TopologyBuilder {
             }
         }
 
+        let mut core_packages: BTreeMap<PhysicalCoreId, PackageId> = BTreeMap::new();
         for spec in cpu_table.values() {
             let cpu = spec.cpu;
-            if spec.package.is_none() {
+            let Some(package) = spec.package else {
                 return Err(TopologyError::MissingCpuPackage { cpu });
+            };
+            match core_packages.get(&spec.physical_core) {
+                Some(&existing) if existing != package => {
+                    return Err(TopologyError::PhysicalCoreAcrossPackages {
+                        core: spec.physical_core,
+                        package: existing,
+                        conflicting_package: package,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    core_packages.insert(spec.physical_core, package);
+                }
             }
             let Some(node) = spec.numa_node else {
                 return Err(TopologyError::MissingCpuNode { cpu });
@@ -814,6 +889,10 @@ impl TopologyBuilder {
             if !node_table.contains_key(&node) {
                 return Err(TopologyError::UnknownCpuNode { cpu, node });
             }
+        }
+
+        for spec in cpu_table.values() {
+            let cpu = spec.cpu;
             for &sibling in &spec.smt_siblings {
                 if sibling == cpu {
                     return Err(TopologyError::SelfSmtSibling { cpu });
@@ -823,6 +902,9 @@ impl TopologyBuilder {
                 };
                 if !sibling_spec.smt_siblings.contains(&cpu) {
                     return Err(TopologyError::AsymmetricSmtSibling { cpu, sibling });
+                }
+                if sibling_spec.physical_core != spec.physical_core {
+                    return Err(TopologyError::SmtSiblingDifferentCore { cpu, sibling });
                 }
             }
         }
@@ -848,6 +930,35 @@ impl TopologyBuilder {
                 core_class: spec.core_class,
                 smt_siblings,
             });
+        }
+
+        let mut core_groups: BTreeMap<PhysicalCoreId, Vec<&CpuTopology>> = BTreeMap::new();
+        for entry in &validated_cpus {
+            core_groups
+                .entry(entry.physical_core)
+                .or_default()
+                .push(entry);
+        }
+        for group in core_groups.values() {
+            for &entry in group {
+                let mut expected = group
+                    .iter()
+                    .map(|other| other.cpu)
+                    .filter(|&other| other != entry.cpu);
+                let mut actual = entry.smt_siblings.iter().copied();
+                loop {
+                    match (actual.next(), expected.next()) {
+                        (Some(listed), Some(expected_cpu)) if listed == expected_cpu => {}
+                        (Some(sibling), _) | (None, Some(sibling)) => {
+                            return Err(TopologyError::InconsistentSmtSiblings {
+                                cpu: entry.cpu,
+                                sibling,
+                            });
+                        }
+                        (None, None) => break,
+                    }
+                }
+            }
         }
 
         validate_distance_matrix(&numa_distances, &input_nodes)?;
@@ -935,6 +1046,7 @@ impl TopologyBuilder {
         }
 
         let mut validated_affinity = Vec::with_capacity(affinity_edges.len());
+        let mut seen_affinity = BTreeSet::new();
         for edge in affinity_edges {
             validate_endpoint(
                 edge.from,
@@ -943,7 +1055,9 @@ impl TopologyBuilder {
                 &validated_devices,
             )?;
             validate_endpoint(edge.to, &validated_cpus, &sorted_nodes, &validated_devices)?;
-            validated_affinity.push(edge);
+            if seen_affinity.insert(edge) {
+                validated_affinity.push(edge);
+            }
         }
 
         Ok(TopologySnapshot {
@@ -1762,6 +1876,71 @@ mod tests {
                 sibling: id(1),
             })
         );
+        assert_eq!(
+            base_builder()
+                .add_cpu(cpu(0, 0, 0, 0, CoreClass::Unknown, &[1]))
+                .add_cpu(cpu(1, 1, 0, 0, CoreClass::Unknown, &[0]))
+                .build(),
+            Err(TopologyError::SmtSiblingDifferentCore {
+                cpu: id(0),
+                sibling: id(1),
+            })
+        );
+        assert_eq!(
+            base_builder()
+                .add_cpu(cpu(0, 0, 0, 0, CoreClass::Unknown, &[]))
+                .add_cpu(cpu(1, 0, 0, 0, CoreClass::Unknown, &[]))
+                .build(),
+            Err(TopologyError::InconsistentSmtSiblings {
+                cpu: id(0),
+                sibling: id(1),
+            })
+        );
+    }
+
+    #[test]
+    fn validation_rejects_physical_core_across_packages() {
+        assert_eq!(
+            base_builder()
+                .add_cpu(cpu(0, 7, 0, 0, CoreClass::Unknown, &[1]))
+                .add_cpu(cpu(1, 7, 1, 0, CoreClass::Unknown, &[0]))
+                .build(),
+            Err(TopologyError::PhysicalCoreAcrossPackages {
+                core: PhysicalCoreId::new(7),
+                package: PackageId::new(0),
+                conflicting_package: PackageId::new(1),
+            })
+        );
+    }
+
+    #[test]
+    fn repeated_affinity_edges_are_deduplicated() {
+        let edge = AffinityEdge::cpu_memory(id(0), NumaNodeId::new(0));
+        let reverse = AffinityEdge::new(
+            AffinityEndpoint::Memory(NumaNodeId::new(0)),
+            AffinityEndpoint::Cpu(id(0)),
+        );
+        let once = valid_builder()
+            .add_device(device(1, Some(0)))
+            .add_affinity_edge(edge)
+            .build()
+            .expect("valid topology");
+        let twice = valid_builder()
+            .add_device(device(1, Some(0)))
+            .add_affinity_edge(edge)
+            .add_affinity_edge(edge)
+            .build()
+            .expect("valid topology");
+        let distinct = valid_builder()
+            .add_device(device(1, Some(0)))
+            .add_affinity_edge(edge)
+            .add_affinity_edge(reverse)
+            .build()
+            .expect("valid topology");
+
+        assert_eq!(twice.affinity_edges(), &[edge]);
+        assert_eq!(once, twice);
+        assert_eq!(distinct.affinity_edges(), &[edge, reverse]);
     }
 
     #[test]
