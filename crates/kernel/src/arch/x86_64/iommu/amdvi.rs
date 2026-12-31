@@ -19,8 +19,10 @@
 //! - an event log of [`EVENT_LOG_ENTRIES`] entries (section 3.3.2), drained after every command
 //!   batch and from the event interrupt. The interrupt is the IOMMU function's own PCI MSI
 //!   (section 3.7.1), programmed with the fault vector [`FAULT_VECTOR`] for the BSP; without an
-//!   MSI capability the log is only drained after commands. Identical events in a row are
-//!   logged once with a count.
+//!   MSI capability the log is only drained after commands. User space (`pcid`) leaves the MSI
+//!   capability of an IOMMU function enabled, since the kernel owns it. The handler drains the
+//!   log whatever the status register says, including when QEMU sets ComWaitInt rather than
+//!   EventLogInt for a logged event. Identical events in a row are logged once with a count.
 //!
 //! DMA domains (`domain.rs`) use host page tables of [`plan::DOMAIN_LEVELS`] levels, built
 //! by the same walker as VT-d's second-stage tables with the AMD-Vi encoding
@@ -47,7 +49,7 @@ use ferric_amdvi::{
     claims::{Claims, Holder},
     command::{Command, CommandBuffer, PageRange},
     dte::DeviceTableEntry,
-    event::{Coalescer, Event, EventLog, Run},
+    event::{Coalescer, Event, EventInterrupt, EventLog, Run},
     ivrs::{DteSetting, Ivhd, Ivrs},
     plan::{
         self, DomainLayout, UnitPlan, BLOCKED_DOMAIN, DOMAIN_ID_LIMIT, DOMAIN_LEVELS,
@@ -335,16 +337,22 @@ impl Unit {
         }
     }
 
-    /// One pass over the log. The status bits are acknowledged before `tail` is read: an event
-    /// the IOMMU writes after that sets them again and raises another interrupt, and one it
-    /// wrote before is below the `tail` read here. Acknowledging after the pass would clear
+    /// One pass over the log. The interrupt bits are acknowledged before `tail` is read: an
+    /// event the IOMMU writes after that sets them again and raises another interrupt, and one
+    /// it wrote before is below the `tail` read here. Acknowledging after the pass would clear
     /// the interrupt of an event written during it, which then waited in the log for an
-    /// unrelated command batch and merged with the events logged in between.
+    /// unrelated command batch and merged with the events logged in between. QEMU 10.0 sets
+    /// ComWaitInt rather than EventLogInt when it logs an event, so both bits are acknowledged
+    /// and every pass reads the log whatever the status register says.
     fn drain_once(&self, events: &Events) {
         let st = self.regs.read(regs::STATUS);
-        if st & status::CLEAR & !status::EVENT_OVERFLOW != 0 {
-            self.regs
-                .write(regs::STATUS, st & status::CLEAR & !status::EVENT_OVERFLOW);
+        let interrupt = EventInterrupt::new(st);
+        let acknowledge = interrupt.acknowledge();
+        if acknowledge != 0 {
+            self.regs.write(regs::STATUS, acknowledge);
+        }
+        if !interrupt.drains() {
+            return;
         }
         let head = self.regs.read(regs::EVENT_HEAD);
         let tail = self.regs.read(regs::EVENT_TAIL);

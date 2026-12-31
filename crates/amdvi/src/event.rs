@@ -14,7 +14,7 @@
 use core::fmt;
 
 use crate::DeviceId;
-use crate::regs::{RING_POINTER_MASK, RingSize};
+use crate::regs::{RING_POINTER_MASK, RingSize, status};
 
 /// The flags of an I/O page fault and similar events: bits 27:16 of word 0's high half
 /// (word 0 bits 59:48), section 2.5.3.
@@ -320,6 +320,53 @@ impl EventLog {
     }
 }
 
+/// What an event interrupt's status register value says about the event log.
+///
+/// The event log is drained both from the IOMMU's event interrupt and after every command
+/// batch, so the status bits never decide whether a drain reads the log. An interrupt can
+/// arrive with `EventLogInt` set, with only `ComWaitInt` set (QEMU 10.0 sets `ComWaitInt`
+/// rather than `EventLogInt` when it logs an event), or with neither set (another context
+/// already acknowledged them, or the log is being read after a command with interrupt
+/// generation off). Every drain reads the log. It acknowledges the interrupt bits it found,
+/// both when both are set, before reading the tail so an event logged during the pass raises
+/// another interrupt; overflow is acknowledged after the log is emptied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventInterrupt {
+    status: u64,
+}
+
+impl EventInterrupt {
+    /// The interrupt state described by `status`, the status register's value.
+    pub const fn new(status: u64) -> Self {
+        Self { status }
+    }
+
+    /// Whether `EventLogInt` is set: the IOMMU logged an event.
+    pub const fn logged(self) -> bool {
+        self.status & status::EVENT_LOG_INT != 0
+    }
+
+    /// Whether `ComWaitInt` is set. The kernel does not enable completion-wait interrupts,
+    /// but QEMU 10.0 sets this bit (and raises the MSI) when it logs an event.
+    pub const fn completion_wait(self) -> bool {
+        self.status & status::COM_WAIT_INT != 0
+    }
+
+    /// Whether this drain pass must read the event log: always, because the same drain runs
+    /// from the event interrupt (with either, both or neither interrupt bit set) and after
+    /// command batches (when `EventIntEn` is off and neither bit is set).
+    pub const fn drains(self) -> bool {
+        true
+    }
+
+    /// The interrupt bits to write back to the status register to clear them: both
+    /// `EventLogInt` and `ComWaitInt` whenever they are set. `EventOverflow` is not included;
+    /// it is cleared after the log is emptied and, if it stopped, restarted.
+    pub const fn acknowledge(self) -> u64 {
+        self.status & (status::EVENT_LOG_INT | status::COM_WAIT_INT)
+    }
+}
+
 /// A run of identical events, as [`Coalescer`] reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
@@ -414,6 +461,47 @@ mod tests {
         assert_eq!(log.unread(0x40, 0x40).count(), 0);
         assert_eq!(log.register(256), 0);
         assert_eq!(log.register(3), 0x30);
+    }
+
+    #[test]
+    fn event_interrupt_with_event_log_int() {
+        let interrupt = EventInterrupt::new(status::EVENT_LOG_INT);
+        assert!(interrupt.logged());
+        assert!(!interrupt.completion_wait());
+        assert!(interrupt.drains());
+        assert_eq!(interrupt.acknowledge(), status::EVENT_LOG_INT);
+    }
+
+    #[test]
+    fn event_interrupt_with_only_completion_wait() {
+        // QEMU 10.0 sets ComWaitInt rather than EventLogInt when it logs an event.
+        let interrupt = EventInterrupt::new(status::COM_WAIT_INT);
+        assert!(!interrupt.logged());
+        assert!(interrupt.completion_wait());
+        assert!(interrupt.drains());
+        assert_eq!(interrupt.acknowledge(), status::COM_WAIT_INT);
+    }
+
+    #[test]
+    fn event_interrupt_with_neither_bit() {
+        let interrupt = EventInterrupt::new(status::EVENT_LOG_RUN | status::CMD_BUF_RUN);
+        assert!(!interrupt.logged());
+        assert!(!interrupt.completion_wait());
+        assert!(interrupt.drains());
+        assert_eq!(interrupt.acknowledge(), 0);
+    }
+
+    #[test]
+    fn event_interrupt_clears_both_bits() {
+        let both = status::EVENT_LOG_INT | status::COM_WAIT_INT;
+        let interrupt = EventInterrupt::new(both | status::EVENT_OVERFLOW | status::EVENT_LOG_RUN);
+        assert!(interrupt.logged() && interrupt.completion_wait());
+        assert!(interrupt.drains());
+        let acknowledge = interrupt.acknowledge();
+        assert_eq!(acknowledge, both);
+        assert_eq!(acknowledge, status::CLEAR & !status::EVENT_OVERFLOW);
+        assert_eq!(acknowledge & status::EVENT_OVERFLOW, 0);
+        assert_eq!(acknowledge & status::EVENT_LOG_RUN, 0);
     }
 
     #[test]

@@ -20,6 +20,8 @@
 //! - [`table`] walks and edits radix I/O page tables (VT-d second-stage and AMD-Vi host
 //!   tables), with the entry encoding supplied by the vendor crate (`ferric-vtd`,
 //!   `ferric-amdvi`).
+//! - [`pci`] holds the PCI class rule `pcid` uses so it leaves an IOMMU function's MSI
+//!   capability to the kernel.
 //! - [`ring`] keeps the producer side of a ring of entries hardware consumes (VT-d's
 //!   invalidation queue, AMD-Vi's command buffer).
 //! - `iova` (with the `alloc` feature) allocates naturally aligned IOVA ranges for a domain and
@@ -63,5 +65,6 @@ pub mod dma;
 pub mod iova;
 #[cfg(feature = "alloc")]
 pub mod irte;
+pub mod pci;
 pub mod ring;
 pub mod table;

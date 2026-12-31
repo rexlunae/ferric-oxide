@@ -120,6 +120,15 @@ On those units compatibility-format interrupts are blocked. AMD-Vi currently
 implements DMA remapping only and uses compatibility-format interrupts.
 Neither the `enforce` policy nor DMA tests establish AMD interrupt isolation.
 
+AMD-Vi reports faults and errors through its event log and the IOMMU
+function's own PCI MSI, which the kernel programs at boot for the fault
+vector. `pcid` leaves the MSI and MSI-X capabilities of IOMMU-class functions
+(base class 08h, subclass 06h) alone when it enables PCI devices, so the
+kernel's event interrupt keeps firing. The interrupt handler drains the event
+log itself, acknowledging both `EventLogInt` and `ComWaitInt`, so it also
+drains under QEMU 10.0, which sets `ComWaitInt` rather than `EventLogInt` when
+it logs an event.
+
 ## Per-CPU interrupt delivery
 
 The `irq:` scheme lets a driver reserve vector `N + 32` on one CPU by

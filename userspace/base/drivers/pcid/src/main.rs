@@ -163,16 +163,23 @@ fn enable_function(
             | CommandRegister::IO_ENABLE
     });
 
-    // Disable MSI and MSI-X in case a previous driver instance enabled them.
-    for capability in capabilities {
-        match capability {
-            PciCapability::Msi(capability) => {
-                capability.set_enabled(false, pcie);
+    // Ferric Oxide (#144): the kernel programs an IOMMU function's own MSI for its fault or
+    // event interrupt. Do not disable MSI or MSI-X on an IOMMU: pcid-spawner opens every PCI
+    // function's channel to inspect it, so clearing the IOMMU's MSI would stop its event
+    // interrupt from reaching the kernel.
+    let (_, class, subclass, _) = endpoint_header.header().revision_and_class(pcie);
+    if !ferric_iommu::pci::is_iommu(class, subclass) {
+        // Disable MSI and MSI-X in case a previous driver instance enabled them.
+        for capability in capabilities {
+            match capability {
+                PciCapability::Msi(capability) => {
+                    capability.set_enabled(false, pcie);
+                }
+                PciCapability::MsiX(capability) => {
+                    capability.set_enabled(false, pcie);
+                }
+                _ => {}
             }
-            PciCapability::MsiX(capability) => {
-                capability.set_enabled(false, pcie);
-            }
-            _ => {}
         }
     }
 
