@@ -125,9 +125,13 @@ pub fn main() -> ! {
 
     let initfs_start = core::ptr::addr_of!(__initfs_header);
     let initfs_length = unsafe {
-        (*(core::ptr::addr_of!(__initfs_header) as *const redox_initfs::types::Header))
-            .initfs_size
-            .get() as usize
+        // SAFETY: the linker places the initfs image header at `__initfs_header`. The packed
+        // wire type has alignment 1 and covers exactly the header's bytes, so an unaligned read
+        // is valid; converting it yields the native `initfs_size` value.
+        let header = core::ptr::read_unaligned(
+            core::ptr::addr_of!(__initfs_header).cast::<redox_initfs::types::HeaderWire>(),
+        );
+        redox_initfs::types::Header::from(header).initfs_size as usize
     };
 
     let (scheme_creation_cap, auth, kernel_schemes, initfs_fd) = spawn(

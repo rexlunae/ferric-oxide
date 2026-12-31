@@ -11,6 +11,7 @@ use self::types::*;
 #[derive(Clone, Copy)]
 pub struct InitFs<'initfs> {
     base: &'initfs [u8],
+    header: Header,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -33,7 +34,7 @@ type Result<T> = core::result::Result<T, Error>;
 pub struct InodeStruct<'initfs> {
     initfs: InitFs<'initfs>,
     inode_id: Inode,
-    inode: &'initfs InodeHeader,
+    inode: InodeHeader,
 }
 
 #[derive(Clone, Copy)]
@@ -78,10 +79,10 @@ impl<'initfs> InodeDir<'initfs> {
             })
         })
     }
-    fn entries(&self) -> Result<&'initfs [DirEntry]> {
+    fn entries(&self) -> Result<&'initfs [DirEntryWire]> {
         let bytes = self.inner.data()?;
-        let entries = plain::slice_from_bytes::<DirEntry>(bytes)
-            .expect("expected dir entry to have alignment 1");
+        let entries = plain::slice_from_bytes::<DirEntryWire>(bytes)
+            .expect("expected dir entry wire type to have alignment 1");
 
         Ok(entries)
     }
@@ -104,22 +105,19 @@ impl<'initfs> InodeLink<'initfs> {
 #[derive(Clone, Copy)]
 pub struct Entry<'initfs> {
     initfs: InitFs<'initfs>,
-    entry: &'initfs DirEntry,
+    entry: &'initfs DirEntryWire,
 }
 
 impl<'initfs> Entry<'initfs> {
     pub fn inode(&self) -> Inode {
-        Inode(self.entry.inode.get())
+        let inode = self.entry.inode;
+        Inode(inode.to_native())
     }
     pub fn name(&self) -> Result<&'initfs [u8]> {
-        let name_offset: usize = self
-            .entry
-            .name_offset
-            .0
-            .get()
-            .try_into()
-            .map_err(|_| Error)?;
-        let name_length: usize = self.entry.name_len.get().into();
+        let name_offset = self.entry.name_offset;
+        let name_offset: usize = name_offset.to_native().try_into().map_err(|_| Error)?;
+        let name_len = self.entry.name_len;
+        let name_length: usize = name_len.to_native().into();
 
         let name_end = name_offset.checked_add(name_length).ok_or(Error)?;
 
@@ -140,8 +138,8 @@ impl<'initfs> InodeStruct<'initfs> {
         self.inode_id.0.into()
     }
     fn data(&self) -> Result<&'initfs [u8]> {
-        let start: usize = self.inode.offset.0.get().try_into().map_err(|_| Error)?;
-        let length: usize = self.inode.length.0.get().try_into().map_err(|_| Error)?;
+        let start: usize = self.inode.offset.try_into().map_err(|_| Error)?;
+        let length: usize = self.inode.length.try_into().map_err(|_| Error)?;
 
         let end = start.checked_add(length).ok_or(Error)?;
 
@@ -157,7 +155,7 @@ impl<'initfs> InodeStruct<'initfs> {
         }
     }
     fn ty(&self) -> Option<InodeType> {
-        InodeType::try_from(self.inode.type_.get()).ok()
+        InodeType::try_from(self.inode.type_).ok()
     }
     pub fn kind(&self) -> InodeKind<'initfs> {
         let inner = *self;
@@ -174,22 +172,21 @@ impl<'initfs> InodeStruct<'initfs> {
 
 impl<'initfs> InitFs<'initfs> {
     pub fn new(base: &'initfs [u8], required_page_size: Option<u16>) -> Result<Self> {
-        let this = Self { base };
-
-        if base.len() < size_of::<Header>() {
+        if base.len() < size_of::<HeaderWire>() {
             return Err(Error);
         }
         if u32::try_from(base.len()).is_err() {
             return Err(Error);
         }
 
-        let header = this.get_header_assume_valid();
+        let header = Self::parse_header(base);
 
-        if header.magic != Magic(MAGIC) {
+        if header.magic != MAGIC {
             return Err(Error);
         }
 
-        let inode_table_offset = header.inode_table_offset.0.get();
+        let this = Self { base, header };
+        let inode_table_offset = header.inode_table_offset;
 
         if inode_table_offset < u32::from(Self::header_len_8()) {
             return Err(Error);
@@ -206,7 +203,7 @@ impl<'initfs> InitFs<'initfs> {
         }
 
         if let Some(required_page_size) = required_page_size
-            && header.page_size.get() != required_page_size
+            && header.page_size != required_page_size
         {
             return Err(Error);
         }
@@ -216,27 +213,31 @@ impl<'initfs> InitFs<'initfs> {
 
         Ok(this)
     }
+    fn parse_header(base: &[u8]) -> Header {
+        let header_wire = plain::from_bytes::<HeaderWire>(&base[..size_of::<HeaderWire>()])
+            .expect("expected header wire type to require no alignment, and size to be sufficient");
+        Header::from(*header_wire)
+    }
     fn get_header_assume_valid(&self) -> &Header {
-        plain::from_bytes::<Header>(&self.base[..size_of::<Header>()])
-            .expect("expected header type to require no alignment, and size to be sufficient")
+        &self.header
     }
     pub fn header(&self) -> &Header {
         self.get_header_assume_valid()
     }
     fn header_len_8() -> u8 {
-        size_of::<Header>()
+        size_of::<HeaderWire>()
             .try_into()
             .expect("expected header size to fit within u8")
     }
     fn inode_struct_len_8() -> u8 {
-        size_of::<InodeHeader>()
+        size_of::<InodeHeaderWire>()
             .try_into()
             .expect("expected inode struct size to fit within u8")
     }
     fn inode_table_offset_usize(&self) -> usize {
         // NOTE: We have already validated that the inode table fits within the initfs slice, and
         // that this length, which must fit within usize, also fits within u32.
-        self.get_header_assume_valid().inode_table_offset.0.get() as usize
+        self.get_header_assume_valid().inode_table_offset as usize
     }
     fn inode_table_end_usize(&self) -> usize {
         // NOTE: This follows the same reasoning as in inode_table_offset_usize(). The end offset
@@ -252,34 +253,35 @@ impl<'initfs> InitFs<'initfs> {
         self.base.len() as u32
     }
     fn inode_table_size(&self) -> u32 {
-        let count = self.get_header_assume_valid().inode_count.get();
+        let count = self.get_header_assume_valid().inode_count;
         let struct_size = Self::inode_struct_len_8();
 
         // NOTE: We know for a fact, that even the largest u8 (255) and the largest u16 (65536),
         // can only be approximately 2^24 at max.
         u32::wrapping_mul(u32::from(count), u32::from(struct_size))
     }
-    fn inode_table(&self) -> &'initfs [InodeHeader] {
+    fn inode_table(&self) -> &'initfs [InodeHeaderWire] {
         let inode_table_bytes = &self.base[self.inode_table_range()];
 
-        plain::slice_from_bytes::<InodeHeader>(inode_table_bytes)
-            .expect("expected inode struct alignment to be 1")
+        plain::slice_from_bytes::<InodeHeaderWire>(inode_table_bytes)
+            .expect("expected inode struct wire alignment to be 1")
     }
     pub fn root_inode(&self) -> Inode {
-        Inode(self.get_header_assume_valid().root_inode.get())
+        Inode(self.get_header_assume_valid().root_inode)
     }
     pub fn all_inodes(&self) -> impl Iterator<Item = Inode> {
         (0..self.inode_count()).map(Inode)
     }
 
     pub fn inode_count(&self) -> u16 {
-        self.get_header_assume_valid().inode_count.get()
+        self.get_header_assume_valid().inode_count
     }
     pub fn get_inode(&self, inode_id: Inode) -> Option<InodeStruct<'initfs>> {
+        let inode = self.inode_table().get(usize::from(inode_id.0))?;
         Some(InodeStruct {
             initfs: *self,
             inode_id,
-            inode: self.inode_table().get(usize::from(inode_id.0))?,
+            inode: InodeHeader::from(*inode),
         })
     }
 }

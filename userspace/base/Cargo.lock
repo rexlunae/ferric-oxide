@@ -2090,6 +2090,7 @@ name = "redox-initfs"
 version = "0.2.0"
 dependencies = [
  "plain",
+ "simple_endian",
 ]
 
 [[package]]
@@ -2103,6 +2104,7 @@ dependencies = [
  "pathdiff",
  "plain",
  "redox-initfs",
+ "simple_endian",
  "twox-hash",
 ]
 

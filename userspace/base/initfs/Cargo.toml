@@ -10,6 +10,9 @@ license = "MIT"
 
 [dependencies]
 plain.workspace = true
+# Little-endian wire records in `src/types.rs`. `io-std` stays off so the `no_std`
+# library and bootstrap keep building without `std`.
+simple_endian.workspace = true
 
 [lints]
 workspace = true
