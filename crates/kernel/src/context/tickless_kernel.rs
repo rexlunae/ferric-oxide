@@ -74,6 +74,7 @@ fn collect_sources(
     percpu: &PercpuBlock,
     idle: bool,
     token: &mut CleanLockToken,
+    event_fired: bool,
 ) -> DeadlineSources {
     let runqueue = {
         let run_queue = percpu.switch_internals.run_queue.lock();
@@ -89,6 +90,7 @@ fn collect_sources(
         timer: timer.and_then(|deadline| u64::try_from(deadline).ok()),
         idle,
         one_shot_available: arch::timer::backend().is_some(),
+        event_fired,
     }
 }
 
@@ -115,18 +117,21 @@ fn enabled() -> bool {
 
 /// Recomputes this CPU's next timer deadline and programs the one-shot timer.
 ///
-/// Call with interrupts disabled and no ordered lock held. Updates the per-CPU
-/// tick-suppression state and returns the selected plan, or `None` while the
-/// scheduler has not yet enabled tickless operation (`enable`), leaving the
-/// timer and fired flag to the boot selftest.
-pub(crate) fn refresh(token: &mut CleanLockToken) -> Option<TimerPlan> {
+/// Call with interrupts disabled and no ordered lock held. `event_fired` says
+/// the armed one-shot event's hardware interrupt has already fired, so its
+/// recorded deadline is stale even if the monotonic clock still reads slightly
+/// before it. Updates the per-CPU tick-suppression state and returns the
+/// selected plan, or `None` while the scheduler has not yet enabled tickless
+/// operation (`enable`), leaving the timer and fired flag to the boot selftest.
+pub(crate) fn refresh(token: &mut CleanLockToken, event_fired: bool) -> Option<TimerPlan> {
     let percpu = PercpuBlock::current();
     let mut state = percpu.one_shot.tickless.get();
     if !state.is_enabled() {
         return None;
     }
     let idle = current_is_idle(percpu);
-    let sources = collect_sources(percpu, idle, token);
+    let event_fired = event_fired || arch::timer::fired();
+    let sources = collect_sources(percpu, idle, token, event_fired);
     let mut event = KernelClockEvent;
     let plan = state.apply(&KernelClock, &mut event, sources)?;
     update_state(percpu, state);
@@ -186,22 +191,29 @@ fn leave_idle(update: impl FnOnce(&mut TicklessState)) {
 /// preemption's signal pass runs when the preempted context resumes (see
 /// [`preempt_with_signals`]).
 pub(crate) fn on_timer_fire() {
-    if !enabled() || !active() || !arch::timer::take_fired() {
+    if !enabled() || !active() || !arch::timer::fired() {
         return;
     }
+    // Keep the fired flag set until the refresh below consumes it: if
+    // `preempt_with_signals` switches away, the other context's refresh must
+    // see that the armed event already fired (its monotonic clock may still
+    // read slightly before the recorded deadline) instead of leaving the
+    // stale deadline covering the next event.
     // SAFETY: the timer interrupt handler runs with interrupts disabled on
     // this CPU and holds no ordered lock when it enters the scheduling path.
     let mut token = unsafe { CleanLockToken::new() };
     timeout::trigger(&mut token);
     preempt_with_signals(&mut token);
-    let Some(plan) = refresh(&mut token) else {
+    let Some(plan) = refresh(&mut token, arch::timer::fired()) else {
+        arch::timer::take_fired();
         return;
     };
     if plan.fire_now {
         timeout::trigger(&mut token);
         preempt_with_signals(&mut token);
-        let _ = refresh(&mut token);
+        let _ = refresh(&mut token, arch::timer::fired());
     }
+    arch::timer::take_fired();
 }
 
 /// Preempts and runs the signal pass on the outgoing context's resume path.
@@ -222,12 +234,12 @@ fn preempt_with_signals(token: &mut CleanLockToken) {
 
 /// Re-arms after a periodic fallback tick on a busy CPU.
 pub(crate) fn on_tick(token: &mut CleanLockToken) {
-    let Some(plan) = refresh(token) else {
+    let Some(plan) = refresh(token, false) else {
         return;
     };
     if matches!(plan.action, TimerAction::FireNow) {
         timeout::trigger(token);
-        let _ = refresh(token);
+        let _ = refresh(token, false);
     }
 }
 
@@ -235,7 +247,7 @@ pub(crate) fn on_tick(token: &mut CleanLockToken) {
 /// deadline was serviced synchronously (`true` means retry the idle loop
 /// instead of halting).
 pub(crate) fn before_halt(token: &mut CleanLockToken) -> bool {
-    let Some(plan) = refresh(token) else {
+    let Some(plan) = refresh(token, false) else {
         return false;
     };
     if plan.fire_now {

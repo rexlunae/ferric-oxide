@@ -20,10 +20,14 @@
 //! - The earliest pending deadline always wins, ordered by the wrapping
 //!   `sched-core` comparison; a deadline at or before `now` fires immediately
 //!   instead of arming a stale timer.
-//! - An already armed future deadline is kept when a later one is programmed,
-//!   so a periodic refresh cannot slide the one-shot forward; a wake or a
-//!   switch off the idle context clears tick suppression and the next
-//!   application re-arms the one-shot timer.
+//! - An already armed future deadline is kept when a later one is programmed
+//!   on a busy CPU, so a periodic refresh cannot slide the one-shot forward; a
+//!   wake or a switch off the idle context clears tick suppression and the next
+//!   application re-arms the one-shot timer. On an idle CPU an armed deadline
+//!   earlier than the selected wake deadline is obsolete (the busy preemption
+//!   deadline) and is replaced by the wake deadline, and an event whose
+//!   hardware interrupt already fired is replaced even when the monotonic
+//!   clock still reads slightly before the recorded deadline.
 //! - A CPU starts **disabled**: boot PIT and IPI ticks (`init_cpu`'s lateness
 //!   series and the BSP selftest) run before the scheduler owns the timer, so
 //!   [`TicklessState::apply`] does nothing until the scheduler loop calls
@@ -66,6 +70,9 @@ pub(crate) struct DeadlineSources {
     /// Whether this CPU has a one-shot timer backend. Without one the periodic
     /// tick must stay enabled as the fallback even while idle.
     pub(crate) one_shot_available: bool,
+    /// Whether the armed one-shot event already fired since it was programmed,
+    /// so its recorded deadline is stale even if `now` has not reached it yet.
+    pub(crate) event_fired: bool,
 }
 
 impl DeadlineSources {
@@ -125,13 +132,50 @@ pub(crate) fn armed_reached(now: u64, armed: Option<u64>) -> bool {
     }
 }
 
+/// Whether `armed` is strictly earlier than `deadline` on the wrapping
+/// timeline.
+fn armed_before(armed: u64, deadline: u64) -> bool {
+    let distance = deadline.wrapping_sub(armed);
+    distance != 0 && distance >> 63 == 0
+}
+
+/// Whether the currently armed deadline must be disarmed before programming
+/// the plan's `deadline`.
+///
+/// An armed deadline is stale when the hardware event already fired
+/// (`event_fired`, even if the monotonic clock still reads slightly before the
+/// recorded deadline) or when `now` has reached it. On an idle CPU a still
+/// future deadline earlier than the selected wake deadline is the obsolete
+/// busy preemption deadline, which must not cover the later wake.
+pub(crate) fn armed_stale(
+    now: u64,
+    armed: Option<u64>,
+    deadline: Option<u64>,
+    idle: bool,
+    event_fired: bool,
+) -> bool {
+    let Some(armed) = armed else {
+        return false;
+    };
+    if event_fired || armed_reached(now, Some(armed)) {
+        return true;
+    }
+    let Some(deadline) = deadline else {
+        return false;
+    };
+    idle && armed_before(armed, deadline)
+}
+
 /// Applies the plan for `sources` to `event`, reading `clock`.
 ///
 /// Uses `ferric_sched_core::program_next_deadline`, so redundant hardware
 /// writes are skipped, an immediate deadline disarms the event for the caller
 /// to serve, and an idle CPU with no deadlines leaves the event disarmed. A
-/// failed arm (the adapter's `ArmResult::Unsupported` leaves the event
-/// unarmed) never suppresses the periodic fallback tick.
+/// stale armed deadline (one already reached, already fired, or an obsolete
+/// earlier busy preemption deadline on an idle CPU) is disarmed first so a
+/// later or re-fired deadline reprograms the hardware instead of being treated
+/// as covered. A failed arm (the adapter's `ArmResult::Unsupported` leaves the
+/// event unarmed) never suppresses the periodic fallback tick.
 pub(crate) fn apply<C, E>(clock: &C, event: &mut E, sources: DeadlineSources) -> TimerPlan
 where
     C: ClockSource + ?Sized,
@@ -139,6 +183,16 @@ where
 {
     let now = clock.now();
     let plan = plan(now, sources);
+    let armed = event.armed_deadline();
+    if armed_stale(
+        now,
+        armed,
+        plan.deadline,
+        sources.idle,
+        sources.event_fired,
+    ) {
+        event.disarm();
+    }
     let action = program_next_deadline(clock, event, plan.deadline);
     let armed = match action {
         TimerAction::Arm { .. } => event.armed_deadline().is_some(),
@@ -249,6 +303,7 @@ mod tests {
             timer,
             idle,
             one_shot_available: true,
+            event_fired: false,
         }
     }
 
@@ -264,6 +319,8 @@ mod tests {
     struct RefreshEvent<'a> {
         clock: &'a FakeClock,
         armed: core::cell::Cell<Option<u64>>,
+        arms: core::cell::Cell<u32>,
+        disarms: core::cell::Cell<u32>,
     }
 
     impl<'a> RefreshEvent<'a> {
@@ -271,7 +328,17 @@ mod tests {
             Self {
                 clock,
                 armed: core::cell::Cell::new(None),
+                arms: core::cell::Cell::new(0),
+                disarms: core::cell::Cell::new(0),
             }
+        }
+
+        fn arm_count(&self) -> u32 {
+            self.arms.get()
+        }
+
+        fn disarm_count(&self) -> u32 {
+            self.disarms.get()
         }
     }
 
@@ -288,11 +355,14 @@ mod tests {
             });
             if !keep_existing {
                 self.armed.set(Some(deadline));
+                self.arms.set(self.arms.get() + 1);
             }
         }
 
         fn disarm(&mut self) {
-            self.armed.set(None);
+            if self.armed.replace(None).is_some() {
+                self.disarms.set(self.disarms.get() + 1);
+            }
         }
 
         fn armed_deadline(&self) -> Option<u64> {
@@ -481,6 +551,98 @@ mod tests {
         clock.set(first);
         assert!(armed_reached(clock.now(), event.armed_deadline()));
         assert!(!armed_reached(clock.now(), None));
+    }
+
+    #[test]
+    fn idle_plan_replaces_obsolete_busy_preemption_deadline() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // The busy CPU arms its fairness preemption deadline P.
+        let busy_plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
+        let preempt = busy_plan
+            .deadline
+            .expect("a busy plan has a preemption deadline");
+        assert_eq!(event.armed_deadline(), Some(preempt));
+
+        // Its last thread sleeps until a wake deadline W later than P. The
+        // idle plan selects W; the obsolete P must be replaced, not kept.
+        clock.advance(4_060_000);
+        assert!(!armed_reached(clock.now(), Some(preempt)));
+        let wake = preempt.wrapping_add(5_000_000);
+        let idle_plan = state
+            .apply(&clock, &mut event, sources(Some(wake), None, true))
+            .expect("enabled tickless plan");
+        assert_eq!(idle_plan.deadline, Some(wake));
+        assert_eq!(idle_plan.action, TimerAction::Arm { deadline: wake });
+        assert_eq!(event.armed_deadline(), Some(wake));
+        assert_ne!(event.armed_deadline(), Some(preempt));
+        assert_eq!(event.disarm_count(), 1);
+    }
+
+    #[test]
+    fn fired_event_before_clock_reaches_deadline_is_rearmed() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        let busy_plan = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
+        let fired_deadline = busy_plan
+            .deadline
+            .expect("a busy plan has a preemption deadline");
+        let arms_before = event.arm_count();
+
+        // The hardware event fired, but the monotonic clock (KVM/HPET
+        // conversion) still reads slightly before the recorded deadline.
+        clock.set(fired_deadline.wrapping_sub(1));
+        assert!(!armed_reached(clock.now(), Some(fired_deadline)));
+        let fired_sources = DeadlineSources {
+            event_fired: true,
+            ..sources(None, None, false)
+        };
+        let plan = state
+            .apply(&clock, &mut event, fired_sources)
+            .expect("enabled tickless plan");
+        let next = plan
+            .deadline
+            .expect("a busy plan has a preemption deadline");
+        assert_eq!(next, fired_deadline.wrapping_sub(1).wrapping_add(PREEMPT_INTERVAL_NS));
+        assert_eq!(event.armed_deadline(), Some(next));
+        assert_ne!(event.armed_deadline(), Some(fired_deadline));
+        assert_eq!(event.arm_count(), arms_before + 1);
+    }
+
+    #[test]
+    fn fired_event_is_rearmed_even_when_same_deadline_is_next() {
+        let clock = FakeClock::new(5_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+        let wake = 15_000;
+
+        event.arm_absolute(wake);
+        assert_eq!(event.armed_deadline(), Some(wake));
+        let arms_before = event.arm_count();
+
+        // The wake deadline's hardware event fired while the monotonic clock
+        // still reads just before it and the same wake is still pending. The
+        // event must be reprogrammed, not treated as already covering `wake`.
+        clock.set(wake - 1);
+        let fired_sources = DeadlineSources {
+            event_fired: true,
+            ..sources(Some(wake), None, true)
+        };
+        let plan = state
+            .apply(&clock, &mut event, fired_sources)
+            .expect("enabled tickless plan");
+        assert_eq!(plan.deadline, Some(wake));
+        assert_eq!(plan.action, TimerAction::Arm { deadline: wake });
+        assert_eq!(event.armed_deadline(), Some(wake));
+        assert_eq!(event.arm_count(), arms_before + 1);
     }
 
     #[test]

@@ -248,7 +248,10 @@ pub fn armed_deadline() -> Option<Nanos> {
 ///
 /// An already armed deadline later than `deadline` is overwritten by [`arm`];
 /// an earlier future deadline is kept, so refreshing a busy CPU with a later
-/// preemption deadline cannot slide the one-shot forward.
+/// preemption deadline cannot slide the one-shot forward. The tickless plan
+/// (`context::tickless::apply`) disarms a stale armed deadline first when the
+/// hardware event already fired or when an idle CPU selects a wake deadline
+/// later than an obsolete busy preemption deadline.
 #[cfg(feature = "time_tickless_idle")]
 pub fn rearm(deadline: Nanos) -> ArmResult {
     let now = Nanos::new(time::monotonic_now() as u64);
@@ -256,7 +259,9 @@ pub fn rearm(deadline: Nanos) -> ArmResult {
 }
 
 /// Arms the one-shot timer for a new scheduling event at `now`, keeping an
-/// earlier pending deadline and replacing one that `now` has already reached.
+/// earlier pending busy deadline and replacing one that `now` has already
+/// reached. The tickless plan disarms an already-fired or idle-obsolete
+/// deadline before calling this.
 #[cfg(feature = "time_tickless_idle")]
 pub fn arm_next(now: Nanos, deadline: Nanos) -> ArmResult {
     if crate::context::tickless::armed_reached(now.get(), armed_deadline().map(Nanos::get)) {
