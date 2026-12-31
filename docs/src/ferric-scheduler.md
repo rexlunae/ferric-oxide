@@ -1372,7 +1372,9 @@ tests and publish actual results, never this document.
   yield and block semantics, overrun charging, wake/yield abuse, arithmetic
   overflow, admission boundaries, best-effort progress and authority
   conservation/restoration on nested calls, cancellation, exit and server
-  death.
+  death. The CBS reservation state machine, per-CPU `sum(Q/P) <= 0.80`
+  admission and service-claim accounting are host-tested in
+  `crates/sched-core/src/reservation.rs`.
 - **Topology/placement fixtures.** Homogeneous, P/E/multiple-class, SMT on/off,
   shared caches, sparse ids, asymmetric NUMA distances, memory-only nodes,
   socket-with-two-nodes, malformed tables and absent HMAT/CPPC/hybrid leaves;
