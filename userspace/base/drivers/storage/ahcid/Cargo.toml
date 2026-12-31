@@ -5,7 +5,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-byteorder = "1.2"
 log.workspace = true
 redox_syscall = { workspace = true, features = ["std"] }
 
@@ -15,6 +14,7 @@ driver-block = { path = "../driver-block" }
 pcid = { path = "../../pcid" }
 libredox.workspace = true
 redox_event.workspace = true
+simple_endian.workspace = true
 
 [lints]
 workspace = true

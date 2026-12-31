@@ -72,7 +72,6 @@ dependencies = [
 name = "ahcid"
 version = "0.1.0"
 dependencies = [
- "byteorder",
  "common",
  "daemon",
  "driver-block",
@@ -81,6 +80,7 @@ dependencies = [
  "pcid",
  "redox_event",
  "redox_syscall 0.9.4",
+ "simple_endian",
 ]
 
 [[package]]
