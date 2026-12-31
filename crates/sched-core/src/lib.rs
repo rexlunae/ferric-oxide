@@ -18,6 +18,13 @@
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
 //!
+//! The [`clock`] module defines the portable monotonic [`ClockSource`] and
+//! per-CPU one-shot [`ClockEvent`] traits plus the deadline arithmetic that
+//! turns the next pending deadline into a disarm, an exact absolute arm or an
+//! immediate firing, safely across `u64` wraparound. Its `test_support` fakes
+//! cover host tests; hardware backends and the shared deadline service remain
+//! kernel work.
+//!
 //! # Examples
 //!
 //! ```
@@ -41,10 +48,14 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod clock;
 #[cfg(feature = "alloc")]
 pub mod runqueue;
 pub mod wakeup;
 
+pub use clock::{
+    ClockEvent, ClockSource, TimerAction, deadline_action, earliest_deadline, program_next_deadline,
+};
 #[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
 
