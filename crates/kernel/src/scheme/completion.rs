@@ -1,7 +1,8 @@
 //! Completion ownership for a blocked kernel-to-user scheme call.
 //!
-//! [`UserInner::call_inner`](super::user::UserInner) parks the calling context
-//! while a scheme handler owns the request. [`BlockedCall`] binds the shared
+//! [`UserInner::call_inner`](crate::scheme::user::UserInner) parks the calling context
+//! while a scheme handler owns the request.
+//! [`BlockedCall`](crate::scheme::completion::BlockedCall) binds the shared
 //! [`ferric_sched_core::completion::SchemeRequest`] ownership state machine to
 //! that path: dispatch hands the request to the handler, a caller wake or
 //! signal moves it to `CancelRequested`, and the handler's reply completes or

@@ -49,10 +49,10 @@ mod ibpb_policy;
 mod idle;
 #[path = "../src/sync/records.rs"]
 mod records;
-#[cfg(test)]
-mod scheme_completion;
 #[path = "../src/context/reweight.rs"]
 mod reweight;
+#[cfg(test)]
+mod scheme_completion;
 #[path = "../src/sync/spin_wait.rs"]
 mod spin_wait;
 #[path = "../src/memory/tlb.rs"]

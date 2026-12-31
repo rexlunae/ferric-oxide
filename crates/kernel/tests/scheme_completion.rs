@@ -56,9 +56,7 @@ fn stale_wakes_cannot_rearm_a_completed_or_released_call() {
     );
 
     let mut cancelled = BlockedCall::dispatched();
-    cancelled
-        .request_cancel()
-        .expect("request cancellation");
+    cancelled.request_cancel().expect("request cancellation");
     assert_eq!(
         cancelled.request_cancel(),
         Err(CompletionError::CancelPending)
