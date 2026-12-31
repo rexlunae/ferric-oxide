@@ -45,21 +45,39 @@ impl ClockSource for KernelClock {
 }
 
 /// This CPU's one-shot local APIC timer as a `ferric_sched_core` clock event.
-struct KernelClockEvent;
+struct KernelClockEvent {
+    fired: bool,
+}
+
+impl KernelClockEvent {
+    const fn new() -> Self {
+        Self { fired: false }
+    }
+}
 
 impl ClockEvent for KernelClockEvent {
     fn arm_absolute(&mut self, deadline: u64) {
-        // `ArmResult::Unsupported` leaves the event disarmed; `apply` reads the
-        // armed deadline back and then keeps the periodic tick enabled.
-        let _ = arch::timer::rearm(Nanos::new(deadline));
+        // `ArmResult::Unsupported` leaves the event disarmed; `arm_fired` stays
+        // false and `apply` keeps the periodic tick enabled. A deadline that
+        // expired during the rearm returns `Fired` with nothing armed, which
+        // `arm_fired` exposes so `apply` serves it immediately.
+        self.fired = matches!(
+            arch::timer::rearm(Nanos::new(deadline)),
+            arch::timer::ArmResult::Fired
+        );
     }
 
     fn disarm(&mut self) {
+        self.fired = false;
         arch::timer::disarm();
     }
 
     fn armed_deadline(&self) -> Option<u64> {
         arch::timer::armed_deadline().map(Nanos::get)
+    }
+
+    fn arm_fired(&self) -> bool {
+        self.fired
     }
 }
 
@@ -132,7 +150,7 @@ pub(crate) fn refresh(token: &mut CleanLockToken, event_fired: bool) -> Option<T
     let idle = current_is_idle(percpu);
     let event_fired = event_fired || arch::timer::fired();
     let sources = collect_sources(percpu, idle, token, event_fired);
-    let mut event = KernelClockEvent;
+    let mut event = KernelClockEvent::new();
     let plan = state.apply(&KernelClock, &mut event, sources)?;
     update_state(percpu, state);
     Some(plan)

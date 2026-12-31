@@ -174,8 +174,10 @@ pub(crate) fn armed_stale(
 /// stale armed deadline (one already reached, already fired, or an obsolete
 /// earlier busy preemption deadline on an idle CPU) is disarmed first so a
 /// later or re-fired deadline reprograms the hardware instead of being treated
-/// as covered. A failed arm (the adapter's `ArmResult::Unsupported` leaves the
-/// event unarmed) never suppresses the periodic fallback tick.
+/// as covered. An arm that finds its deadline already due fires it immediately
+/// (`ClockEvent::arm_fired`), so it becomes an immediate fire instead of an
+/// armed hardware timer. A failed arm (the adapter's `ArmResult::Unsupported`
+/// leaves the event unarmed) never suppresses the periodic fallback tick.
 pub(crate) fn apply<C, E>(clock: &C, event: &mut E, sources: DeadlineSources) -> TimerPlan
 where
     C: ClockSource + ?Sized,
@@ -187,11 +189,15 @@ where
     if armed_stale(now, armed, plan.deadline, sources.idle, sources.event_fired) {
         event.disarm();
     }
-    let action = program_next_deadline(clock, event, plan.deadline);
+    let mut action = program_next_deadline(clock, event, plan.deadline);
+    let fired_arm = matches!(action, TimerAction::Arm { .. }) && event.arm_fired();
     let armed = match action {
-        TimerAction::Arm { .. } => event.armed_deadline().is_some(),
+        TimerAction::Arm { .. } => event.armed_deadline().is_some() && !fired_arm,
         _ => true,
     };
+    if fired_arm {
+        action = TimerAction::FireNow;
+    }
     TimerPlan {
         action,
         suppress_tick: plan.suppress_tick && armed,
@@ -375,6 +381,49 @@ mod tests {
 
         fn armed_deadline(&self) -> Option<u64> {
             None
+        }
+    }
+
+    /// A one-shot event whose arm rechecks the clock like `timer::arm`: a
+    /// deadline that expires between `program_next_deadline`'s clock read and
+    /// this second read clears the armed deadline and reports an immediate
+    /// fire (`ArmResult::Fired` in the kernel adapter).
+    struct ExpiringEvent<'a> {
+        clock: &'a FakeClock,
+        armed: core::cell::Cell<Option<u64>>,
+        fired: core::cell::Cell<bool>,
+    }
+
+    impl<'a> ExpiringEvent<'a> {
+        fn new(clock: &'a FakeClock) -> Self {
+            Self {
+                clock,
+                armed: core::cell::Cell::new(None),
+                fired: core::cell::Cell::new(false),
+            }
+        }
+    }
+
+    impl ClockEvent for ExpiringEvent<'_> {
+        fn arm_absolute(&mut self, deadline: u64) {
+            // The second clock read in `timer::arm` sees the deadline reached,
+            // so no hardware event is programmed and nothing stays armed.
+            self.clock.set(deadline);
+            self.armed.set(None);
+            self.fired.set(true);
+        }
+
+        fn disarm(&mut self) {
+            self.armed.set(None);
+            self.fired.set(false);
+        }
+
+        fn armed_deadline(&self) -> Option<u64> {
+            self.armed.get()
+        }
+
+        fn arm_fired(&self) -> bool {
+            self.fired.get()
         }
     }
 
@@ -676,6 +725,34 @@ mod tests {
         assert_eq!(plan.action, TimerAction::Arm { deadline: 5_000 });
         assert!(!plan.suppress_tick);
         assert!(!state.tick_suppressed());
+    }
+
+    #[test]
+    fn deadline_expiring_between_plan_and_arm_fires_now_without_suppressing_tick() {
+        let clock = FakeClock::new(1_000);
+        let mut event = ExpiringEvent::new(&clock);
+        let mut state = enabled_state();
+        let wake = 5_000;
+
+        // `program_next_deadline` reads 1_000 and selects Arm{wake}; the
+        // event's arm reads a clock that has reached `wake` before programming
+        // hardware, as `timer::arm` does when the deadline expires during
+        // replacement.
+        let plan = state
+            .apply(&clock, &mut event, sources(Some(wake), None, true))
+            .expect("enabled tickless plan");
+
+        assert_eq!(clock.now(), wake);
+        assert_eq!(plan.deadline, Some(wake));
+        assert_eq!(plan.action, TimerAction::FireNow);
+        assert!(plan.fire_now, "an expired arm must be served immediately");
+        assert!(!plan.suppress_tick);
+        assert!(!state.tick_suppressed());
+        assert_eq!(event.armed_deadline(), None);
+        assert!(!matches!(
+            (plan.action, plan.fire_now, plan.suppress_tick),
+            (TimerAction::Arm { .. }, false, true)
+        ));
     }
 
     #[test]

@@ -199,7 +199,7 @@ fn countdown_window(window_ticks: u64) -> (Sample, Sample) {
 /// for this deadline, [`ArmResult::Covered`] when an equal or earlier
 /// deadline is already armed, and [`ArmResult::Unsupported`] when this CPU
 /// has no one-shot timer. An already-due deadline is never discarded: it
-/// fires immediately ([`ArmResult::Fired`]).
+/// fires immediately ([`ArmResult::Fired`]) and leaves no armed deadline.
 pub fn arm(deadline: Nanos) -> ArmResult {
     let Some(backend) = backend() else {
         return ArmResult::Unsupported;
@@ -216,13 +216,16 @@ pub fn arm(deadline: Nanos) -> ArmResult {
     // `time::OFFSET` the way every other caller does.
     let now = Nanos::new(time::monotonic_now() as u64);
     if now.at_or_past(deadline) {
-        // Past-deadline handling: never discard an already-due event. The
-        // handler's interrupt may be in flight; the fired flag makes the
-        // delivery idempotent.
+        // Past-deadline handling: never discard an already-due event. No
+        // hardware event is programmed for it, so clear the armed deadline
+        // (and cancel any earlier programming) instead of leaving callers with
+        // an armed cell that no timer will fire. The handler's interrupt may
+        // be in flight; the fired flag makes the delivery idempotent.
         percpu
             .one_shot
             .late_ns
             .set(now.elapsed_since(deadline).get());
+        disarm();
         percpu.one_shot.fired.store(true, Ordering::Release);
         return ArmResult::Fired;
     }
@@ -347,7 +350,8 @@ pub enum ArmResult {
     Reprogrammed,
     /// An equal or earlier deadline is already armed; nothing to do.
     Covered,
-    /// The deadline was already due when armed; it fired at once.
+    /// The deadline was already due when armed; it fired at once and no
+    /// deadline remains armed in hardware.
     Fired,
     /// This CPU has no one-shot timer.
     Unsupported,

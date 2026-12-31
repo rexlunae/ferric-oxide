@@ -182,8 +182,11 @@ into a Perfetto timeline.
 The portable half of Phase S timekeeping lives in `crates/sched-core/src/clock.rs`
 and is host-tested without hardware. `ClockSource` exposes a continuous
 monotonic `now()` in nanoseconds, and `ClockEvent` is the per-CPU absolute
-one-shot timer with `arm_absolute(deadline)`, `disarm()` and
-`armed_deadline()`. Neither trait depends on the kernel or a timer backend.
+one-shot timer with `arm_absolute(deadline)`, `disarm()`, `armed_deadline()`
+and `arm_fired()`. An arm that finds its deadline already due clears the armed
+deadline and reports `arm_fired()`, so the tickless plan treats it as an
+immediate fire instead of an armed hardware timer. Neither trait depends on the
+kernel or a timer backend.
 
 `deadline_action(now, next_deadline)` computes the timer action from the
 scheduler's earliest pending deadline:
