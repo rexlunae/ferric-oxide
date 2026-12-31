@@ -1039,12 +1039,15 @@ A reservation carries:
               |  RUNNING   |--- budget overrun: charge whole interval, throttle
               +------------+
                  |
-                 +-- work done and queue empty --> INACTIVE (no budget carried)
+                 +-- work done and queue empty --> INACTIVE (q, d preserved until d)
 ```
 
-- **Wake/reset.** When the reservation becomes active from inactive (work
-  arrives with no backlog) it starts a fresh cycle: remaining budget `q = Q`
-  and absolute deadline `d = release_time + D` (with `D = P` initially). A
+- **Wake/reset.** When the reservation has no unexpired cycle, becoming active
+  from inactive (work arrives at or after `d` with no backlog) starts a fresh
+  cycle: remaining budget `q = Q` and absolute deadline `d = release_time + D`
+  (with `D = P` initially). A wake before `d` after the queue emptied resumes
+  the preserved cycle with its remaining `q` and `d`, so back-to-back jobs in
+  one period share the same budget cap and cannot exceed Q per period P. A
   wake that finds the reservation already active with backlog does not reset Q
   or move d earlier; it joins the current cycle. This prevents wake/reset
   loops from minting budget.
@@ -1052,9 +1055,10 @@ A reservation carries:
   to Q and the next deadline is `d + P`, without carrying over unused budget
   (unused-budget reclaim is deferred). If work is pending it stays/becomes
   eligible; if none is pending it becomes inactive so a later wake starts a
-  fresh cycle. Only one replenishment is pending at a time initially; missed
-  replenishments are reported and healed at admission/accounting rather than
-  queued forever.
+  fresh cycle. A cycle that finished before `d` is suspended inactive with its
+  remaining `q` and `d` preserved until `d`, then expires. Only one
+  replenishment is pending at a time initially; missed replenishments are
+  reported and healed at admission/accounting rather than queued forever.
 - **Throttle.** When q reaches zero with work remaining, the reservation is
   removed from the eligible set and a one-shot budget-expiry event is armed at
   d even if it is the only runnable entity. It cannot run again until
@@ -1066,10 +1070,14 @@ A reservation carries:
   does not move d; the reservation requeues for the same deadline. Yielding in
   a loop cannot create budget.
 - **Block/await.** Blocking or waiting on I/O ends the current execution slice
-  but preserves the remaining q and d. Blocked time does not manufacture
-  budget and returning from IPC does not replenish it. Only replenishment at d
-  restores Q; becoming inactive at replenishment lets the next release start a
-  new cycle, so repeated block/wake I/O cannot amplify budget.
+  but preserves the remaining q and d. A block recorded after measured
+  execution exhausted the budget (the reservation is already throttled) is
+  still accepted and clears pending work, so replenishment does not make the
+  blocked reservation runnable until an explicit wake. Blocked time does not
+  manufacture budget and returning from IPC does not replenish it. Only
+  replenishment at d restores Q; becoming inactive at replenishment lets the
+  next release start a new cycle, so repeated block/wake I/O cannot amplify
+  budget.
 - **Overrun/missed deadline.** Actual execution is charged through kernel
   entry/exit, context switches, direct IPC handoffs and async worker steps;
   overrun beyond Q is recorded and throttled. A completed-or-pending job whose

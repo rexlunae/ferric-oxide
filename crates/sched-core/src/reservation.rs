@@ -12,9 +12,12 @@
 //! running, turns throttled when `q` reaches zero with work pending, and
 //! replenishes at `d` (`q = Q`, `d += P`) without carrying unused budget.
 //! Yield keeps `q` and `d`; block keeps `q` and `d` but is not eligible until
-//! the next wake; work done and queue empty becomes inactive with no budget
-//! carried. Budget arithmetic uses checked admission values and saturating
-//! runtime arithmetic.
+//! the next wake, including a block recorded after budget exhaustion. Work
+//! done and queue empty becomes inactive while its period is still open: the
+//! remaining `q` and `d` are preserved so a wake before `d` resumes the same
+//! cycle, and only a cycle past `d` starts fresh with `q = Q` and
+//! `d = release + D`. Budget arithmetic uses checked admission values and
+//! saturating runtime arithmetic.
 //!
 //! [`CpuAdmissions`] enforces the per-CPU initial ceiling `sum(Q/P) <= 0.80`
 //! exactly with rational arithmetic, rejects duplicate ownership, soft-only
@@ -260,7 +263,9 @@ impl ReservationProfile {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ReservationState {
-    /// No active cycle; the next wake starts a fresh budget and deadline.
+    /// No active cycle. A cycle that finished before its deadline keeps its
+    /// remaining budget and deadline until `d`, so a wake before `d` resumes
+    /// it; a wake at or after `d` starts a fresh budget and deadline.
     Inactive,
     /// Eligible with positive remaining budget and (when pending) a deadline.
     Active,
@@ -468,6 +473,10 @@ impl Reservation {
     }
 
     /// Returns the remaining budget `q` in the current cycle.
+    ///
+    /// While `Inactive`, this is the unused budget of a cycle that finished
+    /// before its deadline and is preserved until a wake resumes it or `d`
+    /// expires; it is zero once no cycle is suspended.
     pub const fn remaining(&self) -> Duration {
         Duration::from_nanos(self.remaining)
     }
@@ -477,7 +486,8 @@ impl Reservation {
     /// While `Active` or `Running`, a one-shot replenishment event belongs at
     /// `d`; while `Throttled`, the budget-expiry event remains armed at `d`
     /// even when this is the only runnable entity. Returns `None` when
-    /// `Inactive`.
+    /// `Inactive`; a finished cycle may still preserve its budget and deadline
+    /// internally for a wake before `d`, but no timer event is armed.
     pub const fn deadline(&self) -> Option<u128> {
         match self.state {
             ReservationState::Inactive => None,
@@ -506,22 +516,36 @@ impl Reservation {
 
     /// Wakes the reservation at monotonic time `now`.
     ///
-    /// From `Inactive`, this starts a fresh cycle: `q = Q` and
-    /// `d = now + D`. If the reservation is already active with backlog, or is
-    /// running or throttled, the wake joins the current cycle without resetting
-    /// budget or moving `d` earlier. A blocked reservation joins its preserved
-    /// cycle; if its deadline passed while blocked, replenishment made it
-    /// inactive first, so this starts a new cycle.
+    /// From `Inactive`, this resumes the preserved cycle when the previous
+    /// cycle finished before its deadline and `now < d`, keeping its remaining
+    /// budget and deadline; a preserved cycle with no remaining budget resumes
+    /// as `Throttled` until `d`. Otherwise it starts a fresh cycle: `q = Q`
+    /// and `d = now + D`. If the reservation is already active with backlog,
+    /// or is running or throttled, the wake joins the current cycle without
+    /// resetting budget or moving `d` earlier. A blocked reservation joins its
+    /// preserved cycle; if its deadline passed while blocked, replenishment
+    /// made it inactive first, so this starts a new cycle.
     pub fn wake(&mut self, now: u128) {
         self.service_deadlines(now, true);
         match self.state {
             ReservationState::Inactive => {
-                self.pending = true;
-                self.state = ReservationState::Active;
-                self.remaining = self.params.budget_nanos;
-                self.deadline = now.saturating_add(u128::from(self.params.deadline_nanos));
-                self.eligible_since = Some(now);
-                self.add_requested(1);
+                if self.deadline != 0 && now < self.deadline {
+                    self.pending = true;
+                    if self.remaining > 0 {
+                        self.state = ReservationState::Active;
+                        self.eligible_since = Some(now);
+                    } else {
+                        self.state = ReservationState::Throttled;
+                        self.eligible_since = None;
+                    }
+                } else {
+                    self.pending = true;
+                    self.state = ReservationState::Active;
+                    self.remaining = self.params.budget_nanos;
+                    self.deadline = now.saturating_add(u128::from(self.params.deadline_nanos));
+                    self.eligible_since = Some(now);
+                    self.add_requested(1);
+                }
             }
             ReservationState::Active => {
                 if !self.pending {
@@ -622,17 +646,23 @@ impl Reservation {
 
     /// Ends a running slice by blocking or waiting on I/O at `now`.
     ///
-    /// The remaining budget `q` and deadline `d` are preserved, but the
-    /// reservation is no longer eligible until it wakes. If replenishment at
-    /// `d` finds no pending work, the reservation becomes `Inactive` so a
-    /// later release starts a fresh cycle.
+    /// A block recorded while already `Throttled` is accepted so an I/O wait
+    /// that consumed the last of the budget is not lost: the reservation stops
+    /// being pending and cannot become runnable at replenishment until an
+    /// explicit wake. The remaining budget `q` and deadline `d` are preserved,
+    /// but the reservation is no longer eligible until it wakes. If
+    /// replenishment at `d` finds no pending work, the reservation becomes
+    /// `Inactive` so a later release starts a fresh cycle.
     ///
     /// # Errors
     ///
     /// Returns [`ReservationError::NotRunning`] unless the reservation is
-    /// `Running`.
+    /// `Running` or `Throttled`.
     pub fn block(&mut self, now: u128) -> Result<(), ReservationError> {
-        if self.state != ReservationState::Running {
+        if !matches!(
+            self.state,
+            ReservationState::Running | ReservationState::Throttled
+        ) {
             return Err(ReservationError::NotRunning(self.state));
         }
         self.service_deadlines(now, true);
@@ -642,8 +672,12 @@ impl Reservation {
         Ok(())
     }
 
-    /// Marks work done and the queue empty at `now`, becoming `Inactive` with
-    /// no budget carried.
+    /// Marks work done and the queue empty at `now`, becoming `Inactive`.
+    ///
+    /// When `now < d`, the remaining budget `q` and deadline `d` are preserved
+    /// in the inactive reservation so a wake before `d` resumes the same cycle
+    /// instead of granting a fresh budget; once `d` is reached the suspended
+    /// cycle expires and a later wake starts fresh with no budget carried.
     ///
     /// Deadline boundaries strictly before `now` with pending work are
     /// reported and healed as missed deadlines before the reservation becomes
@@ -655,9 +689,11 @@ impl Reservation {
         }
         self.state = ReservationState::Inactive;
         self.pending = false;
-        self.remaining = 0;
         self.eligible_since = None;
-        self.deadline = 0;
+        if self.deadline <= now {
+            self.remaining = 0;
+            self.deadline = 0;
+        }
     }
 
     /// Services deadline replenishment or budget expiry through `now`.
@@ -683,6 +719,10 @@ impl Reservation {
     // completion exactly at its deadline on time.
     fn service_deadlines(&mut self, now: u128, inclusive: bool) {
         if self.state == ReservationState::Inactive {
+            if self.deadline != 0 && now >= self.deadline {
+                self.remaining = 0;
+                self.deadline = 0;
+            }
             return;
         }
         let due = if inclusive {
@@ -1092,8 +1132,113 @@ mod tests {
 
         reservation.finish(15);
         assert_eq!(reservation.state(), ReservationState::Inactive);
+        // The finished cycle keeps its unused budget until its deadline.
+        assert_eq!(reservation.remaining(), Duration::from_nanos(4));
+        assert_eq!(reservation.deadline(), None);
+        reservation.tick(20);
+        assert_eq!(reservation.state(), ReservationState::Inactive);
         assert_eq!(reservation.remaining(), Duration::ZERO);
         assert_eq!(reservation.deadline(), None);
+    }
+
+    #[test]
+    fn repeated_finish_wake_within_period_never_exceeds_budget() {
+        let mut reservation = reservation(4, 10);
+        reservation.wake(0);
+        assert_eq!(reservation.stats().requested(), Duration::from_nanos(4));
+
+        // Drain the full budget through four short finish/wake jobs inside
+        // period [0, 10). Each wake must resume the preserved cycle rather
+        // than mint a fresh Q.
+        for slot in 0..4u128 {
+            let start = slot * 2;
+            if slot > 0 {
+                reservation.wake(start);
+            }
+            reservation.dispatch(start).unwrap();
+            reservation.account(start, Duration::from_nanos(1)).unwrap();
+            reservation.finish(start + 1);
+            assert_eq!(reservation.state(), ReservationState::Inactive);
+            assert_eq!(
+                reservation.remaining(),
+                Duration::from_nanos(4 - (slot as u64 + 1))
+            );
+            assert_eq!(reservation.deadline(), None);
+            assert!(!reservation.is_eligible());
+        }
+        assert_eq!(reservation.stats().consumed(), Duration::from_nanos(4));
+        assert_eq!(reservation.stats().requested(), Duration::from_nanos(4));
+
+        // A fifth wake before the period ends must not obtain budget.
+        reservation.wake(8);
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), Some(10));
+        assert!(!reservation.is_eligible());
+        assert_eq!(
+            reservation.dispatch(8),
+            Err(ReservationError::NotEligible(ReservationState::Throttled))
+        );
+
+        // The next period starts with exactly Q again.
+        reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(4));
+        assert_eq!(reservation.deadline(), Some(20));
+        assert_eq!(reservation.stats().requested(), Duration::from_nanos(8));
+
+        let before = reservation.stats().consumed();
+        reservation.dispatch(10).unwrap();
+        reservation.account(11, Duration::from_nanos(1)).unwrap();
+        reservation.finish(11);
+        reservation.wake(12);
+        reservation.dispatch(12).unwrap();
+        reservation.account(13, Duration::from_nanos(1)).unwrap();
+        reservation.finish(13);
+        let charged = reservation.stats().consumed() - before;
+        assert!(charged <= Duration::from_nanos(4));
+    }
+
+    #[test]
+    fn block_after_budget_exhaustion_stays_blocked_through_replenishment() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.account(3, Duration::from_nanos(3)).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.deadline(), Some(10));
+
+        // The thread used its last budget and then blocked on I/O.
+        reservation.block(3).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), Some(10));
+        assert!(!reservation.is_eligible());
+        assert_eq!(
+            reservation.dispatch(3),
+            Err(ReservationError::NotEligible(ReservationState::Active))
+        );
+
+        // Replenishment must not make the blocked reservation runnable.
+        reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Inactive);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), None);
+        assert!(!reservation.is_eligible());
+        assert_eq!(
+            reservation.dispatch(10),
+            Err(ReservationError::NotEligible(ReservationState::Inactive))
+        );
+        reservation.tick(20);
+        assert_eq!(reservation.state(), ReservationState::Inactive);
+        assert!(!reservation.is_eligible());
+
+        // Only an explicit wake makes it runnable again.
+        reservation.wake(21);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(31));
+        assert!(reservation.is_eligible());
     }
 
     #[test]
