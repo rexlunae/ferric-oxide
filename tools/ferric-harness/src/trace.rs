@@ -14,7 +14,8 @@
 //! afterwards.
 //!
 //! When `follow` has stopped, [`CaptureFiles::read`] notes whether its capture directory is
-//! whole (no `INCOMPLETE` marker, a `stats.end`), for the verdict's `trace` check.
+//! whole (no `INCOMPLETE` marker, a `stats.end`) and how many records its `stats.start` and
+//! `stats.end` snapshots say were lost, for the verdict's `trace` check.
 //!
 //! The `ferric-trace` binary is found with `--ferric-trace`, on `PATH`, or as
 //! `target/<profile>/ferric-trace` in the checkout (the newest). It is only needed in trace
@@ -133,22 +134,42 @@ pub struct FollowExit {
     pub killed: bool,
 }
 
-/// What a capture directory held once `follow` had stopped: whether it is whole.
+/// What a capture directory held once `follow` had stopped: whether it is whole and how many
+/// records it lost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureFiles {
     /// The `INCOMPLETE` marker is still there: `follow` failed or was killed.
     pub incomplete: bool,
     /// `stats.end` was written, which `follow` does only when it reaches its end.
     pub stats_end: bool,
+    /// Records lost before the capture's first poll, from `stats.start`, summed over CPUs.
+    #[serde(default)]
+    pub lost_before: u64,
+    /// Records lost while the capture ran, `stats.end` minus `stats.start`, summed over CPUs.
+    #[serde(default)]
+    pub lost_during: u64,
 }
 
 impl CaptureFiles {
     /// Looks at the capture directory `dir` (a missing directory has neither file).
     pub fn read(dir: &Path) -> Self {
+        let losses = ferric_trace_cli::counts::losses(std::slice::from_ref(&dir.to_path_buf()));
+        let (lost_before, lost_during) = losses
+            .values()
+            .fold((0u64, 0u64), |(before, during), &(b, d)| {
+                (before.saturating_add(b), during.saturating_add(d))
+            });
         Self {
             incomplete: dir.join(capture::INCOMPLETE).exists(),
             stats_end: dir.join(capture::STATS_END).is_file(),
+            lost_before,
+            lost_during,
         }
+    }
+
+    /// Records lost by the capture, before and during it.
+    pub fn lost(self) -> u64 {
+        self.lost_before.saturating_add(self.lost_during)
     }
 
     /// Whether the capture is whole: no `INCOMPLETE` marker, and a `stats.end`.
@@ -287,7 +308,29 @@ mod tests {
         assert!(partial.incomplete && !partial.stats_end && !partial.complete());
         fs::write(dir.join("stats.end"), "").expect("write");
         fs::remove_file(dir.join("INCOMPLETE")).expect("remove");
-        assert!(CaptureFiles::read(&dir).complete());
+        let whole = CaptureFiles::read(&dir);
+        assert!(whole.complete());
+        assert_eq!(whole.lost(), 0);
+    }
+
+    #[test]
+    fn capture_files_read_losses_from_stats_snapshots() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("trace");
+        fs::create_dir(&dir).expect("mkdir");
+        fs::write(
+            dir.join("stats.start"),
+            "cpu 0 pending 0 lost 5\ncpu 1 pending 0 lost 1\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.join("stats.end"),
+            "cpu 0 pending 0 lost 7\ncpu 1 pending 0 lost 1\n",
+        )
+        .expect("write");
+        let files = CaptureFiles::read(&dir);
+        assert_eq!((files.lost_before, files.lost_during), (6, 2));
+        assert_eq!(files.lost(), 8);
     }
 
     #[test]

@@ -16,8 +16,9 @@
 //!   `ferric-trace follow` reads from the host ([`trace`]); a normal-mode run fails if the
 //!   kernel prints any `trace:` line;
 //! - **measurement**: boot milestones, test markers and `FERRIC_BENCH` records, host thread
-//!   CPU time and KVM statistics, a verdict, and `report.json` ([`observe`], [`markers`],
-//!   [`stats`], [`verdict`], [`report`]), with paired A/B comparison across runs.
+//!   CPU time and KVM statistics, scheduler counters and wake-to-run latency from trace-mode
+//!   captures, a verdict, and `report.json` ([`observe`], [`markers`], [`stats`],
+//!   [`scheduler`], [`verdict`], [`report`]), with paired A/B comparison across runs.
 //!
 //! [`session::Session`] is a running guest; [`control`] serves it to the command-line
 //! client from a supervisor process; [`scenario`] runs scripted steps against it.
@@ -69,6 +70,7 @@ pub mod qmp;
 pub mod report;
 pub mod rundir;
 pub mod scenario;
+pub mod scheduler;
 pub mod screen;
 pub mod serial;
 pub mod session;

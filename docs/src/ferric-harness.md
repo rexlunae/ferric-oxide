@@ -4,7 +4,8 @@
 and drives it from the host. It reads the serial console with host timestamps,
 takes screenshots and reads the text consoles from them, sends keyboard and
 pointer input, passes a boot environment to the bootloader, and records boot
-milestones, test and benchmark lines, and host CPU and KVM statistics. Each run
+milestones, test and benchmark lines, host CPU and KVM statistics, and in trace
+mode scheduler counters and wake-to-run latency from the host rings. Each run
 ends with a verdict and a `report.json`, and the `report` command compares two
 groups of runs pair by pair.
 
@@ -274,8 +275,20 @@ The report (`schema` 1) has these fields:
   counters, and the CPU time of every other QEMU thread.
 - `trace`: the host-ring announcement, each capture with the exit status of
   `follow` and whether its directory was whole (`files`: an `INCOMPLETE`
-  marker, a `stats.end`), and why an automatic start of `follow` failed
-  (`start_failures`), in trace mode only.
+  marker, a `stats.end`, and the `lost_before`/`lost_during` records from
+  `stats.start` and `stats.end`), and why an automatic start of `follow`
+  failed (`start_failures`), in trace mode only.
+- `scheduler`: the scheduler summary from the run's whole trace-mode captures
+  (`captures`, `context_switches` from `sched.switch`, `wake_ups` from
+  `sched.wake_run`, and `wake_latency` with `p50_ns`, `p90_ns`, `p99_ns`).
+  Captures are summed only when their record windows do not overlap: a later
+  capture whose first record on any CPU is at or before an earlier capture's
+  last record (as after `trace-stop` then `trace-start`, which re-reads the
+  ring's retained records) is refused. It is absent in normal mode, when no
+  capture held scheduler events, when a whole capture could not be decoded,
+  when any capture lost records, or when captures overlap (the error is
+  logged). A capture whose `clock` file has no tick length still
+  counts switches and wake-ups but contributes no latency sample.
 - `scenario`: each step with its start time, duration and detail (scenario runs
   only). A `send-secret` step is described as `send <redacted N bytes>`.
 
@@ -313,11 +326,19 @@ binary, and `--mode` chooses between the two kernels:
   have announced its host rings; it does not when it refused the ring size or
   could not allocate the rings. With automatic start (the default), `follow`
   must have started (a failure to start it is logged and fails the check),
-  and every capture must be whole: `follow` exited with 0 after SIGINT, without
-  being killed, and its directory has `stats.end` and no `INCOMPLETE` marker.
-  With `--no-trace-autostart` the announcement is enough, but a capture started
-  with `trace start` is held to the same rule. The detail names what is
-  missing.
+  and every capture must be whole and lossless: `follow` exited with 0 after
+  SIGINT, without being killed, its directory has `stats.end` and no
+  `INCOMPLETE` marker, and its `stats.start`/`stats.end` snapshots report no
+  lost records. With `--no-trace-autostart` the announcement is enough, but a
+  capture started with `trace start` is held to the same rule. The detail names
+  what is missing. After `follow` stops, the harness loads every whole capture
+  and adds the `scheduler` summary described under [Run directory and
+  report](#run-directory-and-report), omitting it with a logged error when a
+  capture lost records or when captures overlap (a restarted trace re-reads the
+  ring's retained records, so summing them would double-count); the [baseline benchmark
+  protocol](ferric-benchmarks.md) defines how these metrics are compared. The
+  trace events do not record a switch reason or the waking CPU, and
+  `sched.wake_run` covers only contexts made runnable by `unblock`.
 
 ## Boot environment
 
@@ -402,7 +423,10 @@ predicate holds. `changed` compares each screenshot with the first one, and
   `iobench-randread-4k-qd1[policy=main]`. `FERRIC_BENCH_SAMPLE` lines are
   rounds, not results;
 - `stats.qemu_cpu_ms` and `stats.vcpu_cpu_ms`;
-- `kvm.<counter>`, summed over vCPUs.
+- `kvm.<counter>`, summed over vCPUs;
+- `scheduler.context_switches`, `scheduler.wake_ups` and, when the capture
+  clock's tick length is known, `scheduler.wake_p50_ns`,
+  `scheduler.wake_p90_ns` and `scheduler.wake_p99_ns`.
 
 With several runs, `report` prints the median, minimum and maximum of each
 metric. With `--a` and `--b`, it compares the groups the way

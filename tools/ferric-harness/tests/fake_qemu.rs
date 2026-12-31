@@ -875,6 +875,32 @@ const TRACE_KERNEL: &str = "kernel::trace::imp:INFO -- trace: trace-mode kernel\
 const HOST_RINGS: &str =
     "kernel::trace::imp:INFO -- trace: host rings at phys 0x7a000000, 4 CPUs x 4096 KiB\r\n";
 
+/// Writes a capture directory holding two `sched.switch` and three `sched.wake_run` records
+/// (waits 10, 20 and 30 ns under a KVM clock), for a fake `follow` to copy.
+fn scheduler_capture_fixture(fixture: &Fixture) -> PathBuf {
+    use ferric_trace::Event;
+    use ferric_trace::kernel::{SCHED_SWITCH, SCHED_WAKE_RUN};
+    use ferric_trace::record::{MAX_RECORD_WORDS, encode};
+    let dir = fixture.path("sched-capture");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("clock"), "clock kvmclock period_fs 1000000\n").expect("clock");
+    let records: &[(&Event, u64, &[u64])] = &[
+        (&SCHED_SWITCH, 10, &[1, 2, 3, 4]),
+        (&SCHED_WAKE_RUN, 20, &[2, 4, 10]),
+        (&SCHED_SWITCH, 30, &[2, 1, 4, 3]),
+        (&SCHED_WAKE_RUN, 40, &[3, 5, 20]),
+        (&SCHED_WAKE_RUN, 50, &[4, 6, 30]),
+    ];
+    let mut bytes = Vec::new();
+    for (event, timestamp, args) in records {
+        let mut words = [0u64; MAX_RECORD_WORDS];
+        let n = encode(&mut words, event.id(), *timestamp, args).expect("record fits");
+        bytes.extend(words[..n].iter().flat_map(|w| w.to_le_bytes()));
+    }
+    fs::write(dir.join("cpu0"), bytes).expect("cpu0");
+    dir
+}
+
 /// A trace-mode run of `script` with `follow` as its `ferric-trace`, brought down once
 /// `until` is on the console; returns its report.
 fn trace_run(
@@ -970,6 +996,216 @@ fn trace_mode_starts_follow_and_cleans_up() {
     let args = fs::read_to_string(fixture.path("args.txt")).expect("args");
     assert!(args.contains("name=opt/org.ferric-oxide/boot-env,file="));
     assert!(args.contains(&format!("mem-path={},size=2048M,share=on", shm.display())));
+}
+
+#[test]
+fn trace_mode_summarizes_scheduler_events() {
+    let fixture = Fixture::new();
+    let capture = scheduler_capture_fixture(&fixture);
+    let follow = fake_ferric_trace(
+        &fixture,
+        "ferric-trace-scheduler",
+        &format!(
+            "out=$9\nmkdir -p \"$out\"\n: > \"$out/INCOMPLETE\"\n\
+             cp \"{0}/cpu0\" \"$out/cpu0\"\ncp \"{0}/clock\" \"$out/clock\"\n\
+             trap 'echo flushed; : > \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT TERM\n\
+             while :; do sleep 0.05; done",
+            capture.display()
+        ),
+    );
+    let script = json!({
+        "serial": [{"text": TRACE_KERNEL}, {"text": HOST_RINGS}]
+    });
+    let name = format!("trace-scheduler-{}", std::process::id());
+    let mut config = fixture.config(&name, &script);
+    config.display = Display::None;
+    config.mode = Mode::Trace;
+    config.ferric_trace = Some(follow);
+    let session = Running::launch(config);
+    session
+        .expect("host rings", &Since::Start, Duration::from_secs(20))
+        .expect("rings");
+    let dir = session.run().trace_dir(1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !dir.join("cpu0").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.down(Some(Duration::from_millis(300)));
+    let report = Report::load(session.run().root()).expect("report");
+    assert_eq!(
+        report.verdict.result,
+        Outcome::Pass,
+        "{:#?}",
+        report.verdict
+    );
+    let scheduler = report.scheduler.expect("scheduler summary");
+    assert_eq!(scheduler.captures, 1);
+    assert_eq!(scheduler.context_switches, 2);
+    assert_eq!(scheduler.wake_ups, 3);
+    let latency = scheduler.wake_latency.expect("wake latency");
+    assert_eq!(
+        (latency.p50_ns, latency.p90_ns, latency.p99_ns),
+        (20, 30, 30)
+    );
+    let run = session.run().root();
+    let run_s = run.to_string_lossy().into_owned();
+    let out = harness(&["report", &run_s]);
+    assert!(out.status.success());
+    let table = String::from_utf8_lossy(&out.stdout);
+    assert!(table.contains("scheduler.context_switches"), "{table}");
+    assert!(table.contains("scheduler.wake_p50_ns"), "{table}");
+    let json = fs::read_to_string(run.join("report.json")).expect("report.json");
+    assert!(json.contains("\"scheduler\""));
+    assert!(json.contains("\"context_switches\": 2"));
+}
+
+/// A capture that lost records fails the trace check and produces no scheduler summary
+/// rather than silently undercounted switches and biased wake percentiles.
+#[test]
+fn trace_mode_refuses_lost_records_in_the_scheduler_summary() {
+    let fixture = Fixture::new();
+    let capture = scheduler_capture_fixture(&fixture);
+    let follow = fake_ferric_trace(
+        &fixture,
+        "ferric-trace-lossy",
+        &format!(
+            "out=$9\nmkdir -p \"$out\"\n: > \"$out/INCOMPLETE\"\n\
+             cp \"{0}/cpu0\" \"$out/cpu0\"\ncp \"{0}/clock\" \"$out/clock\"\n\
+             echo 'cpu 0 pending 0 lost 4' > \"$out/stats.start\"\n\
+             echo 'cpu 0 pending 0 lost 9' > \"$out/final-stats\"\n\
+             trap 'echo flushed; cp \"$out/final-stats\" \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT TERM\n\
+             while :; do sleep 0.05; done",
+            capture.display()
+        ),
+    );
+    let script = json!({
+        "serial": [{"text": TRACE_KERNEL}, {"text": HOST_RINGS}]
+    });
+    let name = format!("trace-lossy-{}", std::process::id());
+    let mut config = fixture.config(&name, &script);
+    config.display = Display::None;
+    config.mode = Mode::Trace;
+    config.ferric_trace = Some(follow);
+    let session = Running::launch(config);
+    session
+        .expect("host rings", &Since::Start, Duration::from_secs(20))
+        .expect("rings");
+    let dir = session.run().trace_dir(1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(dir.join("cpu0").exists() && dir.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.down(Some(Duration::from_millis(300)));
+    let report = Report::load(session.run().root()).expect("report");
+    let trace = check(&report, "trace");
+    assert_eq!(trace.status, CheckStatus::Fail);
+    assert!(
+        trace
+            .detail
+            .contains("9 trace record(s) were lost (4 before the capture, 5 during it)"),
+        "{}",
+        trace.detail
+    );
+    assert_eq!(report.verdict.result, Outcome::Fail);
+    assert!(
+        report.scheduler.is_none(),
+        "a lossy capture must not produce scheduler metrics"
+    );
+    let files = report.trace.expect("trace info").captures[0]
+        .files
+        .expect("files");
+    assert_eq!(
+        (files.lost_before, files.lost_during, files.lost()),
+        (4, 5, 9)
+    );
+}
+
+/// A `trace-stop` then `trace-start` whose second capture re-reads the retained records with
+/// no losses is refused rather than summarized with double-counted switches and wake-ups.
+#[test]
+fn trace_mode_refuses_overlapping_retained_captures_in_the_scheduler_summary() {
+    let fixture = Fixture::new();
+    let capture = scheduler_capture_fixture(&fixture);
+    let follow = fake_ferric_trace(
+        &fixture,
+        "ferric-trace-overlap",
+        &format!(
+            "out=$9\nmkdir -p \"$out\"\n: > \"$out/INCOMPLETE\"\n\
+             cp \"{0}/cpu0\" \"$out/cpu0\"\ncp \"{0}/clock\" \"$out/clock\"\n\
+             echo 'cpu 0 pending 0 lost 0' > \"$out/stats.start\"\n\
+             trap 'echo flushed; echo \"cpu 0 pending 0 lost 0\" > \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT TERM\n\
+             while :; do sleep 0.05; done",
+            capture.display()
+        ),
+    );
+    let script = json!({
+        "serial": [{"text": TRACE_KERNEL}, {"text": HOST_RINGS}]
+    });
+    let name = format!("trace-overlap-{}", std::process::id());
+    let mut config = fixture.config(&name, &script);
+    config.display = Display::None;
+    config.mode = Mode::Trace;
+    config.ferric_trace = Some(follow);
+    let session = Running::launch(config);
+    session
+        .expect("host rings", &Since::Start, Duration::from_secs(20))
+        .expect("rings");
+    let first = session.run().trace_dir(1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(first.join("cpu0").exists() && first.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "first follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.trace_stop().expect("stop");
+    let restarted = session.trace_start().expect("restart");
+    assert!(restarted.dir.ends_with("trace.2"));
+    let second = session.run().trace_dir(2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(second.join("cpu0").exists() && second.join("stats.start").exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "second follow never copied its capture files"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.down(Some(Duration::from_millis(300)));
+    let report = Report::load(session.run().root()).expect("report");
+    assert_eq!(
+        report.verdict.result,
+        Outcome::Pass,
+        "{:#?}",
+        report.verdict
+    );
+    assert_eq!(
+        check(&report, "trace").detail,
+        "host rings at 0x7a000000, 4 CPUs x 4096 KiB; 2 complete capture(s)"
+    );
+    assert!(
+        report.scheduler.is_none(),
+        "overlapping retained records must not produce a double-counted summary"
+    );
+    let json = fs::read_to_string(session.run().root().join("report.json")).expect("report.json");
+    assert!(!json.contains("\"scheduler\""));
+    let error = ferric_harness::scheduler::summarize(&[first, second])
+        .expect_err("restarted trace overlaps the first capture");
+    assert!(
+        matches!(
+            error,
+            ferric_harness::scheduler::SchedulerError::Overlap { .. }
+        ),
+        "{error:?}"
+    );
 }
 
 /// A trace run passes only with a whole capture: not when the kernel announces no rings

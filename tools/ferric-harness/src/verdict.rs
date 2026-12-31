@@ -12,10 +12,11 @@
 //! The trace check is what makes a trace run worth its trace. In [`Mode::Trace`] it fails
 //! unless the kernel announced its host rings (`trace: host rings at phys ...`); with
 //! automatic start (the default) it also fails unless `ferric-trace follow` started, and
-//! every capture must have ended whole: `follow` exited with 0 on its own after SIGINT, and
-//! its directory has `stats.end` and no `INCOMPLETE` marker. Without automatic start a run
-//! needs no capture, but one started by hand is held to the same rule. The capture's state
-//! comes in as data ([`TraceInfo`]); the session reads the files, not this module.
+//! every capture must have ended whole and lossless: `follow` exited with 0 on its own after
+//! SIGINT, its directory has `stats.end` and no `INCOMPLETE` marker, and its `stats.start`
+//! and `stats.end` snapshots report no lost records. Without automatic start a run needs no
+//! capture, but one started by hand is held to the same rule. The capture's state comes in as
+//! data ([`TraceInfo`]); the session reads the files, not this module.
 
 use serde::{Deserialize, Serialize};
 
@@ -370,6 +371,14 @@ fn capture_problems(capture: &Capture) -> Option<String> {
             if !files.stats_end {
                 problems.push("the capture has no stats.end".to_owned());
             }
+            if files.lost() > 0 {
+                problems.push(format!(
+                    "{} trace record(s) were lost ({} before the capture, {} during it)",
+                    files.lost(),
+                    files.lost_before,
+                    files.lost_during
+                ));
+            }
         }
     }
     (!problems.is_empty()).then(|| format!("{}: {}", capture.dir.display(), problems.join(", ")))
@@ -614,6 +623,8 @@ mod tests {
     const WHOLE: CaptureFiles = CaptureFiles {
         incomplete: false,
         stats_end: true,
+        lost_before: 0,
+        lost_during: 0,
     };
 
     fn traced(captures: Vec<Capture>, start_failures: &[&str]) -> TraceInfo {
@@ -697,6 +708,8 @@ mod tests {
                 CaptureFiles {
                     incomplete: true,
                     stats_end: false,
+                    lost_before: 0,
+                    lost_during: 0,
                 },
             )],
             &[],
@@ -730,6 +743,8 @@ mod tests {
                     CaptureFiles {
                         incomplete: false,
                         stats_end: false,
+                        lost_before: 0,
+                        lost_during: 0,
                     },
                 ),
             ],
@@ -738,6 +753,31 @@ mod tests {
         assert_eq!(
             trace(auto, &rings, Some(&second)).detail,
             "/run/trace.2: the capture has no stats.end"
+        );
+        // A whole capture that lost records fails the check too.
+        let lossy = traced(
+            vec![capture(
+                "trace",
+                Some(0),
+                false,
+                CaptureFiles {
+                    incomplete: false,
+                    stats_end: true,
+                    lost_before: 5,
+                    lost_during: 2,
+                },
+            )],
+            &[],
+        );
+        let c = trace(auto, &rings, Some(&lossy));
+        assert_eq!(c.status, CheckStatus::Fail);
+        assert_eq!(
+            c.detail,
+            "/run/trace: 7 trace record(s) were lost (5 before the capture, 2 during it)"
+        );
+        assert_eq!(
+            judge(auto, &rings, &ok, Some(&lossy), None).result,
+            Outcome::Fail
         );
 
         // Without automatic start the announcement is enough, but a capture taken by hand

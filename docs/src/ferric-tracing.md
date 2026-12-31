@@ -1476,7 +1476,13 @@ silently interpreted using the current catalog.
 The baseline image is `config/ferric-sched-bench.toml` (`make all
 CONFIG_NAME=ferric-sched-bench`), built with the CI `ferric.toml` (image.yml
 writes it), which turns `kernel.trace` and the `trace_sched` events on. The
-image's console script, `/usr/lib/ferric-sched-bench.ion`, runs four windows:
+[baseline benchmark protocol](ferric-benchmarks.md) freezes the profiles,
+metrics and paired-run thresholds for this baseline and for its tickless, ring,
+real-time and placement candidates; in trace mode `ferric-harness` also
+summarizes `sched.switch` and `sched.wake_run` into `report.json`'s `scheduler`
+object (`scheduler.context_switches`, `scheduler.wake_p50_ns`,
+`scheduler.wake_p90_ns` and `scheduler.wake_p99_ns`). The image's console
+script, `/usr/lib/ferric-sched-bench.ion`, runs four windows:
 
 1. **Idle.** Ten seconds with no runnable user workload. The capture counts
    the periodic `sched.tick` records on the PIT owner and `sched.ipi_pit`
