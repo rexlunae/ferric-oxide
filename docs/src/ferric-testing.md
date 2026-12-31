@@ -813,7 +813,9 @@ ld.so's fatal message is followed by a second `[ld.so]:` line with the reason
 for the failing attempt: the path, original errno and exact operation (`open`,
 `fstat`, the `pread` of the object's headers, or `mmap`, including the requested
 mapping length), the search paths
-a library is in none of, or why an opened object could not be loaded (invalid
+a library is in none of together with the first candidate path that returned
+`ENOENT` and its errno (and for a direct executable path, that path and errno),
+or why an opened object could not be loaded (invalid
 ELF headers, a missing `PT_LOAD` or `PT_DYNAMIC` segment, an invalid dynamic
 segment or section with the `object` crate's error, a segment outside the file
 or the mapping, a relocation failure with the `object` crate's error, or the

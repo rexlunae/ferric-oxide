@@ -36,8 +36,9 @@ const fn default_library_paths() -> &'static [&'static str] {
 /// directories, in order.
 ///
 /// # Errors
-/// Returns [`DlError::Search`] with the searched directories and last non-absence access
-/// error when no candidate succeeds. The returned error owns only this attempt's context.
+/// Returns [`DlError::Search`] with the searched directories, last non-absence access
+/// error, and first `ENOENT` candidate when no candidate succeeds. The returned error
+/// owns only this attempt's context.
 pub(super) fn find<'a>(
     name: &'a str,
     parent_runpath: Option<&str>,
@@ -45,11 +46,20 @@ pub(super) fn find<'a>(
     mut accessible: impl FnMut(&str) -> Result<(), Errno>,
 ) -> Result<Cow<'a, str>, DlError> {
     let mut access_error = None;
+    let mut missing_error = None;
+    let mut record = |path: String, source: Errno| {
+        if source.0 == ENOENT {
+            if missing_error.is_none() {
+                missing_error = Some((path, source));
+            }
+        } else {
+            access_error = Some((path, source));
+        }
+    };
     if name.contains('/') {
         match accessible(name) {
             Ok(()) => return Ok(name.into()),
-            Err(source) if source.0 != ENOENT => access_error = Some((name.to_string(), source)),
-            Err(_) => {}
+            Err(source) => record(name.to_string(), source),
         }
     }
     let mut paths = Vec::new();
@@ -64,14 +74,14 @@ pub(super) fn find<'a>(
         let path = format!("{part}/{name}");
         match accessible(&path) {
             Ok(()) => return Ok(path.into()),
-            Err(source) if source.0 != ENOENT => access_error = Some((path, source)),
-            Err(_) => {}
+            Err(source) => record(path, source),
         }
     }
     Err(DlError::Search {
         name: name.to_string(),
         paths: paths.into_iter().map(ToString::to_string).collect(),
         access_error,
+        missing_error,
     })
 }
 
@@ -104,6 +114,27 @@ mod tests {
                 "\n[ld.so]: 'missing.so' is in none of [\"/parent\", \"/env\", \"/other\""
             )
         );
+        assert!(
+            output.contains(": access '/parent/missing.so' failed: "),
+            "{output}"
+        );
+        assert!(output.contains("(errno 2)\n"), "{output}");
+    }
+
+    #[test]
+    fn a_missing_direct_path_reports_its_path_and_errno() {
+        let error = find("/usr/bin/ion", None, Some("/usr/lib"), |_| {
+            Err(Errno(ENOENT))
+        })
+        .unwrap_err();
+        let output = format!("{}", error.fatal("/usr/bin/ion"));
+        assert!(output.starts_with("[ld.so]: failed to link '/usr/bin/ion': Search"));
+        assert!(
+            output.contains("\n[ld.so]: access '/usr/bin/ion' failed: "),
+            "{output}"
+        );
+        assert!(output.contains("(errno 2)\n"), "{output}");
+        assert!(output.ends_with("enable debug output with `LD_DEBUG=all` for more information"));
     }
 
     #[test]
