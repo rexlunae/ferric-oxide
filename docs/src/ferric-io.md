@@ -129,6 +129,20 @@ log itself, acknowledging both `EventLogInt` and `ComWaitInt`, so it also
 drains under QEMU 10.0, which sets `ComWaitInt` rather than `EventLogInt` when
 it logs an event.
 
+## PCI INTx routing on aarch64
+
+On x86, PCI INTx lines use the legacy line assigned by firmware, or line 9 when
+the device leaves it at `0xFF`; `pcid` passes that number to drivers, which open
+`/scheme/irq/N` through the PIC or I/O APIC. Other architectures have no
+implicit line numbering. `pcid` routes INTx only through the device tree's
+`interrupt-map`, read from `/scheme/kernel.dtb`. This applies even when the PCIe
+ECAM base comes from an ACPI MCFG table, so an aarch64 ACPI boot uses the device
+tree mapping when firmware still provides one. If no mapping exists, `pcid` logs
+an error and leaves the function without a legacy interrupt line instead of
+assigning an unrelated number. MSI and MSI-X are not implemented on non-x86, so
+NVMe, xHCI and HDA controllers need that device-tree INTx route; with
+`QEMU_MACHINE=virt,acpi=off` the device-tree path is used directly.
+
 ## Per-CPU interrupt delivery
 
 The `irq:` scheme lets a driver reserve vector `N + 32` on one CPU by

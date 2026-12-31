@@ -29,41 +29,18 @@ pub struct InterruptMap {
     pub parent_interrupt_cells: usize,
 }
 
-// https://elinux.org/Device_Tree_Usage has a lot of useful information
-fn locate_ecam_dtb<T>(
-    f: impl FnOnce(PcieAllocs<'_>, Vec<InterruptMap>, [u32; 4]) -> io::Result<T>,
-) -> io::Result<T> {
-    let dtb = fs::read("/scheme/kernel.dtb")?;
-    let dt = Fdt::new(&dtb).map_err(|err| {
+// address-cells == 3, size-cells == 2, interrupt-cells == 1
+fn parse_interrupt_map(
+    dt: &Fdt<'_>,
+    node: fdt::node::FdtNode<'_, '_>,
+) -> io::Result<(Vec<InterruptMap>, [u32; 4])> {
+    let interrupt_map_property = node.property("interrupt-map").ok_or_else(|| {
         io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid device tree: {err:?}"),
+            io::ErrorKind::NotFound,
+            "pci-host-ecam-generic node has no interrupt-map property",
         )
     })?;
-
-    let node = dt
-        .find_compatible(&["pci-host-ecam-generic"])
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "couldn't find pci-host-ecam-generic node in device tree",
-            )
-        })?;
-
-    let address = node.reg().unwrap().next().unwrap().starting_address as u64;
-
-    let bus_range = node.property("bus-range").unwrap();
-    assert_eq!(bus_range.value.len(), 8);
-    let start_bus = be_u32(&bus_range.value[0..4]);
-    let end_bus = be_u32(&bus_range.value[4..8]);
-
-    // address-cells == 3, size-cells == 2, interrupt-cells == 1
-    let mut interrupt_map_data = node
-        .property("interrupt-map")
-        .unwrap()
-        .value
-        .chunks_exact(4)
-        .map(be_u32);
+    let mut interrupt_map_data = interrupt_map_property.value.chunks_exact(4).map(be_u32);
     let mut interrupt_map = Vec::<InterruptMap>::new();
     while let Ok([addr1, addr2, addr3, int1, phandle]) = interrupt_map_data.next_chunk::<5>() {
         let parent = dt.find_phandle(phandle).unwrap();
@@ -104,6 +81,58 @@ fn locate_ecam_dtb<T>(
     } else {
         [u32::MAX, u32::MAX, u32::MAX, u32::MAX]
     };
+    Ok((interrupt_map, interrupt_map_mask))
+}
+
+/// Reads the PCI host bridge's interrupt-map and mask from `/scheme/kernel.dtb`.
+fn dt_interrupt_routing() -> io::Result<(Vec<InterruptMap>, [u32; 4])> {
+    let dtb = fs::read("/scheme/kernel.dtb")?;
+    let dt = Fdt::new(&dtb).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid device tree: {err:?}"),
+        )
+    })?;
+    let node = dt
+        .find_compatible(&["pci-host-ecam-generic"])
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "couldn't find pci-host-ecam-generic node in device tree",
+            )
+        })?;
+    parse_interrupt_map(&dt, node)
+}
+
+// https://elinux.org/Device_Tree_Usage has a lot of useful information
+fn locate_ecam_dtb<T>(
+    f: impl FnOnce(PcieAllocs<'_>, Vec<InterruptMap>, [u32; 4]) -> io::Result<T>,
+) -> io::Result<T> {
+    let dtb = fs::read("/scheme/kernel.dtb")?;
+    let dt = Fdt::new(&dtb).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid device tree: {err:?}"),
+        )
+    })?;
+
+    let node = dt
+        .find_compatible(&["pci-host-ecam-generic"])
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "couldn't find pci-host-ecam-generic node in device tree",
+            )
+        })?;
+
+    let address = node.reg().unwrap().next().unwrap().starting_address as u64;
+
+    let bus_range = node.property("bus-range").unwrap();
+    assert_eq!(bus_range.value.len(), 8);
+    let start_bus = be_u32(&bus_range.value[0..4]);
+    let end_bus = be_u32(&bus_range.value[4..8]);
+
+    let (interrupt_map, interrupt_map_mask) = parse_interrupt_map(&dt, node)?;
 
     let allocs = [PcieAllocWire::from(PcieAlloc {
         base_addr: address,
@@ -179,7 +208,24 @@ impl Mcfg {
                 match Mcfg::parse(&*bytes) {
                     Some((_mcfg, allocs)) => {
                         log::debug!("MCFG ALLOCS {:?}", allocs.0);
-                        return f(allocs, Vec::new(), [u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+                        // Ferric Oxide: even when ECAM comes from ACPI, a DT that firmware
+                        // still provides carries the INTx interrupt-map (aarch64).
+                        let (interrupt_map, interrupt_map_mask) = match dt_interrupt_routing() {
+                            Ok(routing) => routing,
+                            Err(err) => {
+                                if err.kind() == io::ErrorKind::NotFound {
+                                    log::debug!(
+                                        "pcid: no device-tree PCI interrupt routing: {err}"
+                                    );
+                                } else {
+                                    log::warn!(
+                                        "pcid: could not read PCI interrupt routing from the device tree: {err}"
+                                    );
+                                }
+                                (Vec::new(), [u32::MAX, u32::MAX, u32::MAX, u32::MAX])
+                            }
+                        };
+                        return f(allocs, interrupt_map, interrupt_map_mask);
                     }
                     None => {
                         return Err(io::Error::new(

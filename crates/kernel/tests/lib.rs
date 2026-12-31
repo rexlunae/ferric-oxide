@@ -72,6 +72,11 @@ use wait_support::{context, percpu};
 #[path = "../src/sync/ordered.rs"]
 mod ordered;
 #[cfg(test)]
+#[path = "../src/stack_frame.rs"]
+mod stack_frame;
+#[cfg(test)]
+mod stack_frame_tests;
+#[cfg(test)]
 #[path = "../src/sync/wait_condition.rs"]
 pub(crate) mod wait_condition;
 #[cfg(test)]

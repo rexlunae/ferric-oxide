@@ -21,6 +21,7 @@ use crate::{
     },
     context, cpu_id,
     memory::KernelMapper,
+    stack_frame::FrameClass,
     sync::CleanLockToken,
     syscall::{self, usercopy::UserSliceRo},
 };
@@ -130,17 +131,22 @@ pub unsafe fn stack_trace() {
             let Some(frame_) = frame else {
                 break;
             };
-            let fp_virt = VirtualAddress::new(frame_.fp);
-            let pc_virt = VirtualAddress::new(frame_.pc_ptr as usize);
-            if !(fp_virt.data() >= USER_END_OFFSET
-                && pc_virt.data() >= USER_END_OFFSET
-                && (fp_virt.data() as *const usize).is_aligned()
-                && (pc_virt.data() as *const usize).is_aligned()
-                && mapper.translate(fp_virt).is_some()
-                && mapper.translate(pc_virt).is_some())
-            {
-                crate::println!("  {:>016x}: GUARD PAGE", frame_.fp);
-                break;
+            let class = crate::stack_frame::classify_frame(
+                frame_.fp,
+                frame_.pc_ptr as usize,
+                USER_END_OFFSET,
+                |addr| mapper.translate(VirtualAddress::new(addr)).is_some(),
+            );
+            match class {
+                FrameClass::UserFrame => {
+                    crate::println!("  {:>016x}: user frame", frame_.fp);
+                    break;
+                }
+                FrameClass::GuardPage => {
+                    crate::println!("  {:>016x}: GUARD PAGE", frame_.fp);
+                    break;
+                }
+                FrameClass::Kernel => {}
             }
 
             let pc = *frame_.pc_ptr;
