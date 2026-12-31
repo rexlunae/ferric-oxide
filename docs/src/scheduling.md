@@ -127,9 +127,45 @@ Host tests cover single-socket SMT2, Intel hybrid P-core/E-core, AMD multi-CCX
 with two NUMA nodes, ARM big.LITTLE, non-contiguous NUMA membership, a socket
 containing two NUMA nodes, more than two core classes, and every validation
 error. The model is not yet wired into the kernel scheduler; discovery from
-CPUID/ACPI and placement decisions remain Phase S work
+CPUID/ACPI and kernel placement wiring remain Phase S work
 ([#191](https://github.com/rexlunae/ferric-oxide/issues/191),
 [#192](https://github.com/rexlunae/ferric-oxide/issues/192)).
+
+### Placement policy and steal domains
+
+The host-tested `placement` module (also behind `alloc`) turns a
+`TopologySnapshot` into a placement decision and steal domains. It is stateless:
+the inputs are the snapshot, a `PlacementRequest` and caller-supplied `CpuLoad`
+run-queue occupancy, with no global scheduler state.
+
+- **Hard constraints.** The request carries a task identity
+  (`PlacementTaskId`), an optional allowed-CPU `CpuAffinity` set, an optional
+  required NUMA node, an optional preferred NUMA node, an `SmtPolicy`
+  (`AvoidSiblings` or `Allow`) and an optional latency-sensitive flag. Unknown
+  CPU ids, unknown NUMA nodes, duplicate load entries, an empty affinity set and
+  constraints that leave no candidate return typed `PlacementError` values
+  instead of panicking.
+- **Scoring.** Eligible CPUs get a signed, higher-is-better score with a
+  `PlacementScore` breakdown recorded on `PlacementDecision`: core-class
+  capacity (`Performance` 4, `Other` 3, `Unknown` 2, `Efficiency` 1, scaled by
+  1000), SMT busy-sibling contention under `AvoidSiblings` (`-600` per busy
+  sibling), shared-cache contention (`-100` per busy sharer per shared cache
+  record), NUMA locality (`+500` on the locality node, or `-50` per distance
+  unit from the snapshot matrix; node identity equality is the documented
+  fallback when a distance is unavailable), capacity-normalized run-queue
+  occupancy (`-150 * runnable * 4 / capacity_weight`), and extra latency
+  contention penalties (`-400` per busy sibling, `-50` per busy cache sharer).
+  Ties resolve to the lowest `LogicalCpuId`. The required node takes precedence
+  over a preferred node as the locality target.
+- **Steal domains.** `steal_domains` groups CPUs by NUMA node and shared
+  last-level cache; CPUs without cache data group at NUMA-node granularity, and
+  SMT siblings always stay in the same domain under the lowest-numbered
+  sibling's node and cache key. `steal_domain` returns the domain containing one
+  CPU. Domains are sorted by their lowest CPU id.
+- **Current limits.** The policy is host-tested only and not wired into the
+  kernel scheduler; topology discovery, kernel placement, migration hysteresis,
+  measured wake/idle costs, device affinity and the `kernel.sched.placement`
+  feature option remain follow-up work ([#191], [#192]).
 
 ### Watching the scheduler
 
@@ -195,7 +231,8 @@ has these parts, each tracked in its own issue:
   carried through async work and scheme IPC (#190).
 - **Topology-aware placement.** Placement that knows about SMT siblings,
   NUMA nodes and core classes such as performance and efficiency cores (#191,
-  #192).
+  #192). The host-tested topology model and placement policy exist; discovery
+  and kernel wiring remain.
 - **Measurement first.** An architecture document (#178), baseline benchmarks
   (#179), fault-injection tests (#184), and a benchmark-based decision on
   rolling each part out (#185).
