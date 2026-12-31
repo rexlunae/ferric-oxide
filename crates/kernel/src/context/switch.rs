@@ -9,7 +9,7 @@
 use crate::{
     context::{
         self, arch,
-        handoff::{Handoff, Scheduled},
+        handoff::{ResolvedHandoff, Scheduled},
         memory::AddrSpaceSwitchReadGuard,
         reweight::{self, Placement},
         ArcContextLockWriteGuard, Context, ContextLock, ContextQueueKey, ContextQueueValue,
@@ -213,30 +213,31 @@ fn switch_inner(
 
     let selection = schedule(percpu, schedule_time, reason, token);
     let current_context_lock_ref = percpu.switch_internals.current_context();
-    let (previous, next_sched_guard, next_addrsp_guard) = match selection.handoff(|owner| {
-        Arc::ptr_eq(
-            &*current_context_lock_ref,
-            ArcContextLockWriteGuard::rwlock(owner),
-        )
-    }) {
-        Handoff::RetainedCurrent => {
-            // A retained user context is still working. Only the actual idle
-            // context may report idleness or use the idle loop's contention path.
-            if !Arc::ptr_eq(
+    let current_is_idle = Arc::ptr_eq(
+        &*current_context_lock_ref,
+        &*percpu.switch_internals.idle_context(),
+    );
+    let (previous, next_sched_guard, next_addrsp_guard) = match selection.resolve(
+        |owner| {
+            Arc::ptr_eq(
                 &*current_context_lock_ref,
-                &*percpu.switch_internals.idle_context(),
-            ) {
-                return SwitchResult::Switched;
-            }
+                ArcContextLockWriteGuard::rwlock(owner),
+            )
+        },
+        current_is_idle,
+        percpu.switch_internals.passed_over.get(),
+    ) {
+        ResolvedHandoff::Continue => return SwitchResult::Switched,
+        ResolvedHandoff::Idle => {
+            // Only the actual idle context reaches these two arms.
             percpu.stats.set_state(cpu_stats::CpuState::Idle);
-            return if percpu.switch_internals.passed_over.get() {
-                SwitchResult::Contended
-            } else {
-                SwitchResult::AllContextsIdle
-            };
+            return SwitchResult::AllContextsIdle;
         }
-        Handoff::SelectedCurrent => return SwitchResult::Switched,
-        Handoff::Switch {
+        ResolvedHandoff::Contended => {
+            percpu.stats.set_state(cpu_stats::CpuState::Idle);
+            return SwitchResult::Contended;
+        }
+        ResolvedHandoff::Switch {
             previous,
             next,
             address_space,
