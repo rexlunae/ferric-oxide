@@ -315,10 +315,19 @@ crate::interrupt!(lapic_timer, || {
     // The one-shot scheduler timer (kernel.time.one_shot): the handler marks
     // the armed deadline fired; the periodic path kept the log before.
     #[cfg(feature = "time_one_shot")]
-    crate::arch::timer::handle_fire();
+    {
+        crate::arch::timer::handle_fire();
+        lapic_eoi();
+        // Ferric Oxide (`kernel.time.tickless_idle`): a tickless-armed deadline
+        // that fired delivers timers, reconsiders scheduling and re-arms.
+        #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+        crate::context::tickless_kernel::on_timer_fire();
+    }
     #[cfg(not(feature = "time_one_shot"))]
-    crate::println!("Local apic timer interrupt");
-    lapic_eoi();
+    {
+        crate::println!("Local apic timer interrupt");
+        lapic_eoi();
+    }
 });
 #[cfg(feature = "profiling")]
 crate::interrupt!(aux_timer, || {

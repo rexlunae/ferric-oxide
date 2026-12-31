@@ -33,6 +33,20 @@ pub fn monotonic(token: &mut CleanLockToken) -> u128 {
     crate::arch::time::monotonic_absolute(token)
 }
 
+/// Reads the monotonic clock without an existing lock token.
+///
+/// Only callers that hold no ordered lock the clock source could take (the
+/// one-shot timer arming path) use this. The continuous source reads hardware
+/// counters; the fallback reads `time::OFFSET`, so the caller must not hold a
+/// lock that read could need.
+#[cfg(feature = "time_one_shot")]
+pub fn monotonic_now() -> u128 {
+    // SAFETY: the one-shot timer callers run with interrupts off and hold no
+    // ordered lock that the monotonic clock source takes.
+    let mut token = unsafe { CleanLockToken::new() };
+    monotonic(&mut token)
+}
+
 /// Host tests have no hardware clock; keep scheduling timestamps deterministic.
 #[cfg(test)]
 pub fn monotonic(_token: &mut CleanLockToken) -> u128 {

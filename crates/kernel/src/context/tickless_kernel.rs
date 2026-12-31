@@ -1,0 +1,180 @@
+//! Kernel adapter for the pure tickless-idle deadline selection.
+//!
+//! Compiled only with `kernel.time.tickless_idle` on x86_64 (`time_tickless_idle`
+//! implies `time_one_shot`). The pure selection lives in `context/tickless.rs`
+//! and uses the `ferric_sched_core::clock` deadline API. This module supplies
+//! the live monotonic clock as a `ClockSource`, the per-CPU local APIC
+//! one-shot timer as a `ClockEvent`, and reads the three deadline sources:
+//!
+//! - the earliest pending wake deadline in this CPU's run queue (`timers`),
+//! - the earliest active time-scheme timeout deadline (on the BSP, where
+//!   `timeout::trigger` delivers events today),
+//! - whether this CPU is running its idle context.
+//!
+//! It programs the one-shot timer for the selected deadline, records tick
+//! suppression per CPU, and re-arms on wake. The periodic PIT path remains the
+//! default and fallback: it still drives busy preemption and time-scheme
+//! delivery; this slice suppresses its scheduler tick on idle CPUs.
+
+use ferric_sched_core::{ClockEvent, ClockSource, TimerAction};
+use ferric_timed::Nanos;
+
+use crate::{
+    arch,
+    context::{
+        self,
+        tickless::{DeadlineSources, TicklessState, TimerPlan, PREEMPT_INTERVAL_NS},
+        timeout, ScheduleReason,
+    },
+    cpu_set::LogicalCpuId,
+    percpu::PercpuBlock,
+    sync::CleanLockToken,
+    time,
+};
+
+/// The kernel's continuous monotonic clock as a `ferric_sched_core` clock source.
+struct KernelClock;
+
+impl ClockSource for KernelClock {
+    fn now(&self) -> u64 {
+        let now = time::monotonic_now();
+        u64::try_from(now).unwrap_or(u64::MAX)
+    }
+}
+
+/// This CPU's one-shot local APIC timer as a `ferric_sched_core` clock event.
+struct KernelClockEvent;
+
+impl ClockEvent for KernelClockEvent {
+    fn arm_absolute(&mut self, deadline: u64) {
+        let _ = arch::timer::rearm(Nanos::new(deadline));
+    }
+
+    fn disarm(&mut self) {
+        arch::timer::disarm();
+    }
+
+    fn armed_deadline(&self) -> Option<u64> {
+        arch::timer::armed_deadline().map(Nanos::get)
+    }
+}
+
+fn current_is_idle(percpu: &PercpuBlock) -> bool {
+    percpu
+        .switch_internals
+        .try_idle_context()
+        .is_some_and(|idle| context::is_current(&idle))
+}
+
+fn collect_sources(
+    percpu: &PercpuBlock,
+    idle: bool,
+    token: &mut CleanLockToken,
+) -> DeadlineSources {
+    let runqueue = {
+        let run_queue = percpu.switch_internals.run_queue.lock();
+        run_queue.timers.first().map(|(wake, _)| *wake)
+    };
+    let timer = if percpu.cpu_id == LogicalCpuId::BSP {
+        timeout::stats(token).next_monotonic_ns
+    } else {
+        None
+    };
+    DeadlineSources {
+        runqueue: runqueue.and_then(|deadline| u64::try_from(deadline).ok()),
+        timer: timer.and_then(|deadline| u64::try_from(deadline).ok()),
+        idle,
+    }
+}
+
+fn update_state(percpu: &PercpuBlock, state: TicklessState) {
+    percpu.one_shot.tickless.set(state);
+}
+
+/// Recomputes this CPU's next timer deadline and programs the one-shot timer.
+///
+/// Call with interrupts disabled and no ordered lock held. Updates the per-CPU
+/// tick-suppression state and returns the selected plan.
+pub(crate) fn refresh(token: &mut CleanLockToken) -> TimerPlan {
+    let percpu = PercpuBlock::current();
+    let idle = current_is_idle(percpu);
+    let sources = collect_sources(percpu, idle, token);
+    let mut event = KernelClockEvent;
+    let mut state = percpu.one_shot.tickless.get();
+    let plan = state.apply(&KernelClock, &mut event, sources);
+    update_state(percpu, state);
+    plan
+}
+
+/// Whether this CPU's periodic scheduler tick is currently suppressed.
+pub(crate) fn tick_suppressed() -> bool {
+    PercpuBlock::current()
+        .one_shot
+        .tickless
+        .get()
+        .tick_suppressed()
+}
+
+/// Whether the scheduler has started using the tickless path on this CPU.
+pub(crate) fn active() -> bool {
+    PercpuBlock::current().one_shot.tickless.get().is_active()
+}
+
+/// Records a wake on this CPU: ends idle tick suppression immediately and arms
+/// the one-shot timer for the next busy preemption if no earlier deadline is
+/// pending.
+pub(crate) fn on_wake() {
+    let percpu = PercpuBlock::current();
+    let mut state = percpu.one_shot.tickless.get();
+    state.on_wake();
+    update_state(percpu, state);
+    if !state.is_active() {
+        return;
+    }
+    let now = KernelClock.now();
+    let deadline = now.wrapping_add(PREEMPT_INTERVAL_NS);
+    let _ = arch::timer::arm_next(Nanos::new(now), Nanos::new(deadline));
+}
+
+/// Handles a local APIC timer interrupt when the tickless path is active.
+///
+/// The boot selftest consumes its own fired flag, so a fire before the
+/// scheduler activates tickless operation is left to it. Otherwise a due fire
+/// delivers time-scheme timeouts, reconsiders scheduling and re-arms.
+pub(crate) fn on_timer_fire() {
+    if !active() || !arch::timer::take_fired() {
+        return;
+    }
+    // SAFETY: the timer interrupt handler runs with interrupts disabled on
+    // this CPU and holds no ordered lock when it enters the scheduling path.
+    let mut token = unsafe { CleanLockToken::new() };
+    timeout::trigger(&mut token);
+    let _ = context::switch(ScheduleReason::Preempt, &mut token);
+    let plan = refresh(&mut token);
+    if plan.fire_now {
+        timeout::trigger(&mut token);
+        let _ = context::switch(ScheduleReason::Preempt, &mut token);
+        let _ = refresh(&mut token);
+    }
+}
+
+/// Re-arms after a periodic fallback tick on a busy CPU.
+pub(crate) fn on_tick(token: &mut CleanLockToken) {
+    let plan = refresh(token);
+    if matches!(plan.action, TimerAction::FireNow) {
+        timeout::trigger(token);
+        let _ = refresh(token);
+    }
+}
+
+/// Applies the tickless plan before an idle CPU halts; returns whether a due
+/// deadline was serviced synchronously (`true` means retry the idle loop
+/// instead of halting).
+pub(crate) fn before_halt(token: &mut CleanLockToken) -> bool {
+    let plan = refresh(token);
+    if plan.fire_now {
+        timeout::trigger(token);
+        return true;
+    }
+    false
+}

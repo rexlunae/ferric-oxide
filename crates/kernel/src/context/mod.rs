@@ -68,6 +68,14 @@ pub(crate) mod handoff;
 /// Context switch function
 pub mod switch;
 
+/// Pure per-CPU tickless-idle deadline selection, shared with host regression tests.
+#[cfg(any(feature = "time_tickless_idle", test))]
+pub(crate) mod tickless;
+
+/// Kernel adapter that programs the per-CPU one-shot timer from `tickless`.
+#[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+pub(crate) mod tickless_kernel;
+
 /// Live priority reweight decisions, shared with host regression tests.
 pub(crate) mod reweight;
 
@@ -225,6 +233,10 @@ pub fn wakeup_context(
         .local_wakeup_list
         .borrow_mut()
         .push(weak);
+    // Ferric Oxide (`kernel.time.tickless_idle`): a wake ends idle tick
+    // suppression immediately and re-arms the one-shot timer.
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    crate::context::tickless_kernel::on_wake();
 }
 
 pub fn init(token: &mut CleanLockToken, kstack: Kstack) {

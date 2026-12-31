@@ -114,6 +114,11 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    if crate::context::tickless_kernel::tick_suppressed() {
+        return;
+    }
+
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 
     let new_ticks = ticks_cell.get() + 1;
@@ -124,6 +129,8 @@ pub fn tick(token: &mut CleanLockToken) {
         switch(ScheduleReason::Preempt, token);
         crate::context::signal::signal_handler(token);
     }
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    crate::context::tickless_kernel::on_tick(token);
 }
 
 /// Finishes the context switch by clearing any temporary data and resetting the lock.

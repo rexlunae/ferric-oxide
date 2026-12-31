@@ -256,8 +256,15 @@ BSP's checks run before the bootstrap context is spawned, with interrupts
 open for one instruction at a time while waiting: the kernel's log and serial
 writers use plain spinlocks, and a PIT tick that preempted the selftest while
 it held one would leave any context that logs on that CPU spinning forever.
-The periodic PIT path remains the scheduler's event source until the event-driven
-scheduler (#187) takes over.
+The periodic PIT path remains the scheduler's event source by default. The
+bounded `kernel.time.tickless_idle` option (x86-64, requires
+`kernel.time.one_shot`) adds deadline selection from `ferric_sched_core::clock`
+in `context/tickless.rs`: each CPU arms its one-shot timer for the earliest
+run-queue, timer or busy preemption deadline, disarms it and suppresses its
+periodic scheduler tick while idle with no deadline, and re-arms on wake
+(`context/tickless_kernel.rs`). The periodic PIT path stays the default and
+fallback, and PIT silencing, unified deadline wakeups and in-guest tickless
+validation remain for the event-driven scheduler (#186, #187).
 
 The time-scheme event registry now uses `ferric-timed`'s `alloc` timeout queues,
 ordered separately by absolute monotonic and realtime dates. Both clock domains

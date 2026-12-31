@@ -55,6 +55,8 @@ mod reweight;
 mod scheme_completion;
 #[path = "../src/sync/spin_wait.rs"]
 mod spin_wait;
+#[path = "../src/context/tickless.rs"]
+mod tickless;
 #[path = "../src/memory/tlb.rs"]
 mod tlb;
 #[path = "../src/devices/uart_tx.rs"]

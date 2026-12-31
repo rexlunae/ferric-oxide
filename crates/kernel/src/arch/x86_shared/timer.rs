@@ -214,7 +214,7 @@ pub fn arm(deadline: Nanos) -> ArmResult {
     // SAFETY: the monotonic clock takes no lock that the caller can hold:
     // the continuous sources read hardware counters, and the fallback reads
     // `time::OFFSET` the way every other caller does.
-    let now = Nanos::new(time::monotonic(&mut unsafe { CleanLockToken::new() }) as u64);
+    let now = Nanos::new(time::monotonic_now() as u64);
     if now.at_or_past(deadline) {
         // Past-deadline handling: never discard an already-due event. The
         // handler's interrupt may be in flight; the fired flag makes the
@@ -234,6 +234,38 @@ pub fn arm(deadline: Nanos) -> ArmResult {
     );
     program(backend, rate, tsc_now, tsc_deadline);
     ArmResult::Reprogrammed
+}
+
+/// The deadline currently armed on this CPU's one-shot timer, in monotonic
+/// nanoseconds (`None` when disarmed).
+pub fn armed_deadline() -> Option<Nanos> {
+    PercpuBlock::current().one_shot.armed.armed()
+}
+
+/// Arms the one-shot timer for `deadline`, replacing any armed deadline at or
+/// before it (including one that already fired) so a later scheduling deadline
+/// is never discarded as covered by an older one.
+///
+/// An already armed deadline later than `deadline` is overwritten by [`arm`];
+/// an earlier pending deadline is kept.
+pub fn rearm(deadline: Nanos) -> ArmResult {
+    if let Some(armed) = armed_deadline()
+        && armed <= deadline
+    {
+        disarm();
+    }
+    arm(deadline)
+}
+
+/// Arms the one-shot timer for a new scheduling event at `now`, keeping an
+/// earlier pending deadline and replacing one that has already fired.
+pub fn arm_next(now: Nanos, deadline: Nanos) -> ArmResult {
+    if let Some(armed) = armed_deadline()
+        && now.at_or_past(armed)
+    {
+        disarm();
+    }
+    arm(deadline)
 }
 
 /// Programs the hardware for the TSC reading `tsc_deadline`, read at
@@ -408,7 +440,7 @@ unsafe fn run_series() -> Verdict {
     percpu.one_shot.early.set(0);
     while let Next::Arm(interval_ns) = series.next() {
         // SAFETY: see `arm`.
-        let now = time::monotonic(&mut unsafe { CleanLockToken::new() }) as u64;
+        let now = time::monotonic_now() as u64;
         let deadline = Nanos::new(now.saturating_add(interval_ns));
         if arm(deadline) == ArmResult::Unsupported {
             break;

@@ -145,6 +145,10 @@ trace_iommu = ["trace"]
 # Ferric Oxide: the continuous TSC/HPET clock source, per-CPU one-shot scheduler timers
 # (LAPIC TSC-deadline or a calibrated countdown) and their boot selftest (kernel.time.one_shot).
 time_one_shot = []
+# Ferric Oxide: tickless-idle scheduling from sched-core deadlines, suppressing the periodic
+# scheduler tick on idle CPUs and re-arming the per-CPU one-shot on wake
+# (kernel.time.tickless_idle).
+time_tickless_idle = ["time_one_shot"]
 # Ferric Oxide: a panic leaves its message and the newest trace records in reserved memory that
 # survives a warm reboot, served by kernel.trace/crash on the next boot.
 trace_crash = ["trace"]

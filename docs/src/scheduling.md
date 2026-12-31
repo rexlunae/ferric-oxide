@@ -36,9 +36,12 @@ preserves virtual lag and remaining real service.
 The requested base slice is **20.25 ms**, independent of interrupt cadence. The
 periodic path still calls `switch::tick` and reconsiders scheduling after three
 timer interrupts. The x86 PIT interval is about **4.06 ms** (`pit::RATE`), not the
-former accounting constant's 2.25 ms. One-shot hardware remains optional and is
-not yet the scheduler event source. These intervals are not dispatch bounds:
-kernel interrupt masking and preemption remain part of the Phase S audit.
+former accounting constant's 2.25 ms. One-shot hardware is optional and not the
+default scheduler event source; the bounded `kernel.time.tickless_idle` slice
+below arms it from `sched-core` deadlines and suppresses the periodic scheduler
+tick on idle CPUs while the periodic path stays the default and fallback. These
+intervals are not dispatch bounds: kernel interrupt masking and preemption
+remain part of the Phase S audit.
 
 `FairClock` charges each non-idle interval against the runnable population that
 preceded incoming wakes and blocked-owner removal. The clock owns a separate
@@ -199,14 +202,29 @@ than armed as a far-future or wrapped timer; no arithmetic panics.
 disarming on immediate fire. `clock::test_support` provides allocation-free
 `FakeClock` and `FakeClockEvent` doubles.
 
-The kernel will consume this through the shared deadline service: read its
-continuous monotonic clock, take the earliest deadline from the ordered timer
-service, and program each CPU's one-shot event with this arithmetic after
-initialization. The crate does not implement the hardware clock-source or
-clock-event backends, the shared deadline registry, or the scheduler rearm
-protocol; those remain [#186](https://github.com/rexlunae/ferric-oxide/issues/186)
-and [#187](https://github.com/rexlunae/ferric-oxide/issues/187) work. Until they
-are wired, the kernel keeps the periodic PIT fallback described above.
+The kernel consumes this through the bounded tickless-idle slice behind
+`kernel.time.tickless_idle` (off by default; x86-64 and requires
+`kernel.time.one_shot`). The pure deadline selection lives in
+`crates/kernel/src/context/tickless.rs`: given monotonic `now`, the earliest
+pending run-queue wake deadline, active time-scheme timer deadline and the CPU's
+idle state, it selects the next deadline (adding a fairness preemption deadline
+matching the periodic three-tick cadence on a busy CPU) and returns the
+`sched-core` timer action. `context/tickless_kernel.rs` supplies the continuous
+monotonic clock as a `ClockSource`, the per-CPU local APIC one-shot timer as a
+`ClockEvent`, and programs the timer with `program_next_deadline`. An idle CPU
+with no deadline disarms its one-shot timer and suppresses its periodic
+scheduler tick; a wake clears the suppression and re-arms the one-shot. A due
+deadline is served synchronously, and a tickless timer interrupt delivers
+timeouts, reconsiders scheduling and re-arms.
+
+The periodic PIT path remains the default and the fallback when the option is
+off. This slice does not yet silence the PIT interrupt or its broadcast, remove
+time-scheme delivery from the BSP's periodic handler, provide a unified deadline
+registration that wakes an idle CPU for a newly registered timer, or convert the
+ARM generic timer and riscv64 timer. The shared deadline service, event-driven
+busy scheduling, safe preemption and in-guest QEMU validation of the tickless
+path remain [#186](https://github.com/rexlunae/ferric-oxide/issues/186) and
+[#187](https://github.com/rexlunae/ferric-oxide/issues/187) work.
 
 ## Planned: tickless, asynchronous and real-time scheduling
 
@@ -219,9 +237,11 @@ time-scheme queue and portable executor core also exist. Context waits and time-
 rearming, and the executor is not bound to kernel workers. The remaining plan
 has these parts, each tracked in its own issue:
 
-- **Tickless operation.** Replace the periodic tick with one-shot timers
-  programmed for the next deadline, so an idle CPU stays idle and a busy one is
-  interrupted only when a decision is due (#186, #187).
+- **Tickless operation.** The bounded `kernel.time.tickless_idle` slice arms
+  per-CPU one-shot timers from `sched-core` deadlines and suppresses the
+  periodic scheduler tick on idle CPUs; completing event-driven busy
+  preemption, PIT silencing and unified deadline registration remains (#186,
+  #187).
 - **An asynchronous kernel core.** A host-testable `no_std` executor, bound
   to the tickless scheduler, so scheme requests and `kernel.ring` operations can
   complete without holding a blocked kernel stack per request (#180 to #183).

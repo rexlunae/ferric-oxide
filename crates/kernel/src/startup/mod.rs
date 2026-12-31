@@ -300,6 +300,14 @@ fn run_userspace(token: &mut CleanLockToken) -> ! {
                         interrupt::enable_and_nop();
                         continue;
                     }
+                    // Ferric Oxide (`kernel.time.tickless_idle`): program this CPU's
+                    // one-shot timer from the sched-core deadline selection, or service
+                    // an already-due deadline before halting.
+                    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+                    if crate::context::tickless_kernel::before_halt(token) {
+                        interrupt::enable_and_nop();
+                        continue;
+                    }
                     // Enable interrupts, then halt CPU (to save power) until the next interrupt is actually fired.
                     interrupt::enable_and_halt();
                 }
