@@ -1405,6 +1405,7 @@ dependencies = [
  "ferric-iobench",
  "ferric-trace",
  "ferric-trace-cli",
+ "libc",
  "orbclient",
  "png",
  "regex",

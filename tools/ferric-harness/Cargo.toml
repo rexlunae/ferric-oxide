@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["env"] }
+# Restores the default SIGINT disposition in a spawned `ferric-trace follow`.
+libc = "0.2"
 # The boot environment's key names, fw_cfg file and size limit, as the bootloader reads them.
 ferric-abi = { path = "../../crates/abi" }
 # The host ring sizes the kernel accepts (`host::RingSize`) and the scheduler event ids the

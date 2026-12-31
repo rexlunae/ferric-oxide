@@ -24,6 +24,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -189,6 +190,9 @@ pub struct Follow {
 impl Follow {
     /// Starts `binary follow ...`, appending its output to `log`.
     ///
+    /// The child runs with the default SIGINT disposition even when the harness inherited
+    /// SIGINT ignored, so `follow` can install its flush-and-exit handler.
+    ///
     /// # Errors
     ///
     /// [`Error::Io`] when the log cannot be opened and [`Error::Spawn`] when the program
@@ -211,16 +215,33 @@ impl Follow {
                     source,
                 })
         };
-        let child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .args(follow_args(ram, rings, ram_mib, out))
             .stdin(Stdio::null())
             .stdout(open()?)
-            .stderr(open()?)
-            .spawn()
-            .map_err(|source| Error::Spawn {
-                program: binary.to_path_buf(),
-                source,
-            })?;
+            .stderr(open()?);
+        // The harness can be started with SIGINT ignored (a shell background job, a
+        // detached gate), and children inherit an ignored disposition. A shell follow
+        // then cannot trap SIGINT, so `stop()` never gets its flush. Restore the default
+        // before exec so the follow's own handler sees the signal.
+        //
+        // SAFETY: `pre_exec` runs between fork and exec, where only async-signal-safe
+        // calls are allowed; `signal` is async-signal-safe and touches no shared state.
+        unsafe {
+            command.pre_exec(|| {
+                // SAFETY: `SIGINT` with `SIG_DFL` is a valid disposition and the return value
+                // only reports the previous handler or `SIG_ERR`.
+                if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(|source| Error::Spawn {
+            program: binary.to_path_buf(),
+            source,
+        })?;
         Ok(Self {
             child,
             out: out.to_path_buf(),
@@ -261,7 +282,7 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
 
     #[test]
     fn arguments() {
@@ -354,19 +375,95 @@ mod tests {
         );
     }
 
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        // Write the script from a child process, not this one. If the test process opens the
+        // script for writing, another test thread can fork while that descriptor is still
+        // open; the forked child inherits it until its own exec, so exec of the script fails
+        // with ETXTBSY. Writing and closing it in a child leaves no such descriptor here.
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn script writer");
+        {
+            let mut stdin = writer.stdin.take().expect("stdin");
+            stdin
+                .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+                .expect("write script");
+        }
+        let status = writer.wait().expect("wait script writer");
+        assert!(status.success(), "write {}: {status}", path.display());
+        path
+    }
+
+    /// Waits until the child creates `path`, so a test synchronizes on the child reaching a
+    /// state instead of on a fixed delay.
+    fn wait_for_path(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Spawns `Follow` for a freshly written script, retrying `ETXTBSY`. Another test thread
+    /// may fork while the script is briefly open for writing, holding it busy until that
+    /// child execs.
+    fn spawn_follow(binary: &Path, tmp: &Path, rings: HostRings, log: &Path) -> Follow {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Follow::spawn(binary, Path::new("/ram"), rings, 64, tmp, log) {
+                Ok(follow) => return follow,
+                Err(Error::Spawn { source, .. })
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline => {}
+                Err(err) => panic!("spawn: {err:?}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ignores SIGINT for the test process until dropped, the way a shell background job or
+    /// a detached gate starts the harness. Restores the previous disposition on drop so a
+    /// failing assertion does not leave SIGINT ignored for the other tests.
+    struct IgnoreSigint(libc::sighandler_t);
+
+    impl IgnoreSigint {
+        fn install() -> Self {
+            // SAFETY: changing SIGINT's disposition is process-wide and allowed here; the
+            // guard restores the previous handler as soon as it drops.
+            let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            assert_ne!(previous, libc::SIG_ERR, "ignore SIGINT");
+            Self(previous)
+        }
+    }
+
+    impl Drop for IgnoreSigint {
+        fn drop(&mut self) {
+            // SAFETY: restores the disposition `install` saved when it replaced SIGINT.
+            unsafe {
+                libc::signal(libc::SIGINT, self.0);
+            }
+        }
+    }
+
     #[test]
     fn follow_support() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let script = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
-        let new = script("new", "[ \"$1 $2\" = 'follow --help' ]");
+        let new = script(tmp.path(), "new", "[ \"$1 $2\" = 'follow --help' ]");
         check_follow(&new).expect("follow is supported");
         // A ferric-trace from before the trace-host work rejects the subcommand (clap: 2).
-        let old = script("old", "echo \"unrecognized subcommand '$1'\" >&2; exit 2");
+        let old = script(
+            tmp.path(),
+            "old",
+            "echo \"unrecognized subcommand '$1'\" >&2; exit 2",
+        );
         assert!(matches!(
             check_follow(&old),
             Err(Error::FollowUnsupported { code: Some(2), .. })
@@ -378,28 +475,63 @@ mod tests {
     }
 
     #[test]
-    fn stop_interrupts_and_kills() {
+    fn stop_kills_a_running_follow_that_ignores_sigint() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let script = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            path
-        };
         let rings = HostRings {
             phys: 0x1000,
             cpus: 1,
             kib: 4,
         };
         let log = tmp.path().join("follow.log");
-        let polite = script(
-            "polite",
-            "echo \"$@\"; trap 'echo flushed; exit 0' INT; while :; do sleep 0.05; done",
+        let ready = tmp.path().join("ready");
+        // Ignore SIGINT, mark readiness, then stay alive until killed. The marker gates
+        // stop(), so it always signals a child that is still running.
+        let stubborn = script(
+            tmp.path(),
+            "stubborn",
+            &format!(
+                "echo \"$@\"; trap '' INT; : > '{}'; while :; do sleep 0.05; done",
+                ready.display()
+            ),
         );
-        let mut follow =
-            Follow::spawn(&polite, Path::new("/ram"), rings, 64, tmp.path(), &log).expect("spawn");
-        thread::sleep(Duration::from_millis(200));
+        let mut follow = spawn_follow(&stubborn, tmp.path(), rings, &log);
+        wait_for_path(&ready);
         assert!(follow.running());
+        let exit = follow.stop(Duration::from_millis(200));
+        assert_eq!(
+            exit,
+            FollowExit {
+                code: None,
+                killed: true
+            }
+        );
+        let text = fs::read_to_string(&log).expect("log");
+        assert!(text.contains("follow --guest-ram /ram --phys 0x1000"));
+    }
+
+    #[test]
+    fn stop_reports_a_follow_that_already_exited() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rings = HostRings {
+            phys: 0x1000,
+            cpus: 1,
+            kib: 4,
+        };
+        let log = tmp.path().join("follow.log");
+        let ready = tmp.path().join("ready");
+        // Echo its arguments, mark readiness, then exit cleanly without waiting for a signal.
+        let natural = script(
+            tmp.path(),
+            "natural",
+            &format!("echo \"$@\"; : > '{}'; exit 0", ready.display()),
+        );
+        let mut follow = spawn_follow(&natural, tmp.path(), rings, &log);
+        wait_for_path(&ready);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while follow.running() {
+            assert!(Instant::now() < deadline, "follow did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
         let exit = follow.stop(Duration::from_secs(5));
         assert_eq!(
             exit,
@@ -410,12 +542,47 @@ mod tests {
         );
         let text = fs::read_to_string(&log).expect("log");
         assert!(text.contains("follow --guest-ram /ram --phys 0x1000"));
-        assert!(text.contains("flushed"));
+    }
 
-        let stubborn = script("stubborn", "trap '' INT; while :; do sleep 0.05; done");
-        let follow = Follow::spawn(&stubborn, Path::new("/ram"), rings, 64, tmp.path(), &log)
-            .expect("spawn");
-        thread::sleep(Duration::from_millis(100));
-        assert!(follow.stop(Duration::from_millis(200)).killed);
+    #[test]
+    fn stop_flushes_a_follow_that_traps_sigint_after_inheriting_it_ignored() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rings = HostRings {
+            phys: 0x1000,
+            cpus: 1,
+            kib: 4,
+        };
+        let log = tmp.path().join("follow.log");
+        let ready = tmp.path().join("ready");
+        // Traps SIGINT like `ferric-trace follow`: writes stats.end, clears INCOMPLETE and
+        // exits 0. The marker gates stop(), and the shell only runs the trap after its
+        // foreground `sleep` returns, so stop() has to wait out the grace period.
+        let polite = script(
+            tmp.path(),
+            "polite",
+            &format!(
+                "out=$9; mkdir -p \"$out\"; : > \"$out/INCOMPLETE\"; \
+                 trap 'echo flushed; : > \"$out/stats.end\"; rm -f \"$out/INCOMPLETE\"; exit 0' INT; \
+                 : > '{}'; while :; do sleep 0.05; done",
+                ready.display()
+            ),
+        );
+        // Spawn while SIGINT is ignored so the child inherits the ignored disposition; the
+        // shell cannot trap it unless Follow::spawn restores the default before exec.
+        let follow = {
+            let _ignored = IgnoreSigint::install();
+            spawn_follow(&polite, tmp.path(), rings, &log)
+        };
+        wait_for_path(&ready);
+        let exit = follow.stop(Duration::from_secs(5));
+        assert_eq!(
+            exit,
+            FollowExit {
+                code: Some(0),
+                killed: false
+            }
+        );
+        let files = CaptureFiles::read(tmp.path());
+        assert!(files.complete(), "capture not whole: {files:?}");
     }
 }
