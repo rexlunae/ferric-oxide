@@ -21,4 +21,4 @@ default = []
 alloc = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustc_lab_caps)', 'cfg(rustc_lab_contracts)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }
