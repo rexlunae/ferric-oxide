@@ -95,19 +95,22 @@ fn decodes_gsi_and_link_entries() {
 fn resolves_queries_and_reports_no_match() {
     let table = PrtTable::from_aml(ROOT_BRIDGE_AML).expect("fixture parses");
 
-    assert_eq!(table.resolve(0, 1, 7, Pin::IntA), Ok(Route::Gsi(0x10)));
+    assert_eq!(table.resolve(0, 0, 1, 7, Pin::IntA), Ok(Route::Gsi(0x10)));
     assert_eq!(
-        table.resolve(0, 1, 0, Pin::IntB),
+        table.resolve(0, 0, 1, 0, Pin::IntB),
         Ok(Route::Link {
             name: "LNKA".into(),
             source_index: 3,
         })
     );
-    assert_eq!(table.resolve(0, 2, 0, Pin::IntA), Ok(Route::Gsi(0x11)));
-    assert_eq!(table.resolve(0, 0x14, 1, Pin::IntC), Ok(Route::Gsi(0x12)));
+    assert_eq!(table.resolve(0, 0, 2, 0, Pin::IntA), Ok(Route::Gsi(0x11)));
+    assert_eq!(
+        table.resolve(0, 0, 0x14, 1, Pin::IntC),
+        Ok(Route::Gsi(0x12))
+    );
 
     assert_eq!(
-        table.resolve(0, 0x14, 0, Pin::IntC),
+        table.resolve(0, 0, 0x14, 0, Pin::IntC),
         Err(Error::NoRoute {
             bus: 0,
             device: 0x14,
@@ -115,8 +118,11 @@ fn resolves_queries_and_reports_no_match() {
             pin: Pin::IntC,
         })
     );
-    assert_eq!(table.resolve(1, 1, 0, Pin::IntA), Err(Error::UnknownBus(1)));
-    assert!(table.resolve(0, 1, 0, Pin::IntD).is_err());
+    assert_eq!(
+        table.resolve(0, 1, 1, 0, Pin::IntA),
+        Err(Error::UnknownBus { segment: 0, bus: 1 })
+    );
+    assert!(table.resolve(0, 0, 1, 0, Pin::IntD).is_err());
 }
 
 #[test]
@@ -129,7 +135,8 @@ fn finds_pnp0a03_root_bridge_with_string_hid() {
     assert_eq!(root.entries().len(), 1);
     assert_eq!(root.entries()[0].device(), 5);
     assert_eq!(root.entries()[0].pin, Pin::IntA);
-    assert_eq!(table.resolve(0, 5, 3, Pin::IntA), Ok(Route::Gsi(20)));
+    assert_eq!(root.segment, 0);
+    assert_eq!(table.resolve(0, 0, 5, 3, Pin::IntA), Ok(Route::Gsi(20)));
 }
 
 #[test]
@@ -142,7 +149,10 @@ fn parses_dsdt_and_ssdt_table_headers() {
 
     let merged = PrtTable::from_tables(&[&dsdt, &ssdt]).expect("tables parse");
     assert_eq!(merged.root_bridges().len(), 2);
-    assert_eq!(merged.resolve(0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+    assert_eq!(
+        merged.resolve(0, 0, 1, 0, Pin::IntA),
+        Err(Error::AmbiguousBus { segment: 0, bus: 0 })
+    );
 
     let mut extended = PrtTable::default();
     extended.extend_from_table(&dsdt).expect("DSDT parses");
@@ -214,4 +224,349 @@ fn root_bridge_hid_constants() {
     assert_eq!(RootBridgeHid::Pnp0a08.eisa_id(), 0x080A_D041);
     assert_eq!(Pin::from_raw(3), Some(Pin::IntD));
     assert_eq!(Pin::IntB.raw(), 1);
+}
+
+fn seg(text: &str) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    assert!(bytes.len() <= 4, "segment too long: {text}");
+    while bytes.len() < 4 {
+        bytes.push(b'_');
+    }
+    bytes
+}
+
+fn name_tail(path: &str) -> Vec<u8> {
+    let segments: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+    let mut out = Vec::new();
+    match segments.len() {
+        0 => {}
+        1 => {}
+        2 => out.push(0x2E),
+        n => {
+            out.push(0x2F);
+            out.push(n as u8);
+        }
+    }
+    for segment in segments {
+        out.extend(seg(segment));
+    }
+    out
+}
+
+fn relative_name(path: &str) -> Vec<u8> {
+    name_tail(path)
+}
+
+fn absolute_name(path: &str) -> Vec<u8> {
+    let mut out = vec![b'\\'];
+    if path.is_empty() {
+        out.push(0x00);
+    } else {
+        out.extend(name_tail(path));
+    }
+    out
+}
+
+fn parent_name(path: &str) -> Vec<u8> {
+    let mut out = vec![b'^'];
+    out.extend(name_tail(path));
+    out
+}
+
+fn wrapped(opcode: &[u8], body: &[u8]) -> Vec<u8> {
+    for extra in 0..=3usize {
+        let total = body.len() + 1 + extra;
+        let max = if extra == 0 {
+            0x3F
+        } else {
+            (1usize << (4 + 8 * extra)) - 1
+        };
+        if total <= max {
+            let mut out = opcode.to_vec();
+            if extra == 0 {
+                out.push(total as u8);
+            } else {
+                out.push(((extra as u8) << 6) | ((total & 0x0F) as u8));
+                let mut value = total >> 4;
+                for _ in 0..extra {
+                    out.push((value & 0xFF) as u8);
+                    value >>= 8;
+                }
+            }
+            out.extend_from_slice(body);
+            return out;
+        }
+    }
+    panic!("fixture too large for PkgLength");
+}
+
+fn scope(name: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let mut inner = name;
+    inner.extend(body);
+    wrapped(&[0x10], &inner)
+}
+
+fn device(name: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let mut inner = name;
+    inner.extend(body);
+    wrapped(&[0x5B, 0x82], &inner)
+}
+
+fn name(name: Vec<u8>, value: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![0x08];
+    out.extend(name);
+    out.extend(value);
+    out
+}
+
+fn int(value: u64) -> Vec<u8> {
+    if value == 0 {
+        vec![0x00]
+    } else if value == 1 {
+        vec![0x01]
+    } else if value <= 0xFF {
+        vec![0x0A, value as u8]
+    } else if value <= 0xFFFF {
+        vec![0x0B, value as u8, (value >> 8) as u8]
+    } else if value <= 0xFFFF_FFFF {
+        let mut out = vec![0x0C];
+        out.extend((value as u32).to_le_bytes());
+        out
+    } else {
+        let mut out = vec![0x0E];
+        out.extend(value.to_le_bytes());
+        out
+    }
+}
+
+fn package(count: u8, items: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = vec![count];
+    for item in items {
+        body.extend_from_slice(item);
+    }
+    wrapped(&[0x12], &body)
+}
+
+fn var_package(count: Vec<u8>, items: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = count;
+    for item in items {
+        body.extend_from_slice(item);
+    }
+    wrapped(&[0x13], &body)
+}
+
+fn gsi_entry(device: u16, function: u16, pin: u8, gsi: u32) -> Vec<u8> {
+    let address = (u32::from(device) << 16) | u32::from(function);
+    package(
+        4,
+        &[
+            int(u64::from(address)),
+            int(u64::from(pin)),
+            int(0),
+            int(u64::from(gsi)),
+        ],
+    )
+}
+
+fn root_body(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut body = name(relative_name("_HID"), int(0x080A_D041));
+    body.extend(name(
+        relative_name("_PRT"),
+        package(entries.len() as u8, &entries),
+    ));
+    body
+}
+
+#[test]
+fn finding1_reopened_scope_and_qualified_prt_collect_by_path() {
+    let mut aml = scope(
+        absolute_name("_SB"),
+        device(
+            relative_name("PCI0"),
+            name(relative_name("_HID"), int(0x080A_D041)),
+        ),
+    );
+    aml.extend(scope(
+        absolute_name("_SB.PCI0"),
+        name(
+            relative_name("_PRT"),
+            package(1, &[gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    ));
+    let table = PrtTable::from_aml(&aml).expect("reopened scope parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    let root = &table.root_bridges()[0];
+    assert_eq!(root.path, "\\_SB.PCI0");
+    assert_eq!(root.entries().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+
+    let mut device_body = name(relative_name("_HID"), int(0x080A_D041));
+    device_body.extend(name(
+        relative_name("_PRT"),
+        package(1, &[gsi_entry(1, 0, 0, 0x11)]),
+    ));
+    device_body.extend(name(
+        relative_name("BRG0._PRT"),
+        package(1, &[gsi_entry(2, 0, 0, 0x22)]),
+    ));
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), device_body),
+    );
+    let table = PrtTable::from_aml(&aml).expect("qualified name parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    let root = &table.root_bridges()[0];
+    assert_eq!(root.path, "\\_SB.PCI0");
+    assert_eq!(root.entries().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x11)));
+}
+
+#[test]
+fn finding2_unresolved_bbn_and_normalized_paths() {
+    let mut body = root_body(vec![gsi_entry(1, 0, 0, 0x10)]);
+    body.extend(name(relative_name("_BBN"), relative_name("BUSN")));
+    let aml = scope(absolute_name("_SB"), device(relative_name("PCI0"), body));
+    assert_eq!(PrtTable::from_aml(&aml), Err(Error::UnresolvedBbn));
+
+    let aml = scope(
+        absolute_name(""),
+        device(
+            relative_name("PCI0"),
+            root_body(vec![gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    );
+    let table = PrtTable::from_aml(&aml).expect("root scope parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.root_bridges()[0].path, "\\PCI0");
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+
+    let mut aml = device(
+        relative_name("PCI0"),
+        name(relative_name("_HID"), int(0x080A_D041)),
+    );
+    aml.extend(scope(
+        absolute_name("_SB"),
+        scope(
+            parent_name("PCI0"),
+            name(
+                relative_name("_PRT"),
+                package(1, &[gsi_entry(1, 0, 0, 0x12)]),
+            ),
+        ),
+    ));
+    let table = PrtTable::from_aml(&aml).expect("parent path parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.root_bridges()[0].path, "\\PCI0");
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x12)));
+}
+
+#[test]
+fn finding3_nonrouting_terms_empty_package_and_varpackage() {
+    // Module-level Store (One, Local0) must be skipped.
+    let mut aml = vec![0x70, 0x01, 0x60];
+    aml.extend(name(relative_name("BLOB"), package(4, &[])));
+    aml.extend(scope(
+        absolute_name("_SB"),
+        device(
+            relative_name("PCI0"),
+            root_body(vec![gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    ));
+    let table = PrtTable::from_aml(&aml).expect("module Store parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+
+    // Package (4) {} preserves four uninitialized slots.
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), {
+            let mut body = name(relative_name("_HID"), int(0x080A_D041));
+            body.extend(name(relative_name("_PRT"), package(4, &[])));
+            body
+        }),
+    );
+    let table = PrtTable::from_aml(&aml).expect("empty package parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert!(table.root_bridges()[0].entries().is_empty());
+
+    // Constant VarPackage (0x13) decodes like Package.
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), {
+            let mut body = name(relative_name("_HID"), int(0x080A_D041));
+            body.extend(name(
+                relative_name("_PRT"),
+                var_package(int(1), &[gsi_entry(1, 0, 0, 0x13)]),
+            ));
+            body
+        }),
+    );
+    let table = PrtTable::from_aml(&aml).expect("VarPackage parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x13)));
+}
+
+#[test]
+fn finding4_segments_ambiguity_and_deferred_prt_decoding() {
+    let mut sb_body = device(
+        relative_name("PCI0"),
+        root_body(vec![gsi_entry(1, 0, 0, 0x10)]),
+    );
+    let mut seg1 = name(relative_name("_HID"), int(0x080A_D041));
+    seg1.extend(name(relative_name("_SEG"), int(1)));
+    seg1.extend(name(
+        relative_name("_PRT"),
+        package(1, &[gsi_entry(1, 0, 0, 0x20)]),
+    ));
+    sb_body.extend(device(relative_name("PCI1"), seg1));
+    let aml = scope(absolute_name("_SB"), sb_body);
+    let table = PrtTable::from_aml(&aml).expect("two segments parse");
+    assert_eq!(table.root_bridges().len(), 2);
+    assert_eq!(table.root_bridges()[0].segment, 0);
+    assert_eq!(table.root_bridges()[1].segment, 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+    assert_eq!(table.resolve(1, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x20)));
+
+    // An unresolved _SEG is a typed error.
+    let mut seg_body = root_body(vec![gsi_entry(1, 0, 0, 0x10)]);
+    seg_body.extend(name(relative_name("_SEG"), relative_name("SGNO")));
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), seg_body),
+    );
+    assert_eq!(PrtTable::from_aml(&aml), Err(Error::UnresolvedSeg));
+
+    // Two roots on the same segment and bus are ambiguous.
+    let mut sb_body = device(
+        relative_name("PCI0"),
+        root_body(vec![gsi_entry(1, 0, 0, 0x10)]),
+    );
+    sb_body.extend(device(
+        relative_name("PCI1"),
+        root_body(vec![gsi_entry(1, 0, 0, 0x20)]),
+    ));
+    let aml = scope(absolute_name("_SB"), sb_body);
+    let table = PrtTable::from_aml(&aml).expect("duplicate bus parses");
+    assert_eq!(
+        table.resolve(0, 0, 1, 0, Pin::IntA),
+        Err(Error::AmbiguousBus { segment: 0, bus: 0 })
+    );
+
+    // _PRT before _HID still binds, while a non-root _PRT is not decoded.
+    let mut body = name(
+        relative_name("_PRT"),
+        package(1, &[gsi_entry(1, 0, 0, 0x30)]),
+    );
+    body.extend(name(relative_name("_HID"), int(0x080A_D041)));
+    let mut other = name(relative_name("_HID"), int(0x1234_5678));
+    other.extend(name(relative_name("_PRT"), int(0)));
+    let aml = scope(absolute_name("_SB"), {
+        let mut sb = device(relative_name("PCI0"), body);
+        sb.extend(device(relative_name("BRG0"), other));
+        sb
+    });
+    let table = PrtTable::from_aml(&aml).expect("deferred decode parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.root_bridges()[0].path, "\\_SB.PCI0");
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x30)));
 }

@@ -5,27 +5,27 @@
 //! controller input. Firmware instead describes the wiring in the DSDT or SSDT
 //! of each PCI root bridge: the root bridge device has `_HID` `PNP0A03`
 //! (PCI bus) or `PNP0A08` (PCI Express bus), its `_BBN` gives the secondary bus
-//! number, and its `_PRT` package maps `(device, function, pin)` to either a
-//! GSI or an interrupt-link device.
+//! number, its `_SEG` gives the PCI segment group, and its `_PRT` package maps
+//! `(device, function, pin)` to either a GSI or an interrupt-link device.
 //!
 //! This crate is the host-testable slice of that path:
 //!
-//! - [`PrtTable::from_aml`] walks a raw DSDT/SSDT AML byte stream (and
-//!   [`PrtTable::from_table`] accepts a full ACPI table with its 36-byte
+//! - `PrtTable::from_aml` walks a raw DSDT/SSDT AML byte stream (and
+//!   `PrtTable::from_table` accepts a full ACPI table with its 36-byte
 //!   header), finding PCI root bridge devices and their `_PRT` packages. The
 //!   walker only interprets the namespace structure needed to reach those
 //!   devices; it does not evaluate arbitrary AML methods.
-//! - [`Entry`] is a decoded `_PRT` entry: the raw `Address` DWord (whose high
+//! - `Entry` is a decoded `_PRT` entry: the raw `Address` DWord (whose high
 //!   word is the PCI device and low word the function, like `_ADR`), the
-//!   interrupt [`Pin`], and the route. [`Route::Gsi`] is a directly wired GSI;
-//!   [`Route::Link`] names an interrupt-link device and its source index.
-//! - [`PrtTable::resolve`] answers a `(bus, device, function, pin)` query,
-//!   matching the ACPI wildcard function (`0xFFFF`) and preferring an exact
-//!   match. A query with no entry is [`Error::NoRoute`].
+//!   interrupt [`Pin`], and the route. `Route::Gsi` is a directly wired GSI;
+//!   `Route::Link` names an interrupt-link device and its source index.
+//! - `PrtTable::resolve` answers a `(segment, bus, device, function, pin)`
+//!   query, matching the ACPI wildcard function (`0xFFFF`) and preferring an
+//!   exact match. A query with no entry is [`Error::NoRoute`].
 //! - [`Error`] is a typed error for malformed or truncated AML, bad `_PRT`
 //!   entries, and unmatched routes. The parser never panics on table bytes.
 //!
-//! Wiring [`PrtTable`] into pcid so an ACPI-only aarch64 boot routes INTx
+//! Wiring `PrtTable` into pcid so an ACPI-only aarch64 boot routes INTx
 //! without the device-tree map is a follow-up; this crate deliberately stays
 //! out of `userspace/base/drivers/pcid` and `crates/kernel`.
 //!
@@ -53,7 +53,7 @@
 //!     0x0E, 0x01, 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x10,
 //! ];
 //! let table = PrtTable::from_aml(aml).expect("valid AML");
-//! assert_eq!(table.resolve(0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+//! assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
 //! # }
 //! # #[cfg(not(feature = "alloc"))]
 //! # fn main() {}
@@ -223,6 +223,8 @@ pub struct RootBridge {
     pub path: String,
     /// The root bridge `_HID` that matched.
     pub hid: RootBridgeHid,
+    /// The PCI segment group from `_SEG`, defaulting to 0 when absent.
+    pub segment: u16,
     /// The secondary bus number from `_BBN`, defaulting to 0 when absent.
     pub bus: u8,
     entries: Vec<Entry>,
@@ -344,19 +346,34 @@ impl PrtTable {
         &self.roots
     }
 
-    /// Resolve a `(bus, device, function, pin)` query on the root bridge
-    /// whose `_BBN` (or default bus 0) equals `bus`.
+    /// Resolve a `(segment, bus, device, function, pin)` query on the unique
+    /// root bridge whose `_SEG` and `_BBN` (or default segment 0 and bus 0)
+    /// match.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnknownBus`] when no parsed root bridge has `bus`, and
+    /// Returns [`Error::UnknownBus`] when no parsed root bridge has that
+    /// segment and bus, [`Error::AmbiguousBus`] when more than one does, and
     /// [`Error::NoRoute`] when the bridge has no matching `_PRT` entry.
-    pub fn resolve(&self, bus: u8, device: u8, function: u8, pin: Pin) -> Result<Route, Error> {
-        let root = self
-            .roots
-            .iter()
-            .find(|root| root.bus == bus)
-            .ok_or(Error::UnknownBus(bus))?;
+    pub fn resolve(
+        &self,
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        pin: Pin,
+    ) -> Result<Route, Error> {
+        let mut matched = None;
+        for root in &self.roots {
+            if root.segment != segment || root.bus != bus {
+                continue;
+            }
+            if matched.is_some() {
+                return Err(Error::AmbiguousBus { segment, bus });
+            }
+            matched = Some(root);
+        }
+        let root = matched.ok_or(Error::UnknownBus { segment, bus })?;
         let entry = root.find(device, function, pin).ok_or(Error::NoRoute {
             bus,
             device,
@@ -388,8 +405,24 @@ pub enum Error {
     InvalidSource,
     /// An ACPI table header is invalid for the requested operation.
     InvalidTable(&'static str),
-    /// No root bridge has the queried secondary bus number.
-    UnknownBus(u8),
+    /// A root bridge's `_BBN` is present but not a constant bus number.
+    UnresolvedBbn,
+    /// A root bridge's `_SEG` is present but not a constant segment number.
+    UnresolvedSeg,
+    /// No root bridge has the queried PCI segment and secondary bus number.
+    UnknownBus {
+        /// PCI segment group from `_SEG`.
+        segment: u16,
+        /// Secondary bus number from `_BBN`.
+        bus: u8,
+    },
+    /// More than one root bridge has the queried PCI segment and secondary bus.
+    AmbiguousBus {
+        /// PCI segment group from `_SEG`.
+        segment: u16,
+        /// Secondary bus number from `_BBN`.
+        bus: u8,
+    },
     /// The root bridge has no `_PRT` entry for the query.
     NoRoute {
         /// Secondary bus number of the root bridge.
@@ -414,7 +447,17 @@ impl fmt::Display for Error {
             Self::InvalidPin(pin) => write!(f, "invalid PCI interrupt pin {pin}"),
             Self::InvalidSource => f.write_str("invalid _PRT interrupt source"),
             Self::InvalidTable(reason) => write!(f, "invalid ACPI table: {reason}"),
-            Self::UnknownBus(bus) => write!(f, "no PCI root bridge for bus {bus}"),
+            Self::UnresolvedBbn => f.write_str("_BBN is not a constant bus number"),
+            Self::UnresolvedSeg => f.write_str("_SEG is not a constant segment number"),
+            Self::UnknownBus { segment, bus } => {
+                write!(f, "no PCI root bridge for segment {segment} bus {bus}")
+            }
+            Self::AmbiguousBus { segment, bus } => {
+                write!(
+                    f,
+                    "multiple PCI root bridges for segment {segment} bus {bus}"
+                )
+            }
             Self::NoRoute {
                 bus,
                 device,

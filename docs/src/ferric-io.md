@@ -150,14 +150,18 @@ is used directly.
 
 `crates/acpi-prt` (`ferric-acpi-prt`, `no_std` with the default `alloc`
 feature) is the host-testable slice for the ACPI path. It walks a DSDT/SSDT
-AML byte stream (or a complete table with its 36-byte header) to find PCI root
-bridge devices whose `_HID` is `PNP0A03` or `PNP0A08`, reads the secondary bus
-from `_BBN` when present, and decodes each `Name(_PRT, Package(...))` entry.
+AML byte stream (or a complete table with its 36-byte header), collecting
+routing properties by normalized namespace path across reopened `Scope`
+blocks, to find PCI root bridge devices whose `_HID` is `PNP0A03` or
+`PNP0A08`. It reads the secondary bus from `_BBN` and the segment group from
+`_SEG` when present, decodes each `Name(_PRT, Package(...))` or constant
+`VarPackage` entry, and skips non-routing terms such as module-level `Store`.
 A decoded entry keeps the `Address` DWord, the pin (INTA through INTD) and
 either a GSI or a link-device name with its source index.
-`PrtTable::resolve(bus, device, function, pin)` returns that route, matching
-the ACPI wildcard function (`0xFFFF`), and reports typed errors for
-malformed/truncated AML and unmatched queries; malformed input never panics.
+`PrtTable::resolve(segment, bus, device, function, pin)` returns that route,
+matching the ACPI wildcard function (`0xFFFF`), and reports typed errors for
+malformed/truncated AML, unresolved `_BBN`/`_SEG` values, ambiguous
+segment/bus roots and unmatched queries; malformed input never panics.
 The parser does not evaluate AML methods, so a firmware `_PRT` implemented as a
 `Method` instead of a `Name` package is not decoded.
 

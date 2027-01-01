@@ -15,31 +15,116 @@ enum Value {
     Integer(u64),
     String(String),
     Name(String),
-    Package(Vec<Value>),
+    Package(Package),
     Other,
 }
 
-struct DeviceBuilder {
+struct Package {
+    items: Vec<Value>,
+    count: usize,
+}
+
+impl Package {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn get(&self, index: usize) -> Option<&Value> {
+        if index < self.count {
+            self.items.get(index)
+        } else {
+            None
+        }
+    }
+
+    fn slots(&self) -> impl Iterator<Item = Option<&Value>> {
+        (0..self.count).map(|index| self.get(index))
+    }
+}
+
+#[derive(Default)]
+struct Namespace {
+    entries: Vec<NamespaceEntry>,
+}
+
+struct NamespaceEntry {
     path: String,
-    hid: Option<RootBridgeHid>,
-    bbn: Option<u8>,
-    prt: Option<Vec<Entry>>,
+    hid: Option<Value>,
+    bbn: Option<Value>,
+    seg: Option<Value>,
+    prt: Option<Value>,
+}
+
+impl Namespace {
+    fn record(&mut self, path: &str, leaf: &str, value: Value) {
+        let index = match self.entries.iter().position(|entry| entry.path == path) {
+            Some(index) => index,
+            None => {
+                self.entries.push(NamespaceEntry {
+                    path: String::from(path),
+                    hid: None,
+                    bbn: None,
+                    seg: None,
+                    prt: None,
+                });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[index];
+        match leaf {
+            "_HID" => entry.hid = Some(value),
+            "_BBN" => entry.bbn = Some(value),
+            "_SEG" => entry.seg = Some(value),
+            "_PRT" => entry.prt = Some(value),
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn find_root_bridges(aml: &[u8]) -> Result<Vec<RootBridge>, Error> {
-    let mut devices = Vec::new();
-    walk_term_list(aml, "", None, &mut devices, 0)?;
+    let mut namespace = Namespace::default();
+    walk_term_list(aml, "\\", &mut namespace, 0)?;
 
     let mut roots = Vec::new();
-    for device in devices {
-        if let (Some(hid), Some(entries)) = (device.hid, device.prt) {
-            roots.push(RootBridge {
-                path: device.path,
-                hid,
-                bus: device.bbn.unwrap_or(0),
-                entries,
-            });
-        }
+    for entry in namespace.entries {
+        let NamespaceEntry {
+            path,
+            hid,
+            bbn,
+            seg,
+            prt,
+        } = entry;
+        let Some(hid) = hid.as_ref().and_then(hid_from_value) else {
+            continue;
+        };
+        let Some(prt) = prt else {
+            continue;
+        };
+        let bus = match bbn {
+            None => 0,
+            Some(Value::Integer(raw)) => {
+                u8::try_from(raw).map_err(|_| Error::MalformedAml("_BBN does not fit u8"))?
+            }
+            Some(_) => return Err(Error::UnresolvedBbn),
+        };
+        let segment = match seg {
+            None => 0,
+            Some(Value::Integer(raw)) => {
+                u16::try_from(raw).map_err(|_| Error::MalformedAml("_SEG does not fit u16"))?
+            }
+            Some(_) => return Err(Error::UnresolvedSeg),
+        };
+        let Value::Package(items) = prt else {
+            return Err(Error::MalformedPrt("_PRT is not a Package"));
+        };
+        let entries = decode_prt(&items)?;
+        roots.push(RootBridge {
+            path,
+            hid,
+            segment,
+            bus,
+            entries,
+        });
     }
     Ok(roots)
 }
@@ -47,8 +132,7 @@ pub(crate) fn find_root_bridges(aml: &[u8]) -> Result<Vec<RootBridge>, Error> {
 fn walk_term_list(
     data: &[u8],
     prefix: &str,
-    mut current: Option<&mut DeviceBuilder>,
-    out: &mut Vec<DeviceBuilder>,
+    namespace: &mut Namespace,
     depth: usize,
 ) -> Result<(), Error> {
     if depth > MAX_DEPTH {
@@ -73,17 +157,17 @@ fn walk_term_list(
                 let mut value_pos = next;
                 let value = parse_data_object(data, &mut value_pos, 0)?;
                 pos = value_pos;
-                if let Some(device) = current.as_deref_mut() {
-                    apply_name(device, &name, value)?;
-                }
+                let target = join_path(prefix, &name)?;
+                let (owner, leaf) = split_leaf(&target);
+                namespace.record(owner, leaf, value);
             }
             // ScopeOp: PkgLength NameString TermList
             0x10 => {
                 let body = take_package(data, &mut pos, 1)?;
                 let (name, body_pos) = parse_name_string_at(body, 0)?;
-                let scope_path = join_path(prefix, &name);
+                let scope_path = join_path(prefix, &name)?;
                 let rest = body.get(body_pos..).ok_or(Error::Truncated)?;
-                walk_term_list(rest, &scope_path, None, out, depth + 1)?;
+                walk_term_list(rest, &scope_path, namespace, depth + 1)?;
             }
             // MethodOp: PkgLength NameString MethodFlags TermList
             0x14 => {
@@ -139,16 +223,9 @@ fn walk_term_list(
                     0x82 => {
                         let body = take_package(data, &mut pos, 2)?;
                         let (name, body_pos) = parse_name_string_at(body, 0)?;
-                        let path = join_path(prefix, &name);
-                        let mut device = DeviceBuilder {
-                            path: path.clone(),
-                            hid: None,
-                            bbn: None,
-                            prt: None,
-                        };
+                        let path = join_path(prefix, &name)?;
                         let rest = body.get(body_pos..).ok_or(Error::Truncated)?;
-                        walk_term_list(rest, &path, Some(&mut device), out, depth + 1)?;
-                        out.push(device);
+                        walk_term_list(rest, &path, namespace, depth + 1)?;
                     }
                     // ProcessorOp, PowerResOp, ThermalZoneOp.
                     0x83..=0x85 => {
@@ -175,36 +252,17 @@ fn walk_term_list(
             0x8A..=0x8D | 0x8F => {
                 skip_operands(data, &mut pos, 3, depth)?;
             }
+            // Store, CopyObject, Notify and expression statements do not
+            // declare namespace routing properties.
+            0x70..=0x89 | 0x8E | 0x90..=0x99 | 0x9C..=0x9E | 0xA4 => {
+                skip_term_arg(data, &mut pos, depth)?;
+            }
             // NoopOp, BreakOp, ContinueOp.
             0xA3 | 0xA5 | 0x9F => {
                 pos = pos.checked_add(1).ok_or(Error::Truncated)?;
             }
             _ => return Err(Error::MalformedAml("unsupported AML opcode at term list")),
         }
-    }
-    Ok(())
-}
-
-fn apply_name(device: &mut DeviceBuilder, name: &str, value: Value) -> Result<(), Error> {
-    let leaf = name.rsplit('.').next().unwrap_or(name);
-    match leaf {
-        "_HID" => {
-            if let Some(hid) = hid_from_value(&value) {
-                device.hid = Some(hid);
-            }
-        }
-        "_BBN" => {
-            if let Value::Integer(raw) = value {
-                let bus =
-                    u8::try_from(raw).map_err(|_| Error::MalformedAml("_BBN does not fit u8"))?;
-                device.bbn = Some(bus);
-            }
-        }
-        "_PRT" => match value {
-            Value::Package(items) => device.prt = Some(decode_prt(&items)?),
-            _ => return Err(Error::MalformedPrt("_PRT is not a Package")),
-        },
-        _ => {}
     }
     Ok(())
 }
@@ -219,29 +277,42 @@ fn hid_from_value(value: &Value) -> Option<RootBridgeHid> {
     }
 }
 
-fn decode_prt(items: &[Value]) -> Result<Vec<Entry>, Error> {
+fn decode_prt(items: &Package) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::with_capacity(items.len());
-    for item in items {
+    for item in items.slots() {
+        let Some(item) = item else {
+            continue;
+        };
         let Value::Package(parts) = item else {
             return Err(Error::MalformedPrt("entry is not a Package"));
         };
+        if (0..parts.len()).all(|index| parts.get(index).is_none()) {
+            continue;
+        }
         if parts.len() != 4 {
             return Err(Error::MalformedPrt("entry must have four elements"));
         }
-        let address =
-            as_u32(&parts[0]).ok_or(Error::MalformedPrt("address is not a 32-bit integer"))?;
-        let pin_raw = as_u64(&parts[1]).ok_or(Error::MalformedPrt("pin is not an integer"))?;
+        let address = parts
+            .get(0)
+            .and_then(as_u32)
+            .ok_or(Error::MalformedPrt("address is not a 32-bit integer"))?;
+        let pin_raw = parts
+            .get(1)
+            .and_then(as_u64)
+            .ok_or(Error::MalformedPrt("pin is not an integer"))?;
         let pin_raw = u8::try_from(pin_raw).map_err(|_| Error::MalformedPrt("pin out of range"))?;
         let pin = Pin::from_raw(pin_raw).ok_or(Error::InvalidPin(u32::from(pin_raw)))?;
-        let source_index =
-            as_u32(&parts[3]).ok_or(Error::MalformedPrt("source index is not a 32-bit integer"))?;
-        let route = match &parts[2] {
-            Value::Integer(0) => Route::Gsi(source_index),
-            Value::Name(name) | Value::String(name) => Route::Link {
+        let source_index = parts
+            .get(3)
+            .and_then(as_u32)
+            .ok_or(Error::MalformedPrt("source index is not a 32-bit integer"))?;
+        let route = match parts.get(2) {
+            Some(Value::Integer(0)) => Route::Gsi(source_index),
+            Some(Value::Name(name) | Value::String(name)) => Route::Link {
                 name: name.clone(),
                 source_index,
             },
-            Value::Integer(_) => return Err(Error::InvalidSource),
+            Some(Value::Integer(_)) => return Err(Error::InvalidSource),
             _ => return Err(Error::MalformedPrt("source is not an integer or name")),
         };
         entries.push(Entry {
@@ -264,21 +335,43 @@ fn as_u32(value: &Value) -> Option<u32> {
     as_u64(value).and_then(|raw| u32::try_from(raw).ok())
 }
 
-fn join_path(prefix: &str, name: &str) -> String {
-    if let Some(rest) = name.strip_prefix('\\') {
-        let mut path = String::with_capacity(1 + rest.len());
-        path.push('\\');
-        path.push_str(rest);
-        return path;
+fn join_path(prefix: &str, name: &str) -> Result<String, Error> {
+    let mut segments: Vec<&str> = Vec::new();
+    let rest = if let Some(rest) = name.strip_prefix('\\') {
+        rest
+    } else {
+        for segment in prefix.trim_start_matches('\\').split('.') {
+            if !segment.is_empty() {
+                segments.push(segment);
+            }
+        }
+        let mut rest = name;
+        while let Some(stripped) = rest.strip_prefix('^') {
+            rest = stripped;
+            if segments.pop().is_none() {
+                return Err(Error::InvalidName);
+            }
+        }
+        rest
+    };
+    if !rest.is_empty() {
+        for segment in rest.split('.') {
+            if segment.is_empty() {
+                return Err(Error::InvalidName);
+            }
+            segments.push(segment);
+        }
     }
-    if prefix.is_empty() {
-        return String::from(name);
+    let mut path = String::from("\\");
+    path.push_str(&segments.join("."));
+    Ok(path)
+}
+
+fn split_leaf(path: &str) -> (&str, &str) {
+    match path.rfind('.') {
+        Some(index) => (&path[..index], &path[index + 1..]),
+        None => ("\\", path.strip_prefix('\\').unwrap_or(path)),
     }
-    let mut path = String::with_capacity(prefix.len() + 1 + name.len());
-    path.push_str(prefix);
-    path.push('.');
-    path.push_str(name);
-    path
 }
 
 fn take_package<'a>(
@@ -477,10 +570,7 @@ fn parse_data_object(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value
             Ok(Value::Other)
         }
         0x12 => parse_package(data, pos, depth),
-        0x13 => {
-            let _ = take_package(data, pos, 1)?;
-            Ok(Value::Other)
-        }
+        0x13 => parse_var_package(data, pos, depth),
         0x5B => {
             let second = *data.get(*pos + 1).ok_or(Error::Truncated)?;
             match second {
@@ -505,16 +595,31 @@ fn parse_package(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value, Er
     let body = take_package(data, pos, 1)?;
     let (count_byte, elements) = body.split_first().ok_or(Error::Truncated)?;
     let count = usize::from(*count_byte);
+    let items = parse_package_items(elements, depth)?;
+    Ok(Value::Package(Package { items, count }))
+}
+
+fn parse_var_package(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value, Error> {
+    let body = take_package(data, pos, 1)?;
     let mut inner_pos = 0;
-    let mut items = Vec::with_capacity(count);
+    let count = match parse_data_object(body, &mut inner_pos, depth + 1) {
+        Ok(Value::Integer(raw)) => raw,
+        Ok(_) | Err(_) => return Ok(Value::Other),
+    };
+    let count =
+        usize::try_from(count).map_err(|_| Error::MalformedAml("VarPackage count out of range"))?;
+    let elements = body.get(inner_pos..).ok_or(Error::Truncated)?;
+    let items = parse_package_items(elements, depth)?;
+    Ok(Value::Package(Package { items, count }))
+}
+
+fn parse_package_items(elements: &[u8], depth: usize) -> Result<Vec<Value>, Error> {
+    let mut inner_pos = 0;
+    let mut items = Vec::new();
     while inner_pos < elements.len() {
-        let item = parse_data_object(elements, &mut inner_pos, depth + 1)?;
-        items.push(item);
+        items.push(parse_data_object(elements, &mut inner_pos, depth + 1)?);
     }
-    if items.len() != count {
-        return Err(Error::MalformedAml("package element count mismatch"));
-    }
-    Ok(Value::Package(items))
+    Ok(items)
 }
 
 fn read_le(data: &[u8], pos: &mut usize, bytes: usize) -> Result<u64, Error> {
@@ -547,6 +652,10 @@ fn skip_term_arg(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), Error
             let _ = parse_data_object(data, pos, depth)?;
             Ok(())
         }
+        0x60..=0x6E => {
+            *pos = pos.checked_add(1).ok_or(Error::Truncated)?;
+            Ok(())
+        }
         0x5B => skip_extended_term_arg(data, pos, depth),
         0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x77 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E
         | 0x7F | 0x84 | 0x85 => {
@@ -557,11 +666,12 @@ fn skip_term_arg(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), Error
             };
             skip_operands(data, pos, operands, depth)
         }
-        0x75 | 0x76 | 0x83 | 0x87 | 0x8E | 0x92 => skip_operands(data, pos, 1, depth),
+        0x75 | 0x76 | 0x83 | 0x87 | 0x8E | 0x92 | 0xA4 => skip_operands(data, pos, 1, depth),
         0x78 => skip_operands(data, pos, 4, depth),
         0x80 | 0x81 | 0x82 | 0x86 | 0x90 | 0x91 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 | 0x98
         | 0x99 | 0x9D => skip_operands(data, pos, 2, depth),
-        0x8A | 0x8B | 0x8C | 0x8D | 0x8F | 0x9C => skip_operands(data, pos, 3, depth),
+        0x89 => skip_match_operands(data, pos, depth),
+        0x88 | 0x8A | 0x8B | 0x8C | 0x8D | 0x8F | 0x9C => skip_operands(data, pos, 3, depth),
         0x9E => skip_operands(data, pos, 4, depth),
         byte if is_name_start(byte) => {
             let (_, next) = parse_name_string_at(data, *pos)?;
@@ -622,6 +732,21 @@ fn skip_extended_term_arg(data: &[u8], pos: &mut usize, depth: usize) -> Result<
             "unsupported extended AML term argument",
         )),
     }
+}
+
+fn skip_match_operands(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), Error> {
+    let mut cursor = (*pos).checked_add(1).ok_or(Error::Truncated)?;
+    skip_term_arg(data, &mut cursor, depth + 1)?;
+    for _ in 0..2 {
+        cursor = cursor.checked_add(1).ok_or(Error::Truncated)?;
+        if cursor > data.len() {
+            return Err(Error::Truncated);
+        }
+        skip_term_arg(data, &mut cursor, depth + 1)?;
+    }
+    skip_term_arg(data, &mut cursor, depth + 1)?;
+    *pos = cursor;
+    Ok(())
 }
 
 fn skip_operands(data: &[u8], pos: &mut usize, count: usize, depth: usize) -> Result<(), Error> {
