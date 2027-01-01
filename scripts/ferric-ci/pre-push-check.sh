@@ -14,8 +14,9 @@ Usage: scripts/ferric-ci/pre-push-check.sh [--full]
 
 Run the host workspace quality gate from the repository root.
 
-  (default)  cargo fmt, strict Clippy/Rustdoc, and tests for the Ferric
-             tools/libraries packages listed in host-tools.yml
+  (default)  cargo fmt (including the kernel helper check matching
+             kernel-lints.yml), strict Clippy/Rustdoc, and tests for the
+             Ferric tools/libraries packages listed in host-tools.yml
   --full     also run cargo test --locked --workspace
   -h, --help show this help
 
@@ -100,6 +101,12 @@ echo "pre-push-check: host gate in $repo_root (mode: $mode)"
 
 run_step "cargo fmt --all --check" \
     cargo fmt --all --check
+
+# Mirrors the "Kernel helper format" step in .github/workflows/kernel-lints.yml.
+# crates/kernel/rustfmt.toml sets style_edition = 2015, so the root cargo fmt
+# check above does not cover the kernel's helper crate.
+run_step "cargo fmt (kernel helper, crates/kernel/rustfmt.toml)" \
+    cargo fmt --manifest-path crates/kernel/tests/Cargo.toml -p ferric-kernel-tests --check
 
 run_step "cargo clippy (strict, Ferric tools/libraries)" \
     cargo clippy --locked --no-deps --all-targets "${package_args[@]}" -- -D warnings
