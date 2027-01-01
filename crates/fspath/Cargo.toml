@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
-veritest = { git = "https://github.com/rexlunae/veritest.git", rev = "c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432" }
+veritest = "0.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }

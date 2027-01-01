@@ -54,3 +54,27 @@ fn path_ino_is_deterministic_and_non_reserved(path: String) {
         assert!(ino >= (1u64 << 63));
     }
 }
+
+fn sanitize_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw.chars().filter(|&c| c != '/').collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[property(cases = 256, seed = 0xfe01_0003)]
+fn normalize_resolves_parent_segments(raw_a: String, raw_b: String, raw_c: String) {
+    let a = sanitize_segment(&raw_a, "alpha");
+    let b = sanitize_segment(&raw_b, "beta");
+    let c = sanitize_segment(&raw_c, "gamma");
+
+    assert_eq!(
+        normalize(&format!("/{a}/{b}"), &format!("../{c}")),
+        format!("/{a}/{c}")
+    );
+    assert_eq!(normalize(&format!("/{a}"), ".."), "/");
+    assert_eq!(normalize("/", ".."), "/");
+    assert_eq!(normalize(&format!("/{a}/{b}"), "../.."), "/");
+}
