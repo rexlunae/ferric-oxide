@@ -142,6 +142,8 @@ pub enum DlError {
         paths: Vec<String>,
         /// Last candidate that failed for a reason other than absence, if any.
         access_error: Option<(String, Errno)>,
+        /// First candidate that returned `ENOENT`, if any.
+        missing_error: Option<(String, Errno)>,
     },
     /// Opening, inspecting or mapping the selected object failed.
     Open {
@@ -254,6 +256,20 @@ impl fmt::Display for DlError {
                 access_error: Some((path, _)),
                 ..
             } => write!(f, "access '{path}' failed"),
+            Self::Search {
+                name,
+                missing_error: Some((path, _)),
+                ..
+            } if name.contains('/') => write!(f, "access '{path}' failed"),
+            Self::Search {
+                name,
+                paths,
+                missing_error: Some((path, _)),
+                ..
+            } => write!(
+                f,
+                "'{name}' is in none of {paths:?}: access '{path}' failed"
+            ),
             Self::Search { name, paths, .. } => write!(f, "'{name}' is in none of {paths:?}"),
             Self::Open {
                 path, operation, ..
@@ -280,6 +296,10 @@ impl core::error::Error for DlError {
                 ..
             }
             | Self::Open { source, .. } => Some(source),
+            Self::Search {
+                missing_error: Some((_, source)),
+                ..
+            } => Some(source),
             Self::Load { source, .. } => Some(source),
             Self::Relocate(source) => Some(source),
             Self::NotFound
@@ -302,6 +322,7 @@ mod tests {
             name: "missing.so".into(),
             paths: vec!["/lib".into()],
             access_error: None,
+            missing_error: None,
         };
         assert_eq!(
             format!("{missing}"),
@@ -325,6 +346,7 @@ mod tests {
             name: "blocked.so".into(),
             paths: vec!["/lib".into()],
             access_error: Some(("/lib/blocked.so".into(), Errno(13))),
+            missing_error: None,
         };
         assert_eq!(format!("{access}"), "access '/lib/blocked.so' failed");
         assert!(format!("{}", access.report()).starts_with("access '/lib/blocked.so' failed: "));
@@ -425,6 +447,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_search_reports_the_path_and_enoent_errno() {
+        let missing = DlError::Search {
+            name: "missing.so".into(),
+            paths: vec!["/lib".into()],
+            access_error: None,
+            missing_error: Some(("/lib/missing.so".into(), Errno(2))),
+        };
+        assert_eq!(
+            format!("{missing}"),
+            "'missing.so' is in none of [\"/lib\"]: access '/lib/missing.so' failed"
+        );
+        let report = format!("{}", missing.report());
+        assert!(report.starts_with("'missing.so' is in none of [\"/lib\"]: "));
+        assert!(report.ends_with("(errno 2)"));
+
+        let direct = DlError::Search {
+            name: "/usr/bin/ion".into(),
+            paths: vec!["/lib".into()],
+            access_error: None,
+            missing_error: Some(("/usr/bin/ion".into(), Errno(2))),
+        };
+        assert_eq!(format!("{direct}"), "access '/usr/bin/ion' failed");
+        let fatal = format!("{}", direct.fatal("/usr/bin/ion"));
+        assert!(fatal.starts_with("[ld.so]: failed to link '/usr/bin/ion': Search"));
+        assert!(fatal.contains("\n[ld.so]: access '/usr/bin/ion' failed: "));
+        assert!(fatal.contains("(errno 2)\n[ld.so]: enable debug output"));
+    }
+
+    #[test]
     fn dl_errors_expose_their_whole_source_chain() {
         use core::error::Error;
         let mapped = DlError::Load {
@@ -481,8 +532,15 @@ mod tests {
             name: "blocked.so".into(),
             paths: vec!["/lib".into()],
             access_error: Some(("/lib/blocked.so".into(), Errno(13))),
+            missing_error: None,
         };
-        for (error, errno) in [(&opened, 5), (&access, 13)] {
+        let missing_path = DlError::Search {
+            name: "missing.so".into(),
+            paths: vec!["/lib".into()],
+            access_error: None,
+            missing_error: Some(("/lib/missing.so".into(), Errno(2))),
+        };
+        for (error, errno) in [(&opened, 5), (&access, 13), (&missing_path, 2)] {
             let source = error.source().and_then(|e| e.downcast_ref::<Errno>());
             assert_eq!(source, Some(&Errno(errno)));
         }
@@ -490,6 +548,7 @@ mod tests {
             name: "missing.so".into(),
             paths: vec![],
             access_error: None,
+            missing_error: None,
         };
         for error in [
             missing,
