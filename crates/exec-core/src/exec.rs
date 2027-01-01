@@ -775,6 +775,24 @@ impl Executor {
             };
             slot.flags.fetch_and(!WAKE, Ordering::SeqCst);
             slot.transition(TaskState::Running);
+            // A cancel published after the drain above sets CANCEL without
+            // changing the slot state. Settle it before dispatching the body,
+            // so a Done step cannot clear the request.
+            if slot.flags.load(Ordering::SeqCst) & CANCEL != 0 {
+                drop(body);
+                slot.transition(TaskState::Cancelled);
+                slot.deadline = None;
+                slot.flags.store(0, Ordering::SeqCst);
+                self.stats.cancelled += 1;
+                let detached = !slot.join_interest;
+                if detached {
+                    self.reap(id);
+                }
+                outcome.cancelled += 1;
+                budget -= 1;
+                self.drain(&mut outcome);
+                continue;
+            }
             let step = {
                 let mut ctx = TaskCtx { flags: &slot.flags };
                 body(&mut ctx)
@@ -1940,6 +1958,107 @@ mod tests {
         assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
         assert_eq!(drops.get(), 1);
         assert_eq!(exec.state(id), None);
+    }
+
+    /// Calls a registered waker's cancel once when dropped, modelling a remote
+    /// producer publishing cancellation during another task's cleanup.
+    struct CancelOnDrop {
+        waker: Rc<RefCell<Option<Waker>>>,
+        drops: Rc<Cell<u64>>,
+    }
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            if let Some(waker) = self.waker.borrow_mut().take() {
+                waker.cancel();
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_after_drain_before_dispatch_settles_without_running_body() {
+        let mut exec = executor(4, 4);
+        let drops_c = Rc::new(Cell::new(0));
+        let drops_d = Rc::new(Cell::new(0));
+        let drops_b = Rc::new(Cell::new(0));
+        let waker_b_for_c: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+
+        // C waits; when C is cancelled, dropping its body cancels B.
+        let c = exec
+            .spawn({
+                let guard = CancelOnDrop {
+                    waker: Rc::clone(&waker_b_for_c),
+                    drops: Rc::clone(&drops_c),
+                };
+                let mut started = false;
+                move |_| {
+                    let _ = &guard;
+                    assert!(!started, "cancelled C body must not run again");
+                    started = true;
+                    Step::Wait
+                }
+            })
+            .expect("spawn c");
+        let waker_c = exec.waker(c).expect("c waker");
+
+        // D waits; when D is cancelled by A, dropping its body cancels C.
+        let d = exec
+            .spawn({
+                let guard = CancelOnDrop {
+                    waker: Rc::new(RefCell::new(Some(waker_c))),
+                    drops: Rc::clone(&drops_d),
+                };
+                let mut started = false;
+                move |_| {
+                    let _ = &guard;
+                    assert!(!started, "cancelled D body must not run again");
+                    started = true;
+                    Step::Wait
+                }
+            })
+            .expect("spawn d");
+        let waker_d = exec.waker(d).expect("d waker");
+        assert_eq!(exec.poll().ran, 2, "C and D enter Waiting");
+        assert_eq!(exec.state(c), Some(TaskState::Waiting));
+        assert_eq!(exec.state(d), Some(TaskState::Waiting));
+
+        // A cancels D during its body. The step-boundary drain drops D's body,
+        // which publishes C's cancel after that drain snapshotted its bits. The
+        // next iteration pops B first, then its drain drops C's body, which
+        // publishes B's cancel after that drain snapshotted too. B is therefore
+        // Ready+CANCEL at dispatch with its hint still pending.
+        let a = exec
+            .spawn(move |_| {
+                waker_d.cancel();
+                Step::Done { result: 1 }
+            })
+            .expect("spawn a");
+        let b = exec
+            .spawn({
+                let guard = DropGuard(Rc::clone(&drops_b));
+                move |_| {
+                    let _ = &guard;
+                    panic!("cancelled B body must not run");
+                }
+            })
+            .expect("spawn b");
+        *waker_b_for_c.borrow_mut() = Some(exec.waker(b).expect("b waker"));
+
+        let outcome = exec.poll();
+        assert_eq!(
+            outcome.ran, 1,
+            "only A ran; B was cancelled before dispatch"
+        );
+        assert_eq!(outcome.cancelled, 3, "D, C and B each settled once");
+        assert_eq!(exec.stats().cancelled, 3);
+        assert_eq!(drops_c.get(), 1);
+        assert_eq!(drops_d.get(), 1);
+        assert_eq!(drops_b.get(), 1);
+        assert_eq!(exec.state(b), Some(TaskState::Cancelled));
+        assert_eq!(exec.join(b), Some(JoinOutcome::Cancelled));
+        assert_eq!(exec.stats().cancelled, 3, "B's cancel is counted once");
+        assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
     }
 
     #[test]
