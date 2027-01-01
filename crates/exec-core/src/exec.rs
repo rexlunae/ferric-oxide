@@ -404,6 +404,9 @@ struct Slot {
     generation: u32,
     state: TaskState,
     flags: Arc<AtomicU64>,
+    /// The shared handle state for this occupancy, created at spawn and released
+    /// by the worker at reap or teardown so wakes only clone it.
+    wake: Option<Arc<WakeState>>,
     deadline: Option<u64>,
     join_interest: bool,
     result: Option<u64>,
@@ -418,6 +421,7 @@ impl Slot {
             // A never-spawned slot has no flag-word clients; generation 0 makes
             // any stray waker fail its generation check.
             flags: Arc::new(AtomicU64::new(0)),
+            wake: None,
             deadline: None,
             join_interest: false,
             result: None,
@@ -437,9 +441,10 @@ impl Slot {
 
 /// The shared wake target behind a [`Waker`].
 ///
-/// One value is created per [`Executor::waker`] call and holds the occupancy's
-/// flag-word identity. Stale targets fail the generation comparison and drop
-/// their notification without touching any newer occupant of the same slot.
+/// One value is created per task occupancy at [`Executor::spawn`] and kept by
+/// the slot until reap or teardown, so [`Executor::waker`] only clones an
+/// existing `Arc`. Stale targets fail the generation comparison and drop their
+/// notification without touching any newer occupant of the same slot.
 pub struct WakeState {
     channel: Arc<Channel>,
     flags: Arc<AtomicU64>,
@@ -582,8 +587,19 @@ impl Waker {
         self.vtable
     }
 
+    /// Returns the shared state this handle dispatches through.
+    ///
+    /// The exported [`WakerVTable`] hooks accept this state, so callers can
+    /// invoke [`vtable`](Self::vtable) directly without consuming the handle.
+    pub fn state(&self) -> &WakeState {
+        &self.state
+    }
+
     /// Wakes the task once, coalescing duplicates; wakes after settle are dropped.
-    pub fn wake(self) {
+    ///
+    /// The handle is borrowed: no shared wake state is released on the
+    /// notifying thread.
+    pub fn wake(&self) {
         self.vtable.wake(&self.state);
     }
 
@@ -671,36 +687,43 @@ impl Executor {
         let Some(index) = self.free.pop_front() else {
             return Err(AdmissionError::PoolFull);
         };
+        let channel = Arc::clone(&self.channel);
         let slot = &mut self.slots[usize::from(index)];
         debug_assert_eq!(slot.state, TaskState::Free);
         let generation = slot.generation;
+        let id = TaskId::new(index, generation);
         slot.transition(TaskState::Pending);
         // A fresh flag-word identity keeps a paused stale waker's CAS away from
         // this occupancy. Allocation happens at spawn, never on a wake path.
-        slot.flags = Arc::new(AtomicU64::new(flag_word(generation, false, false)));
+        let flags = Arc::new(AtomicU64::new(flag_word(generation, false, false)));
+        slot.wake = Some(Arc::new(WakeState {
+            channel,
+            flags: Arc::clone(&flags),
+            id,
+        }));
+        slot.flags = flags;
         slot.deadline = None;
         slot.join_interest = true;
         slot.result = None;
         slot.body = Some(Box::new(body));
         slot.transition(TaskState::Ready);
-        let id = TaskId::new(index, generation);
         self.ready.push_back(id);
         self.stats.spawned += 1;
         Ok(id)
     }
 
     /// Returns a [`Waker`] for `id`, or `None` when the id is stale or settled.
+    ///
+    /// Only the occupancy's shared wake handle is cloned; this allocates
+    /// nothing.
     pub fn waker(&self, id: TaskId) -> Option<Waker> {
         let slot = self.slots.get(id.index())?;
         if slot.generation != id.generation() || !slot.state.is_live() {
             return None;
         }
+        let state = slot.wake.as_ref()?;
         Some(Waker {
-            state: Arc::new(WakeState {
-                channel: Arc::clone(&self.channel),
-                flags: Arc::clone(&slot.flags),
-                id,
-            }),
+            state: Arc::clone(state),
             vtable: &CORE_WAKER_VTABLE,
         })
     }
@@ -871,7 +894,11 @@ impl Executor {
     }
 
     /// Consumes bitmap hints, with a flag scan while producers are in flight.
+    ///
+    /// Queue and deadline entries invalidated by the drain are compacted once
+    /// after the batch, not rescanned per cancelled or woken task.
     fn drain(&mut self, outcome: &mut PollOutcome) {
+        let mut dirty = false;
         if self.channel.hints.load(Ordering::SeqCst) != 0 {
             // Snapshot each word once: repeated low-index wakes cannot starve
             // the other bits, and each drain applies at most capacity hints.
@@ -881,28 +908,33 @@ impl Executor {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     self.stats.notifications += 1;
-                    self.apply(word * 64 + bit, outcome);
+                    dirty |= self.apply(word * 64 + bit, outcome);
                 }
             }
         }
         if self.channel.writers.load(Ordering::SeqCst) != 0 {
             for index in 0..self.slots.len() {
-                self.apply(index, outcome);
+                dirty |= self.apply(index, outcome);
             }
+        }
+        if dirty {
+            self.compact_ready();
+            self.compact_sleepers();
         }
     }
 
-    /// Applies the recorded wake or cancel flags of one slot.
-    fn apply(&mut self, index: usize, outcome: &mut PollOutcome) {
+    /// Applies the recorded wake or cancel flags of one slot and reports whether
+    /// any queue or sleeper entry became stale.
+    fn apply(&mut self, index: usize, outcome: &mut PollOutcome) -> bool {
         if index >= self.slots.len() {
-            return;
+            return false;
         }
         let (word, id, state, sleeping) = {
             let slot = &mut self.slots[index];
             let word = slot.flags.fetch_and(GEN_MASK, Ordering::SeqCst);
             let generation = ((word & GEN_MASK) >> GEN_SHIFT) as u32;
             if generation == 0 || generation != slot.generation {
-                return;
+                return false;
             }
             (
                 word,
@@ -915,9 +947,10 @@ impl Executor {
             if matches!(
                 state,
                 TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping
-            ) && self.settle_cancel(id)
+            ) && let Some((was_ready, was_sleeping)) = self.settle_cancel(id)
             {
                 outcome.cancelled += 1;
+                return was_ready || was_sleeping;
             }
         } else if word & WAKE != 0 && matches!(state, TaskState::Waiting | TaskState::Sleeping) {
             {
@@ -926,27 +959,27 @@ impl Executor {
                 slot.transition(TaskState::Ready);
             }
             self.ready.push_back(id);
-            if sleeping.is_some() {
-                self.sleepers.retain(|Reverse((_, task))| *task != id);
-            }
             outcome.woken += 1;
+            return sleeping.is_some();
         }
+        false
     }
 
-    /// Settles a non-running live task as cancelled; returns whether it settled.
-    fn settle_cancel(&mut self, id: TaskId) -> bool {
+    /// Settles a non-running live task as cancelled.
+    ///
+    /// Returns whether the task had a ready-queue or sleeper entry to compact,
+    /// or `None` when it did not settle.
+    fn settle_cancel(&mut self, id: TaskId) -> Option<(bool, bool)> {
         let (sleeping, was_ready, detached) = {
-            let Some(slot) = self.slots.get_mut(id.index()) else {
-                return false;
-            };
+            let slot = self.slots.get_mut(id.index())?;
             if slot.generation != id.generation() {
-                return false;
+                return None;
             }
             if !matches!(
                 slot.state,
                 TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping
             ) {
-                return false;
+                return None;
             }
             let was_ready = slot.state == TaskState::Ready;
             let sleeping = slot.deadline.take().is_some();
@@ -957,16 +990,32 @@ impl Executor {
             (sleeping, was_ready, detached)
         };
         self.stats.cancelled += 1;
-        if was_ready {
-            self.ready.retain(|task| *task != id);
-        }
-        if sleeping {
-            self.sleepers.retain(|Reverse((_, task))| *task != id);
-        }
         if detached {
             self.reap(id);
         }
-        true
+        Some((was_ready, sleeping))
+    }
+
+    /// Drops ready entries that no longer name a ready occupancy.
+    fn compact_ready(&mut self) {
+        let slots = &self.slots;
+        self.ready.retain(|id| {
+            slots.get(id.index()).is_some_and(|slot| {
+                slot.generation == id.generation() && slot.state == TaskState::Ready
+            })
+        });
+    }
+
+    /// Drops sleeper entries that no longer match a live sleeping deadline.
+    fn compact_sleepers(&mut self) {
+        let slots = &self.slots;
+        self.sleepers.retain(|Reverse((deadline, id))| {
+            slots.get(id.index()).is_some_and(|slot| {
+                slot.generation == id.generation()
+                    && slot.state == TaskState::Sleeping
+                    && slot.deadline == Some(*deadline)
+            })
+        });
     }
 
     /// Cancels a live task.
@@ -982,17 +1031,27 @@ impl Executor {
     /// Returns [`CancelError::InvalidId`] for a stale or out-of-pool id and
     /// [`CancelError::NotLive`] when the task already settled.
     pub fn cancel(&mut self, id: TaskId) -> Result<(), CancelError> {
-        let Some(slot) = self.slots.get(id.index()) else {
-            return Err(CancelError::InvalidId);
+        let state = {
+            let Some(slot) = self.slots.get(id.index()) else {
+                return Err(CancelError::InvalidId);
+            };
+            if slot.generation != id.generation()
+                || matches!(slot.state, TaskState::Free | TaskState::Retired)
+            {
+                return Err(CancelError::InvalidId);
+            }
+            slot.state
         };
-        if slot.generation != id.generation()
-            || matches!(slot.state, TaskState::Free | TaskState::Retired)
-        {
-            return Err(CancelError::InvalidId);
-        }
-        match slot.state {
+        match state {
             TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping => {
-                self.settle_cancel(id);
+                if let Some((was_ready, was_sleeping)) = self.settle_cancel(id) {
+                    if was_ready {
+                        self.compact_ready();
+                    }
+                    if was_sleeping {
+                        self.compact_sleepers();
+                    }
+                }
                 Ok(())
             }
             TaskState::Running => {
@@ -1061,9 +1120,7 @@ impl Executor {
             slot.state,
             TaskState::Completed | TaskState::Cancelled
         ));
-        if slot.state == TaskState::Cancelled {
-            self.ready.retain(|task| *task != id);
-        }
+        slot.wake = None;
         slot.deadline = None;
         slot.join_interest = false;
         slot.result = None;
@@ -1133,6 +1190,7 @@ impl Drop for Executor {
         // zeroed generation and become stale, so they cannot touch a dead pool.
         for slot in &mut self.slots {
             slot.flags.store(0, Ordering::SeqCst);
+            slot.wake = None;
             slot.body.take();
         }
     }
@@ -1407,7 +1465,7 @@ mod tests {
         let mut exec = executor(1, 4);
         let first = exec.spawn(|_| Step::Wait).expect("spawn");
         let old_waker = exec.waker(first).expect("waker");
-        let old_flags = Arc::clone(&old_waker.state.flags);
+        let old_flags = Arc::clone(&old_waker.state().flags);
         exec.cancel(first).expect("cancel");
         assert_eq!(exec.join(first), Some(JoinOutcome::Cancelled));
         assert!(old_waker.is_stale());
@@ -1470,11 +1528,78 @@ mod tests {
 
         exec.cancel(id).expect("cancel");
         assert!(waker.is_stale());
-        assert!(vtable.is_stale(&waker.state));
-        vtable.wake_by_ref(&waker.state);
+        assert!(vtable.is_stale(waker.state()));
+        vtable.wake_by_ref(waker.state());
         waker.wake();
         assert_eq!(exec.poll().ran, 0);
         assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn waker_lookups_share_one_state_per_occupancy() {
+        let mut exec = executor(2, 4);
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        let first = exec.waker(id).expect("waker");
+        let second = exec.waker(id).expect("waker");
+        assert!(
+            core::ptr::eq(first.state(), second.state()),
+            "lookups clone the occupancy's shared wake state"
+        );
+        first.wake();
+        assert!(
+            core::ptr::eq(first.state(), second.state()),
+            "a borrowed wake keeps the shared state alive"
+        );
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+    }
+
+    #[test]
+    fn remote_cancellations_compact_ready_and_sleeping_entries_once() {
+        let clock = Arc::new(FakeClock::new());
+        let mut exec = executor_with(256, 256, &clock);
+        let mut ids = Vec::new();
+        let mut wakers = Vec::new();
+        for _ in 0..128 {
+            let id = exec
+                .spawn(|_| Step::WaitDeadline { deadline: 1_000 })
+                .expect("spawn");
+            wakers.push(exec.waker(id).expect("waker"));
+            ids.push(id);
+        }
+        assert_eq!(exec.poll().ran, 128);
+        for waker in &wakers {
+            waker.cancel();
+        }
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 0);
+        assert_eq!(outcome.cancelled, 128);
+        assert_eq!(outcome.ready_after, 0);
+        assert_eq!(exec.next_deadline(), None);
+        assert!(exec.sleepers.is_empty());
+        for id in ids {
+            assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        }
+
+        let mut exec = executor_with(256, 256, &clock);
+        let mut ids = Vec::new();
+        let mut wakers = Vec::new();
+        for _ in 0..256 {
+            let id = exec.spawn(|_| Step::Wait).expect("spawn");
+            wakers.push(exec.waker(id).expect("waker"));
+            ids.push(id);
+        }
+        for waker in &wakers {
+            waker.cancel();
+        }
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 0);
+        assert_eq!(outcome.cancelled, 256);
+        assert_eq!(outcome.ready_after, 0);
+        assert!(exec.ready.is_empty());
+        for id in ids {
+            assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        }
     }
 
     #[test]

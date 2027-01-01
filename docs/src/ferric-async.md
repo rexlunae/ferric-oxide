@@ -75,7 +75,10 @@ a step. It is not a kernel context and has no stack.
   past completion, a late response) fail harmlessly on the new occupant. The
   generation is 32-bit and an exhausted slot retires rather than wrapping.
   Each occupancy has a distinct flag identity, so a paused stale waker cannot
-  mutate a new task. Out-of-pool public ids are rejected without indexing panics.
+  mutate a new task. The occupancy's shared `WakeState` is created at spawn and
+  released by the worker at reap or teardown, so `waker()` only clones it and
+  `Waker::wake` borrows the handle instead of dropping shared state on the
+  notifying path. Out-of-pool public ids are rejected without indexing panics.
 - **States.**
 
 ```text
@@ -96,7 +99,9 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   sees the bit at its next check and, if it had decided to wait, stays
   queued/ready instead of sleeping. A wake after `Completed` or on a stale
   generation is dropped. A wake *before* the task reaches `Wait` is not lost:
-  the bit is set, and the task's first wait immediately re-reads it.
+  the bit is set, and the task's first wait immediately re-reads it. A wake
+  borrows its handle and never frees the shared wake state, channel or notifier
+  on the remote or interrupt path.
 - **Cancellation.** `cancel(id)` is a request, not a join termination:
   - `Pending`/`Ready`: the task moves to `Cancelled` and never runs.
   - `Running`: sets the task's cancel bit; the task's poll head observes it
@@ -125,6 +130,10 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   no locks. A paused producer prevents the worker from sleeping until its
   publication finishes, while the scan lets other tasks keep making progress.
   Settled tasks invalidate their flags, so held wakers cannot enqueue new work.
+  Remote cancellations and wakes leave stale ready-queue and sleeper entries for
+  one compaction pass at the end of a drain, so a burst of cancellations is
+  linear rather than one full queue scan per task; a direct `cancel` compacts
+  once after settling.
 - **Admission.** `spawn` is fallible. Live tasks are bounded by pool
   capacity; notification hints and ready entries are also bounded by the pool.
   `Admission` errors are typed; a full pool or full queue never panics and
