@@ -22,10 +22,14 @@
 //!
 //! Measured execution is charged in the cycles where it actually ran, split at
 //! every deadline boundary the interval crosses, so an execution ending at `d`
-//! stays in the cycle ending at `d`. The running owner is tracked separately
-//! from eligibility, so execution after a budget-expiry interrupt is still
-//! charged until the task yields, blocks or finishes. Overrun debt is carried
-//! as a deficit and repaid from later cycles before budget is granted again.
+//! stays in the cycle ending at `d`. A `tick` that services boundaries while a
+//! running owner is still unaccounted keeps the pre-service accounting state,
+//! so a later charge spanning those boundaries settles them again in the
+//! cycles where execution ran. The running owner is tracked separately from
+//! eligibility, so execution after a budget-expiry interrupt is still charged
+//! until the task yields, blocks or finishes. Overrun debt is carried as a
+//! deficit and repaid from later cycles before budget is granted again; a
+//! density reset that discards a cycle keeps the deficit that cycle repaid.
 //! The original deadline of the unfinished job is tracked separately from the
 //! server replenishment deadline, so dispatch delay, deadline misses and
 //! maximum lateness survive replenishment and blocked-but-unfinished work
@@ -457,7 +461,33 @@ pub struct Reservation {
     /// Overrun debt in nanoseconds, repaid from later replenishments before
     /// budget is granted again.
     deficit: u64,
+    /// Deficit repaid when the current cycle was granted. A density reset that
+    /// discards this cycle adds it back to [`Self::deficit`].
+    cycle_repaid: u64,
+    /// Pre-service accounting state kept when `tick` serviced boundaries while
+    /// a running owner still had an unaccounted interval, so a later charge
+    /// spanning those boundaries is settled in the cycles where it ran.
+    deferred_tick: Option<DeferredTick>,
     stats: ReservationStats,
+}
+
+/// Accounting checkpoint captured before `tick` services deadlines while the
+/// reservation still owns the CPU.
+#[derive(Clone, Copy, Debug)]
+struct DeferredTick {
+    state: ReservationState,
+    remaining: u64,
+    deadline: u128,
+    eligible_since: Option<u128>,
+    job_missed: bool,
+    deficit: u64,
+    cycle_repaid: u64,
+    stats: ReservationStats,
+    /// Tick time whose boundary service must be applied again after replaying
+    /// a charge through the serviced intervals.
+    service_now: u128,
+    /// Whether a boundary exactly at `service_now` is serviced inclusively.
+    inclusive: bool,
 }
 
 impl Reservation {
@@ -494,6 +524,8 @@ impl Reservation {
             job_deadline: 0,
             job_missed: false,
             deficit: 0,
+            cycle_repaid: 0,
+            deferred_tick: None,
             stats: ReservationStats::default(),
         })
     }
@@ -676,6 +708,7 @@ impl Reservation {
         }
         let elapsed_nanos = elapsed.as_nanos();
         let start = now.saturating_sub(elapsed_nanos);
+        let replay = self.take_deferred_tick(start);
         let mut extra = elapsed_nanos.saturating_sub(now);
         let mut cursor = start;
         let mut outstanding = elapsed_nanos;
@@ -716,6 +749,11 @@ impl Reservation {
                 break;
             }
         }
+        if let Some((service_now, inclusive)) = replay {
+            // Re-apply the tick service that was deferred while the charge
+            // interval spanned the boundaries it had already serviced.
+            self.service_deadlines(service_now, inclusive);
+        }
         if self.boundary_deferred && self.deadline != 0 && now >= self.deadline {
             // A boundary at `now` deferred by `tick` is settled after the
             // charge ending at it has been applied to the old cycle.
@@ -723,6 +761,33 @@ impl Reservation {
         }
         self.sample_job_lateness(now, true);
         Ok(())
+    }
+
+    // Restores the pre-tick accounting state when a charge interval starts
+    // before the last boundary `tick` serviced while the owner was running.
+    // Returns the tick service to apply after replaying the charge; any other
+    // interval keeps the already serviced state.
+    fn take_deferred_tick(&mut self, start: u128) -> Option<(u128, bool)> {
+        let deferred = self.deferred_tick.take()?;
+        let period = u128::from(self.params.period_nanos);
+        let last_serviced = self.deadline.saturating_sub(period);
+        if self.deadline == 0 || start >= last_serviced {
+            return None;
+        }
+        let dispatch_delay = self.stats.max_dispatch_delay;
+        self.state = deferred.state;
+        self.remaining = deferred.remaining;
+        self.deadline = deferred.deadline;
+        self.boundary_deferred = false;
+        self.eligible_since = deferred.eligible_since;
+        self.job_missed = deferred.job_missed;
+        self.deficit = deferred.deficit;
+        self.cycle_repaid = deferred.cycle_repaid;
+        self.stats = deferred.stats;
+        if dispatch_delay > self.stats.max_dispatch_delay {
+            self.stats.max_dispatch_delay = dispatch_delay;
+        }
+        Some((deferred.service_now, deferred.inclusive))
     }
 
     /// Ends a running slice with an explicit yield at `now`.
@@ -743,6 +808,7 @@ impl Reservation {
         }
         self.service_deadlines(now, true);
         self.running_owner = false;
+        self.deferred_tick = None;
         if self.remaining == 0 {
             self.eligible_since = None;
             self.state = if self.pending {
@@ -771,16 +837,20 @@ impl Reservation {
     /// # Errors
     ///
     /// Returns [`ReservationError::NotRunning`] unless the reservation is
-    /// `Running` or `Throttled`.
+    /// `Running`, `Throttled`, or still the running owner after a deferred
+    /// replenishment returned it to `Active`.
     pub fn block(&mut self, now: u128) -> Result<(), ReservationError> {
-        if !matches!(
-            self.state,
-            ReservationState::Running | ReservationState::Throttled
-        ) {
+        if !self.running_owner
+            && !matches!(
+                self.state,
+                ReservationState::Running | ReservationState::Throttled
+            )
+        {
             return Err(ReservationError::NotRunning(self.state));
         }
         self.service_deadlines(now, true);
         self.running_owner = false;
+        self.deferred_tick = None;
         self.state = ReservationState::Active;
         self.pending = false;
         self.eligible_since = None;
@@ -805,6 +875,7 @@ impl Reservation {
         self.running_owner = false;
         self.pending = false;
         self.boundary_deferred = false;
+        self.deferred_tick = None;
         self.eligible_since = None;
         if self.state != ReservationState::Inactive {
             self.state = ReservationState::Inactive;
@@ -826,13 +897,59 @@ impl Reservation {
     /// `now`. While the reservation is `Running`, a boundary exactly at `now`
     /// stays pending until a charge or completion ending at that boundary is
     /// settled against the old cycle, so replenishment does not discard unused
-    /// budget before that execution is accounted.
+    /// budget before that execution is accounted. Boundaries serviced while a
+    /// running owner is still unaccounted keep the pre-service accounting
+    /// checkpoint so a later charge spanning them is settled in the cycles
+    /// where the execution ran.
     pub fn tick(&mut self, now: u128) {
-        if self.state == ReservationState::Running && self.deadline != 0 && now >= self.deadline {
+        let deadline_before = self.deadline;
+        let running_boundary = self.state == ReservationState::Running
+            && deadline_before != 0
+            && now >= deadline_before;
+        if running_boundary {
+            let serviced = now > deadline_before;
+            if serviced && self.running_owner && self.deferred_tick.is_none() {
+                self.deferred_tick = Some(self.deferred_tick_snapshot(now, false));
+            }
             self.service_deadlines(now, false);
             self.boundary_deferred = self.deadline != 0 && now == self.deadline;
+            if self.running_owner
+                && (serviced || self.boundary_deferred)
+                && let Some(deferred) = self.deferred_tick.as_mut()
+            {
+                deferred.service_now = now;
+                deferred.inclusive = self.boundary_deferred;
+            }
         } else {
+            let serviced = self.state != ReservationState::Inactive
+                && deadline_before != 0
+                && now >= deadline_before;
+            if serviced && self.running_owner && self.deferred_tick.is_none() {
+                self.deferred_tick = Some(self.deferred_tick_snapshot(now, true));
+            }
             self.service_deadlines(now, true);
+            if serviced
+                && self.running_owner
+                && let Some(deferred) = self.deferred_tick.as_mut()
+            {
+                deferred.service_now = now;
+                deferred.inclusive = true;
+            }
+        }
+    }
+
+    fn deferred_tick_snapshot(&self, now: u128, inclusive: bool) -> DeferredTick {
+        DeferredTick {
+            state: self.state,
+            remaining: self.remaining,
+            deadline: self.deadline,
+            eligible_since: self.eligible_since,
+            job_missed: self.job_missed,
+            deficit: self.deficit,
+            cycle_repaid: self.cycle_repaid,
+            stats: self.stats,
+            service_now: now,
+            inclusive,
         }
     }
 
@@ -855,6 +972,9 @@ impl Reservation {
         let density = u128::from(self.remaining).saturating_mul(period);
         let allowed = budget.checked_mul(horizon);
         if allowed.is_some_and(|allowed| density > allowed) {
+            // The discarded cycle's grant repaid this deficit, so the fresh
+            // cycle must pay it again instead of spending it on unused budget.
+            self.deficit = self.deficit.saturating_add(self.cycle_repaid);
             self.start_fresh_cycle(now);
         }
     }
@@ -877,6 +997,7 @@ impl Reservation {
         let repaid = budget.min(debt_before_last);
         self.deficit = u64::try_from(debt_before_last - repaid).unwrap_or(u64::MAX);
         self.remaining = u64::try_from(budget - repaid).unwrap_or(u64::MAX);
+        self.cycle_repaid = u64::try_from(repaid).unwrap_or(u64::MAX);
     }
 
     fn note_job_wake(&mut self, now: u128) {
@@ -2537,6 +2658,100 @@ mod tests {
         assert_eq!(ticked.stats().max_lateness(), Duration::ZERO);
         assert_eq!(ticked.remaining(), Duration::ZERO);
         assert_eq!(ticked.deadline(), None);
+    }
+
+    #[test]
+    fn block_accepts_running_owner_after_deferred_replenishment() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.tick(10);
+        reservation.account(10, Duration::from_nanos(3)).unwrap();
+        // Deferred replenishment leaves the owner running in the Active state.
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(20));
+        assert!(reservation.running_owner);
+        reservation
+            .block(10)
+            .expect("running owner blocks after deferred replenishment");
+        assert!(!reservation.running_owner);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(20));
+        assert!(!reservation.is_eligible());
+        assert_eq!(
+            reservation.dispatch(11),
+            Err(ReservationError::NotEligible(ReservationState::Active))
+        );
+    }
+
+    #[test]
+    fn density_reset_keeps_deficit_repaid_by_discarded_cycle() {
+        let mut ticked = reservation(3, 10);
+        ticked.wake(0);
+        ticked.dispatch(0).unwrap();
+        ticked.tick(10);
+        ticked.account(10, Duration::from_nanos(4)).unwrap();
+        // The deferred replenishment repaid the 1ns overrun out of the cycle
+        // ending at 20, leaving 2ns of that cycle's budget.
+        assert_eq!(ticked.remaining(), Duration::from_nanos(2));
+        assert_eq!(ticked.deficit, 0);
+        ticked.finish(10);
+        ticked.wake(19);
+        // The density reset discards that cycle, so its 1ns deficit repayment
+        // carries into the fresh cycle: Q - 1ns = 2ns, as in the baseline.
+        assert_eq!(ticked.state(), ReservationState::Active);
+        assert_eq!(ticked.remaining(), Duration::from_nanos(2));
+        assert_eq!(ticked.deadline(), Some(29));
+        assert_eq!(ticked.deficit, 0);
+
+        let mut baseline = reservation(3, 10);
+        baseline.wake(0);
+        baseline.dispatch(0).unwrap();
+        baseline.account(10, Duration::from_nanos(4)).unwrap();
+        baseline.finish(10);
+        baseline.wake(19);
+        assert_eq!(baseline.state(), ReservationState::Active);
+        assert_eq!(baseline.remaining(), Duration::from_nanos(2));
+        assert_eq!(baseline.deadline(), Some(29));
+    }
+
+    #[test]
+    fn account_after_tick_settles_serviced_boundaries() {
+        let mut ticked = reservation(3, 10);
+        ticked.wake(0);
+        ticked.dispatch(0).unwrap();
+        ticked.account(3, Duration::from_nanos(3)).unwrap();
+        ticked.tick(25);
+        ticked.account(25, Duration::from_nanos(22)).unwrap();
+        // [3,10) overruns 7ns, [10,20) overruns 10ns after repaying 3ns of
+        // debt, and [20,25) overruns 5ns after repaying another 3ns: 16ns
+        // total, matching the baseline with no intervening tick.
+        assert_eq!(ticked.deficit, 16);
+        assert_eq!(ticked.remaining(), Duration::ZERO);
+        assert_eq!(ticked.state(), ReservationState::Throttled);
+        assert_eq!(ticked.deadline(), Some(30));
+
+        let mut baseline = reservation(3, 10);
+        baseline.wake(0);
+        baseline.dispatch(0).unwrap();
+        baseline.account(3, Duration::from_nanos(3)).unwrap();
+        baseline.account(25, Duration::from_nanos(22)).unwrap();
+        assert_eq!(baseline.deficit, 16);
+        assert_eq!(ticked.stats(), baseline.stats());
+        assert_eq!(ticked.remaining(), baseline.remaining());
+        assert_eq!(ticked.deadline(), baseline.deadline());
+
+        // 16ns of debt is repaid 3ns per period and becomes active at 80; a
+        // 19ns deficit would stay throttled through 80 for one extra period.
+        for now in [30, 40, 50, 60, 70] {
+            ticked.tick(now);
+            assert_eq!(ticked.state(), ReservationState::Throttled);
+        }
+        ticked.tick(80);
+        assert_eq!(ticked.state(), ReservationState::Active);
+        assert_eq!(ticked.remaining(), Duration::from_nanos(2));
     }
 
     #[test]

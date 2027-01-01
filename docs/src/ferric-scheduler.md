@@ -1050,7 +1050,8 @@ A reservation carries:
   budget does not exceed the reservation density; when
   `q * P > Q * (d - now)` the cycle resets to `q = Q` and `d = now + P`, so a
   mostly-unused old cycle cannot run at a density above its reservation and
-  delay another admitted reservation. The same density check applies when a
+  delay another admitted reservation; any deficit repaid by the discarded
+  cycle stays owed and the fresh cycle repays it again. The same density check applies when a
   blocked reservation resumes before `d`, so back-to-back jobs in one period
   share the same budget cap and cannot exceed Q per period P. A wake that
   finds the reservation already active with backlog does not reset Q or move d
@@ -1083,7 +1084,8 @@ A reservation carries:
   but preserves the remaining q and d. A block recorded after measured
   execution exhausted the budget (the reservation is already throttled) is
   still accepted and clears pending work, so replenishment does not make the
-  blocked reservation runnable until an explicit wake. An early I/O wake
+  blocked reservation runnable until an explicit wake. A block from a running
+  owner is accepted even when a deferred replenishment returned it to `Active`. An early I/O wake
   before d on such an exhausted cycle marks the reservation `Throttled` with
   pending work, so it is ineligible and `dispatch` reports `Throttled` until
   replenishment at d restores Q. Blocked time does not
@@ -1096,7 +1098,8 @@ A reservation carries:
 - **Overrun/missed deadline.** Actual execution is charged through kernel
   entry/exit, context switches, direct IPC handoffs and async worker steps.
   Measured charges are settled in the cycles where they actually ran, split at
-  every deadline boundary the interval crosses, so an execution ending exactly
+  every deadline boundary the interval crosses, including boundaries a tick
+  serviced while the running owner was still unaccounted, so an execution ending exactly
   at d stays in the cycle ending at d and an on-time completion is not reported
   as a miss. Overrun beyond Q is recorded, added to the carried deficit repaid
   by later replenishments and throttled; excess load is refused or throttled
