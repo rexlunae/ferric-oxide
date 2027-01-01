@@ -13,8 +13,12 @@ bitflags = { version = "2", default-features = false }
 # `io-core` only: `io-std` enables std IO in the dependency graph and must stay out of this
 # `no_std` crate.
 simple_endian = { version = "0.4.11", default-features = false, features = ["integer_impls", "io-core"] }
+veritest = { git = "https://github.com/rexlunae/veritest.git", rev = "c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432" }
 
 [features]
 default = []
 # The ring's file table (`files`), which needs a heap.
 alloc = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustc_lab_caps)', 'cfg(rustc_lab_contracts)'] }
