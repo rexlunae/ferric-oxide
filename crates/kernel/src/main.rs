@@ -87,6 +87,9 @@ mod numa;
 /// Panic
 mod panic;
 
+/// Frame classification for the panic stack walk
+mod stack_frame;
+
 mod percpu;
 
 /// Process tracing

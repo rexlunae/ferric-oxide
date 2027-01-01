@@ -183,14 +183,14 @@ fn enable_function(
         }
     }
 
-    // Set IRQ line to 9 if not set
+    // Set IRQ line to 9 if not set on x86, where the legacy PIC and I/O APIC use it.
+    // Other architectures route INTx through the device tree and must not invent a line.
     let mut irq = 0xFF;
     let mut interrupt_pin = 0xFF;
 
-    endpoint_header.update_interrupt(pcie, |(pin, mut line)| {
-        if line == 0xFF {
-            line = 9;
-        }
+    endpoint_header.update_interrupt(pcie, |(pin, line)| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let line = if line == 0xFF { 9 } else { line };
         irq = line;
         interrupt_pin = pin;
         (pin, line)
@@ -234,7 +234,27 @@ fn enable_function(
             debug!("found mapping: addr={:?} => {:?}", addr, phandled);
         }
 
-        Some(LegacyInterruptLine { irq, phandled })
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            Some(LegacyInterruptLine { irq, phandled })
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            match phandled {
+                Some(phandled) => Some(LegacyInterruptLine {
+                    irq,
+                    phandled: Some(phandled),
+                }),
+                None => {
+                    log::error!(
+                        "pcid: {} interrupt pin {} has no device-tree interrupt-map entry; leaving it without an IRQ",
+                        pci_address,
+                        interrupt_pin
+                    );
+                    None
+                }
+            }
+        }
     } else {
         None
     }

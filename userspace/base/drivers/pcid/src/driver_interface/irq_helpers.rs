@@ -715,14 +715,19 @@ pub fn pci_allocate_interrupt_vector(
     driver: &str,
 ) -> InterruptVector {
     if let Some(irq) = pcid_handle.config().func.legacy_interrupt_line {
-        // INTx# pin based interrupts.
-        InterruptVector {
-            irq_handle: irq.irq_handle(driver),
-            vector: 0,
-            kind: InterruptVectorKind::Legacy,
-            cpu: CpuId::BSP,
+        if irq.phandled.is_some() {
+            // INTx# pin based interrupts, routed through the device tree.
+            return InterruptVector {
+                irq_handle: irq.irq_handle(driver),
+                vector: 0,
+                kind: InterruptVectorKind::Legacy,
+                cpu: CpuId::BSP,
+            };
         }
-    } else {
-        panic!("{driver}: no interrupts supported at all")
+        log::error!(
+            "{driver}: legacy interrupt line {} has no device-tree routing; refusing it",
+            irq.irq
+        );
     }
+    panic!("{driver}: no interrupts supported at all")
 }
