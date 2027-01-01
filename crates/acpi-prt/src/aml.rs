@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const MAX_DEPTH: usize = 64;
+const MAX_PACKAGE_ELEMENTS: usize = 0xFFFF;
 
 enum Value {
     Integer(u64),
@@ -56,7 +57,7 @@ struct NamespaceEntry {
 }
 
 impl Namespace {
-    fn record(&mut self, path: &str, leaf: &str, value: Value) {
+    fn entry_mut(&mut self, path: &str) -> &mut NamespaceEntry {
         let index = match self.entries.iter().position(|entry| entry.path == path) {
             Some(index) => index,
             None => {
@@ -70,7 +71,19 @@ impl Namespace {
                 self.entries.len() - 1
             }
         };
-        let entry = &mut self.entries[index];
+        &mut self.entries[index]
+    }
+
+    fn ensure(&mut self, path: &str) {
+        self.entry_mut(path);
+    }
+
+    fn contains_path(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+
+    fn record(&mut self, path: &str, leaf: &str, value: Value) {
+        let entry = self.entry_mut(path);
         match leaf {
             "_HID" => entry.hid = Some(value),
             "_BBN" => entry.bbn = Some(value),
@@ -164,7 +177,7 @@ fn walk_term_list(
                 let mut value_pos = next;
                 let value = parse_data_object(data, &mut value_pos, 0)?;
                 pos = value_pos;
-                let target = join_path(prefix, &name)?;
+                let target = join_path(prefix, &name, namespace)?;
                 let (owner, leaf) = split_leaf(&target);
                 namespace.record(owner, leaf, value);
             }
@@ -172,13 +185,18 @@ fn walk_term_list(
             0x10 => {
                 let body = take_package(data, &mut pos, 1)?;
                 let (name, body_pos) = parse_name_string_at(body, 0)?;
-                let scope_path = join_path(prefix, &name)?;
+                let scope_path = join_path(prefix, &name, namespace)?;
+                namespace.ensure(&scope_path);
                 let rest = body.get(body_pos..).ok_or(Error::Truncated)?;
                 walk_term_list(rest, &scope_path, namespace, depth + 1)?;
             }
             // MethodOp: PkgLength NameString MethodFlags TermList
             0x14 => {
-                let _ = take_package(data, &mut pos, 1)?;
+                let body = take_package(data, &mut pos, 1)?;
+                let (name, _) = parse_name_string_at(body, 0)?;
+                let target = join_path(prefix, &name, namespace)?;
+                let (owner, leaf) = split_leaf(&target);
+                namespace.record(owner, leaf, Value::Other);
             }
             // ExternalOp: NameString ObjectType ArgumentCount
             0x15 => {
@@ -230,7 +248,8 @@ fn walk_term_list(
                     0x82 => {
                         let body = take_package(data, &mut pos, 2)?;
                         let (name, body_pos) = parse_name_string_at(body, 0)?;
-                        let path = join_path(prefix, &name)?;
+                        let path = join_path(prefix, &name, namespace)?;
+                        namespace.ensure(&path);
                         let rest = body.get(body_pos..).ok_or(Error::Truncated)?;
                         walk_term_list(rest, &path, namespace, depth + 1)?;
                     }
@@ -342,16 +361,12 @@ fn as_u32(value: &Value) -> Option<u32> {
     as_u64(value).and_then(|raw| u32::try_from(raw).ok())
 }
 
-fn join_path(prefix: &str, name: &str) -> Result<String, Error> {
-    let mut segments: Vec<&str> = Vec::new();
-    let rest = if let Some(rest) = name.strip_prefix('\\') {
-        rest
-    } else {
-        for segment in prefix.trim_start_matches('\\').split('.') {
-            if !segment.is_empty() {
-                segments.push(segment);
-            }
-        }
+fn join_path(prefix: &str, name: &str, namespace: &Namespace) -> Result<String, Error> {
+    if let Some(rest) = name.strip_prefix('\\') {
+        return append_segments(&[], rest);
+    }
+    if name.starts_with('^') {
+        let mut segments = path_segments(prefix);
         let mut rest = name;
         while let Some(stripped) = rest.strip_prefix('^') {
             rest = stripped;
@@ -359,19 +374,54 @@ fn join_path(prefix: &str, name: &str) -> Result<String, Error> {
                 return Err(Error::InvalidName);
             }
         }
-        rest
-    };
-    if !rest.is_empty() {
-        for segment in rest.split('.') {
+        return append_segments(&segments, rest);
+    }
+
+    let mut name_segments = Vec::new();
+    for segment in name.split('.') {
+        if segment.is_empty() {
+            return Err(Error::InvalidName);
+        }
+        name_segments.push(segment);
+    }
+    let prefix_segments = path_segments(prefix);
+    let first = *name_segments.first().ok_or(Error::InvalidName)?;
+    for depth in (0..=prefix_segments.len()).rev() {
+        let mut scope = Vec::with_capacity(depth + name_segments.len());
+        scope.extend_from_slice(&prefix_segments[..depth]);
+        scope.push(first);
+        if namespace.contains_path(&format_path(&scope)) {
+            scope.extend_from_slice(&name_segments[1..]);
+            return Ok(format_path(&scope));
+        }
+    }
+    append_segments(&prefix_segments, name)
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    path.trim_start_matches('\\')
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+fn append_segments(base: &[&str], name: &str) -> Result<String, Error> {
+    let mut segments = base.to_vec();
+    if !name.is_empty() {
+        for segment in name.split('.') {
             if segment.is_empty() {
                 return Err(Error::InvalidName);
             }
             segments.push(segment);
         }
     }
+    Ok(format_path(&segments))
+}
+
+fn format_path(segments: &[&str]) -> String {
     let mut path = String::from("\\");
     path.push_str(&segments.join("."));
-    Ok(path)
+    path
 }
 
 fn split_leaf(path: &str) -> (&str, &str) {
@@ -615,11 +665,11 @@ fn parse_var_package(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value
     };
     let count =
         usize::try_from(count).map_err(|_| Error::MalformedAml("VarPackage count out of range"))?;
+    if count > MAX_PACKAGE_ELEMENTS {
+        return Err(Error::MalformedAml("VarPackage count exceeds maximum"));
+    }
     let elements = body.get(inner_pos..).ok_or(Error::Truncated)?;
     let items = parse_package_items(elements, depth)?;
-    if count > items.len() {
-        return Err(Error::MalformedAml("VarPackage count exceeds parsed items"));
-    }
     Ok(Value::Package(Package { items, count }))
 }
 

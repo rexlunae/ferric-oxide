@@ -319,6 +319,13 @@ fn name(name: Vec<u8>, value: Vec<u8>) -> Vec<u8> {
     out
 }
 
+fn method(name: Vec<u8>, body: Vec<u8>) -> Vec<u8> {
+    let mut inner = name;
+    inner.push(0x00);
+    inner.extend(body);
+    wrapped(&[0x14], &inner)
+}
+
 fn int(value: u64) -> Vec<u8> {
     if value == 0 {
         vec![0x00]
@@ -508,7 +515,7 @@ fn finding3_nonrouting_terms_empty_package_and_varpackage() {
 
 #[test]
 fn rejects_oversized_varpackage_counts() {
-    for count in [u64::MAX, u64::from(u32::MAX), 0x1000] {
+    for count in [u64::MAX, u64::from(u32::MAX), 0x1_0000] {
         let mut body = name(relative_name("_HID"), int(0x080A_D041));
         body.extend(name(
             relative_name("_PRT"),
@@ -517,10 +524,69 @@ fn rejects_oversized_varpackage_counts() {
         let aml = scope(absolute_name("_SB"), device(relative_name("PCI0"), body));
         assert_eq!(
             PrtTable::from_aml(&aml),
-            Err(Error::MalformedAml("VarPackage count exceeds parsed items")),
+            Err(Error::MalformedAml("VarPackage count exceeds maximum")),
             "count {count} should be rejected"
         );
     }
+}
+
+#[test]
+fn varpackage_omitted_initializers_parse() {
+    let mut aml = name(relative_name("FOO"), var_package(int(4), &[int(1)]));
+    aml.extend(scope(
+        absolute_name("_SB"),
+        device(
+            relative_name("PCI0"),
+            root_body(vec![gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    ));
+    let dsdt = table_with(b"DSDT", &aml);
+    let table = PrtTable::from_table(&dsdt).expect("DSDT with omitted VarPackage initializers");
+    assert_eq!(table.root_bridges().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+}
+
+#[test]
+fn method_seg_and_bbn_are_unresolved() {
+    let mut seg_body = root_body(vec![gsi_entry(1, 0, 0, 0x10)]);
+    seg_body.extend(method(relative_name("_SEG"), Vec::new()));
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), seg_body),
+    );
+    assert_eq!(PrtTable::from_aml(&aml), Err(Error::UnresolvedSeg));
+
+    let mut bbn_body = root_body(vec![gsi_entry(1, 0, 0, 0x10)]);
+    bbn_body.extend(method(relative_name("_BBN"), Vec::new()));
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), bbn_body),
+    );
+    assert_eq!(PrtTable::from_aml(&aml), Err(Error::UnresolvedBbn));
+}
+
+#[test]
+fn relative_scope_resolves_against_namespace_ancestors() {
+    let mut sb_body = device(
+        relative_name("PCI0"),
+        name(relative_name("_HID"), int(0x080A_D041)),
+    );
+    let nested = scope(
+        relative_name("PCI0"),
+        name(
+            relative_name("_PRT"),
+            package(1, &[gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    );
+    sb_body.extend(device(relative_name("DEV0"), nested));
+    let aml = scope(absolute_name("_SB"), sb_body);
+    let table = PrtTable::from_aml(&aml).expect("relative scope parses");
+    assert_eq!(table.root_bridges().len(), 1);
+    let root = &table.root_bridges()[0];
+    assert_eq!(root.path, "\\_SB.PCI0");
+    assert_eq!(root.hid, RootBridgeHid::Pnp0a08);
+    assert_eq!(root.entries().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
 }
 
 #[test]
