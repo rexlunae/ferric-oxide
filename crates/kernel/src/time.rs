@@ -35,14 +35,15 @@ pub fn monotonic(token: &mut CleanLockToken) -> u128 {
 
 /// Reads the monotonic clock without an existing lock token.
 ///
-/// Only callers that hold no ordered lock the clock source could take (the
-/// one-shot timer arming path) use this. The continuous source reads hardware
-/// counters; the fallback reads `time::OFFSET`, so the caller must not hold a
-/// lock that read could need.
+/// Only boot paths that hold no ordered lock at all use this (the one-shot
+/// lateness series). Scheduler and timer-rearm callers pass a timestamp read
+/// with their existing token before taking guards instead, because the
+/// continuous source reads hardware counters while the fallback acquires
+/// `time::OFFSET` at lock level 1.
 #[cfg(feature = "time_one_shot")]
 pub fn monotonic_now() -> u128 {
-    // SAFETY: the one-shot timer callers run with interrupts off and hold no
-    // ordered lock that the monotonic clock source takes.
+    // SAFETY: the one-shot lateness series runs at boot with interrupts off
+    // and holds no ordered lock at all.
     let mut token = unsafe { CleanLockToken::new() };
     monotonic(&mut token)
 }

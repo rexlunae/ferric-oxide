@@ -234,7 +234,8 @@ pub fn wakeup_context(
         .borrow_mut()
         .push(weak);
     // Ferric Oxide (`kernel.time.tickless_idle`): a wake ends idle tick
-    // suppression immediately and re-arms the one-shot timer.
+    // suppression immediately; rearming waits for a timestamp read outside the
+    // caller's ordered guards.
     #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
     crate::context::tickless_kernel::on_wake();
 }

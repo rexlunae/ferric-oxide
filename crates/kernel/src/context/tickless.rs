@@ -56,6 +56,59 @@ use ferric_sched_core::{
 /// next preemption is expressed as a one-shot deadline.
 pub(crate) const PREEMPT_INTERVAL_NS: u64 = 12_186_741;
 
+/// Largest offset from `now` that `sched-core` treats as a future deadline.
+///
+/// `deadline_action` interprets `deadline - now` as a signed `i64`; a larger
+/// offset is treated as already due. Deadlines beyond it are projected to this
+/// bounded checkpoint (`now + FAR_CHECKPOINT_OFFSET_NS`) without changing the
+/// queue's original expiry timestamp.
+pub(crate) const FAR_CHECKPOINT_OFFSET_NS: u64 = 0x7fff_ffff_ffff_ffff;
+
+/// The next busy-preemption deadline relative to `now`.
+pub(crate) fn preempt_deadline(now: u64) -> u64 {
+    now.wrapping_add(PREEMPT_INTERVAL_NS)
+}
+
+/// Projects a queue expiry (`u128` monotonic nanoseconds) to a deadline the
+/// one-shot clockevent and `sched-core`'s future half-range can represent.
+///
+/// A deadline at or before `now` keeps its exact value so it fires now; a
+/// deadline within the future half-range keeps its exact value; a deadline
+/// beyond it (including above `u64::MAX`) becomes the bounded checkpoint
+/// `now + FAR_CHECKPOINT_OFFSET_NS`, which is re-evaluated when it fires. The
+/// queue retains its original expiry timestamp.
+pub(crate) fn project_deadline(now: u64, deadline: u128) -> u64 {
+    let now_ns = u128::from(now);
+    if deadline <= now_ns {
+        return u64::try_from(deadline).unwrap_or(now);
+    }
+    let delta = deadline.saturating_sub(now_ns);
+    if delta <= u128::from(FAR_CHECKPOINT_OFFSET_NS) {
+        now.wrapping_add(u64::try_from(delta).unwrap_or(FAR_CHECKPOINT_OFFSET_NS))
+    } else {
+        now.wrapping_add(FAR_CHECKPOINT_OFFSET_NS)
+    }
+}
+
+/// Which mechanism owns busy preemption on a CPU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BusyPreemption {
+    /// The periodic PIT tick runs the three-tick scheduling and signal pass.
+    PeriodicPit,
+    /// The one-shot clockevent owns busy preemption; the periodic PIT tick
+    /// skips its scheduling and signal pass.
+    OneShot,
+}
+
+/// Selects the single busy-preemption owner for a CPU.
+pub(crate) fn busy_preemption(active: bool, one_shot_available: bool) -> BusyPreemption {
+    if active && one_shot_available {
+        BusyPreemption::OneShot
+    } else {
+        BusyPreemption::PeriodicPit
+    }
+}
+
 /// Deadline inputs for one CPU.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DeadlineSources {
@@ -105,7 +158,7 @@ pub(crate) fn next_deadline(now: u64, sources: DeadlineSources) -> Option<u64> {
     if sources.idle {
         return real;
     }
-    let preempt = now.wrapping_add(PREEMPT_INTERVAL_NS);
+    let preempt = preempt_deadline(now);
     earliest_deadline(now, real.into_iter().chain(core::iter::once(preempt)))
 }
 
@@ -130,6 +183,33 @@ pub(crate) fn armed_reached(now: u64, armed: Option<u64>) -> bool {
         Some(armed) => now.wrapping_sub(armed) >> 63 == 0,
         None => false,
     }
+}
+
+/// Whether `arm_next` must leave the armed event untouched because it is
+/// already due. Its pending interrupt or scheduling pass consumes it; replacing
+/// it with a later deadline would postpone that work until periodic preemption.
+pub(crate) fn arm_next_keeps_due(now: u64, armed: Option<u64>) -> bool {
+    armed_reached(now, armed)
+}
+
+/// Treats a reached armed deadline on a busy CPU as a due source.
+///
+/// A busy CPU's fairness deadline is not one of the queue sources. If a
+/// periodic tick observes it reached before the timer interrupt handler runs,
+/// its preemption pass is due now instead of a fresh interval later. A fired
+/// event is already being served by the interrupt path, and an idle CPU may
+/// replace an obsolete reached busy deadline with its later wake deadline.
+pub(crate) fn include_due_armed(
+    now: u64,
+    armed: Option<u64>,
+    idle: bool,
+    event_fired: bool,
+    mut sources: DeadlineSources,
+) -> DeadlineSources {
+    if !idle && !event_fired && armed_reached(now, armed) {
+        sources.runqueue = earliest_deadline(now, sources.deadlines().chain(core::iter::once(now)));
+    }
+    sources
 }
 
 /// Whether `armed` is strictly earlier than `deadline` on the wrapping
@@ -497,6 +577,131 @@ mod tests {
         let plan = super::plan(1_000, sources(None, Some(500), false));
         assert_eq!(plan.deadline, Some(500));
         assert_eq!(plan.action, TimerAction::FireNow);
+    }
+
+    #[test]
+    fn far_future_deadlines_project_to_a_representable_checkpoint() {
+        let now: u64 = 1_000;
+        let far = 10_000_000_000u128 * 1_000_000_000u128;
+        assert!(
+            u64::try_from(far).is_ok(),
+            "the monotonic timer value fits u64 but exceeds sched-core's half-range"
+        );
+        let checkpoint = now.wrapping_add(FAR_CHECKPOINT_OFFSET_NS);
+        assert_eq!(project_deadline(now, far), checkpoint);
+
+        // Projected to the checkpoint, the plan arms the timer instead of
+        // reporting FireNow and spinning the halting CPU.
+        let clock = FakeClock::new(now);
+        let mut event = FakeClockEvent::new();
+        let plan = apply(
+            &clock,
+            &mut event,
+            sources(None, Some(project_deadline(now, far)), true),
+        );
+        assert_eq!(plan.action, TimerAction::Arm { deadline: checkpoint });
+        assert!(!plan.fire_now);
+        assert_eq!(event.armed_deadline(), Some(checkpoint));
+
+        // Deadlines beyond u64 are projected too instead of being dropped.
+        assert_eq!(
+            project_deadline(now, u128::from(u64::MAX) + 1),
+            checkpoint
+        );
+        // Future deadlines inside the half-range keep their exact value, and
+        // due deadlines stay due.
+        let near = now.wrapping_add(PREEMPT_INTERVAL_NS);
+        assert_eq!(project_deadline(now, u128::from(near)), near);
+        assert_eq!(project_deadline(now, 999), 999);
+        assert_eq!(project_deadline(now, u128::from(now)), now);
+        assert!(super::plan(now, sources(None, Some(now), true)).fire_now);
+    }
+
+    #[test]
+    fn due_armed_event_is_preserved_until_its_scheduling_pass() {
+        let now = 10_000;
+        let due = 9_500;
+        assert!(arm_next_keeps_due(now, Some(due)));
+        assert!(!arm_next_keeps_due(now, Some(now.wrapping_add(1))));
+        assert!(!arm_next_keeps_due(now, None));
+
+        // A local wake after the run-queue deadline passed must keep that due
+        // event rather than cancel it for a later fairness deadline.
+        let clock = FakeClock::new(now);
+        let mut event = RefreshEvent::new(&clock);
+        event.arm_absolute(due);
+        let fairness = preempt_deadline(now);
+        if !arm_next_keeps_due(now, event.armed_deadline()) {
+            event.disarm();
+            event.arm_absolute(fairness);
+        }
+        assert_eq!(event.armed_deadline(), Some(due));
+        assert_eq!(event.disarm_count(), 0);
+    }
+
+    #[test]
+    fn busy_tick_serves_a_reached_fairness_deadline() {
+        let now = 12_200;
+        let armed = 12_186;
+        let busy = include_due_armed(now, Some(armed), false, false, sources(None, None, false));
+        let plan = super::plan(now, busy);
+        assert!(plan.fire_now, "a reached fairness deadline is due now");
+
+        // A fired event is already served by the interrupt path; the refresh
+        // arms the next deadline instead of firing again.
+        let fired = include_due_armed(now, Some(armed), false, true, sources(None, None, false));
+        assert!(!super::plan(now, fired).fire_now);
+
+        // An idle CPU may replace an obsolete reached busy deadline with its
+        // later wake deadline.
+        let idle = include_due_armed(
+            now,
+            Some(armed),
+            true,
+            false,
+            sources(Some(20_000), None, true),
+        );
+        let plan = super::plan(now, idle);
+        assert!(!plan.fire_now);
+        assert_eq!(plan.deadline, Some(20_000));
+    }
+
+    #[test]
+    fn busy_preemption_has_one_owner() {
+        assert_eq!(busy_preemption(false, true), BusyPreemption::PeriodicPit);
+        assert_eq!(busy_preemption(true, false), BusyPreemption::PeriodicPit);
+        assert_eq!(busy_preemption(true, true), BusyPreemption::OneShot);
+    }
+
+    #[test]
+    fn periodic_tick_fire_now_runs_schedule_pass_before_refresh() {
+        let clock = FakeClock::new(5_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+        let wake = 6_000;
+        state
+            .apply(&clock, &mut event, sources(Some(wake), None, true))
+            .expect("enabled tickless plan");
+        clock.set(wake);
+
+        let plan = state
+            .apply(&clock, &mut event, sources(Some(wake), None, true))
+            .expect("enabled tickless plan");
+        assert!(plan.fire_now);
+        assert_eq!(event.armed_deadline(), None);
+
+        // The scheduling and signal pass removes the expired run-queue wake;
+        // the following refresh then arms the busy preemption deadline.
+        let after = state
+            .apply(&clock, &mut event, sources(None, None, false))
+            .expect("enabled tickless plan");
+        assert!(!after.fire_now);
+        assert_eq!(
+            after.action,
+            TimerAction::Arm {
+                deadline: preempt_deadline(wake)
+            }
+        );
     }
 
     #[test]

@@ -212,17 +212,26 @@ The kernel consumes this through the bounded tickless-idle slice behind
 pending run-queue wake deadline, active time-scheme timer deadline and the CPU's
 idle state, it selects the next deadline (adding a fairness preemption deadline
 matching the periodic three-tick cadence on a busy CPU) and returns the
-`sched-core` timer action. `context/tickless_kernel.rs` supplies the continuous
-monotonic clock as a `ClockSource`, the per-CPU local APIC one-shot timer as a
-`ClockEvent`, and programs the timer with `program_next_deadline`. An idle CPU
-with no deadline disarms its one-shot timer and suppresses its periodic
-scheduler tick; a wake clears the suppression and re-arms the one-shot. A due
-deadline is served synchronously, and a tickless timer interrupt delivers
-timeouts, reconsiders scheduling, runs the signal pass and re-arms. Its local
-APIC timer handler uses the full `interrupt_stack!` frame, so Linux signal
-delivery copies and restores the complete `InterruptStack`; the signal pass
-runs when the preempted context resumes on its own frame, before it returns to
-user space.
+`sched-core` timer action. Source deadlines beyond `sched-core`'s future
+half-range (or above `u64`) are projected to a bounded future checkpoint for
+arming, while the queues keep their original expiry timestamps, so a far-future
+timer still sleeps instead of reporting an immediate fire. `context/tickless_kernel.rs`
+supplies the continuous monotonic clock as a `ClockSource`, the per-CPU local
+APIC one-shot timer as a `ClockEvent`, and programs the timer with
+`program_next_deadline`. An idle CPU with no deadline disarms its one-shot timer
+and suppresses its periodic scheduler tick; a wake clears the suppression and
+the next scheduling refresh or idle exit re-arms the one-shot with a timestamp
+sampled outside the switch guards. When tickless operation is active with a
+one-shot backend, the one-shot fairness deadline is the single busy-preemption
+owner and the periodic tick only refreshes it; a due armed event is preserved
+until its interrupt or scheduling pass consumes it. Rearming reads only the
+timeout queue heads under the registry lock. A due deadline is served
+synchronously with the scheduling and signal pass before the plan is refreshed,
+and a tickless timer interrupt delivers timeouts, reconsiders scheduling, runs
+the signal pass and re-arms. Its local APIC timer handler uses the full
+`interrupt_stack!` frame, so Linux signal delivery copies and restores the
+complete `InterruptStack`; the signal pass runs when the preempted context
+resumes on its own frame, before it returns to user space.
 
 The periodic PIT path remains the default and the fallback when the option is
 off. This slice does not yet silence the PIT interrupt or its broadcast, remove
