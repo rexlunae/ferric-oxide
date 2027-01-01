@@ -507,6 +507,72 @@ fn finding3_nonrouting_terms_empty_package_and_varpackage() {
 }
 
 #[test]
+fn rejects_oversized_varpackage_counts() {
+    for count in [u64::MAX, u64::from(u32::MAX), 0x1000] {
+        let mut body = name(relative_name("_HID"), int(0x080A_D041));
+        body.extend(name(
+            relative_name("_PRT"),
+            var_package(int(count), &[gsi_entry(1, 0, 0, 0x10)]),
+        ));
+        let aml = scope(absolute_name("_SB"), device(relative_name("PCI0"), body));
+        assert_eq!(
+            PrtTable::from_aml(&aml),
+            Err(Error::MalformedAml("VarPackage count exceeds parsed items")),
+            "count {count} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn merges_dsdt_hid_with_ssdt_prt_scope() {
+    let dsdt_aml = scope(
+        absolute_name("_SB"),
+        device(
+            relative_name("PCI0"),
+            name(relative_name("_HID"), int(0x080A_D041)),
+        ),
+    );
+    let ssdt_aml = scope(
+        absolute_name("_SB.PCI0"),
+        name(
+            relative_name("_PRT"),
+            package(1, &[gsi_entry(1, 0, 0, 0x10)]),
+        ),
+    );
+    let dsdt = table_with(b"DSDT", &dsdt_aml);
+    let ssdt = table_with(b"SSDT", &ssdt_aml);
+
+    assert_eq!(
+        PrtTable::from_table(&dsdt)
+            .expect("DSDT parses")
+            .root_bridges()
+            .len(),
+        0
+    );
+    assert_eq!(
+        PrtTable::from_table(&ssdt)
+            .expect("SSDT parses")
+            .root_bridges()
+            .len(),
+        0
+    );
+
+    for reversed in [false, true] {
+        let table = if reversed {
+            PrtTable::from_tables(&[&ssdt, &dsdt]).expect("split tables parse")
+        } else {
+            PrtTable::from_tables(&[&dsdt, &ssdt]).expect("split tables parse")
+        };
+        assert_eq!(table.root_bridges().len(), 1);
+        let root = &table.root_bridges()[0];
+        assert_eq!(root.path, "\\_SB.PCI0");
+        assert_eq!(root.hid, RootBridgeHid::Pnp0a08);
+        assert_eq!(root.entries().len(), 1);
+        assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+    }
+}
+
+#[test]
 fn finding4_segments_ambiguity_and_deferred_prt_decoding() {
     let mut sb_body = device(
         relative_name("PCI0"),

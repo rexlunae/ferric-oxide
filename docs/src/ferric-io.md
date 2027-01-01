@@ -156,6 +156,10 @@ blocks, to find PCI root bridge devices whose `_HID` is `PNP0A03` or
 `PNP0A08`. It reads the secondary bus from `_BBN` and the segment group from
 `_SEG` when present, decodes each `Name(_PRT, Package(...))` or constant
 `VarPackage` entry, and skips non-routing terms such as module-level `Store`.
+When parsing several tables, `PrtTable::from_tables` merges namespace entries
+across the DSDT and SSDTs before selecting roots, so a root bridge whose `_HID`
+is in the DSDT and whose `_PRT` is in an SSDT is still found. `VarPackage`
+counts that exceed the parsed item count are rejected as malformed AML.
 A decoded entry keeps the `Address` DWord, the pin (INTA through INTD) and
 either a GSI or a link-device name with its source index.
 `PrtTable::resolve(segment, bus, device, function, pin)` returns that route,

@@ -12,7 +12,9 @@
 //!
 //! - `PrtTable::from_aml` walks a raw DSDT/SSDT AML byte stream (and
 //!   `PrtTable::from_table` accepts a full ACPI table with its 36-byte
-//!   header), finding PCI root bridge devices and their `_PRT` packages. The
+//!   header), finding PCI root bridge devices and their `_PRT` packages.
+//!   `PrtTable::from_tables` collects namespace entries from all tables before
+//!   selecting roots, so `_HID` and `_PRT` may live in different tables. The
 //!   walker only interprets the namespace structure needed to reach those
 //!   devices; it does not evaluate arbitrary AML methods.
 //! - `Entry` is a decoded `_PRT` entry: the raw `Address` DWord (whose high
@@ -293,39 +295,29 @@ impl PrtTable {
     /// shorter than the header's length, and the AML errors of
     /// [`PrtTable::from_aml`] for the table body.
     pub fn from_table(table: &[u8]) -> Result<Self, Error> {
-        if table.len() < 36 {
-            return Err(Error::Truncated);
-        }
-        let signature = table.get(0..4).ok_or(Error::Truncated)?;
-        if signature != b"DSDT" && signature != b"SSDT" {
-            return Err(Error::InvalidTable("signature is not DSDT or SSDT"));
-        }
-        let length_bytes: [u8; 4] = table
-            .get(4..8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(Error::Truncated)?;
-        let length = u32::from_le_bytes(length_bytes) as usize;
-        if length < 36 {
-            return Err(Error::InvalidTable("length is smaller than the header"));
-        }
-        if length > table.len() {
-            return Err(Error::Truncated);
-        }
-        let body = table.get(36..length).ok_or(Error::Truncated)?;
+        let body = table_body(table)?;
         Self::from_aml(body)
     }
 
-    /// Parse several complete DSDT/SSDT tables and merge their root bridges.
+    /// Parse several complete DSDT/SSDT tables and find root bridges in their
+    /// merged namespace.
+    ///
+    /// Namespace entries are collected from every table before roots are
+    /// selected, so a `Device` with `_HID` in the DSDT and its `Scope(...)`
+    /// `_PRT` in an SSDT resolve as one root bridge.
     ///
     /// # Errors
     ///
     /// Returns the first table or AML error in the slice.
     pub fn from_tables(tables: &[&[u8]]) -> Result<Self, Error> {
-        let mut parsed = Self::default();
+        let mut namespace = aml::Namespace::default();
         for table in tables {
-            parsed.extend_from_table(table)?;
+            let body = table_body(table)?;
+            aml::collect_namespace(body, &mut namespace)?;
         }
-        Ok(parsed)
+        Ok(Self {
+            roots: aml::roots_from_namespace(&namespace)?,
+        })
     }
 
     /// Parse one complete DSDT/SSDT table and add its root bridges to this
@@ -382,6 +374,29 @@ impl PrtTable {
         })?;
         Ok(entry.route.clone())
     }
+}
+
+#[cfg(feature = "alloc")]
+fn table_body(table: &[u8]) -> Result<&[u8], Error> {
+    if table.len() < 36 {
+        return Err(Error::Truncated);
+    }
+    let signature = table.get(0..4).ok_or(Error::Truncated)?;
+    if signature != b"DSDT" && signature != b"SSDT" {
+        return Err(Error::InvalidTable("signature is not DSDT or SSDT"));
+    }
+    let length_bytes: [u8; 4] = table
+        .get(4..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(Error::Truncated)?;
+    let length = u32::from_le_bytes(length_bytes) as usize;
+    if length < 36 {
+        return Err(Error::InvalidTable("length is smaller than the header"));
+    }
+    if length > table.len() {
+        return Err(Error::Truncated);
+    }
+    table.get(36..length).ok_or(Error::Truncated)
 }
 
 /// Errors from parsing ACPI AML or resolving a `_PRT` route.

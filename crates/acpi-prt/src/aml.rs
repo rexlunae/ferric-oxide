@@ -38,12 +38,12 @@ impl Package {
     }
 
     fn slots(&self) -> impl Iterator<Item = Option<&Value>> {
-        (0..self.count).map(|index| self.get(index))
+        (0..self.count.min(self.items.len())).map(|index| self.items.get(index))
     }
 }
 
 #[derive(Default)]
-struct Namespace {
+pub(crate) struct Namespace {
     entries: Vec<NamespaceEntry>,
 }
 
@@ -83,10 +83,17 @@ impl Namespace {
 
 pub(crate) fn find_root_bridges(aml: &[u8]) -> Result<Vec<RootBridge>, Error> {
     let mut namespace = Namespace::default();
-    walk_term_list(aml, "\\", &mut namespace, 0)?;
+    collect_namespace(aml, &mut namespace)?;
+    roots_from_namespace(&namespace)
+}
 
+pub(crate) fn collect_namespace(aml: &[u8], namespace: &mut Namespace) -> Result<(), Error> {
+    walk_term_list(aml, "\\", namespace, 0)
+}
+
+pub(crate) fn roots_from_namespace(namespace: &Namespace) -> Result<Vec<RootBridge>, Error> {
     let mut roots = Vec::new();
-    for entry in namespace.entries {
+    for entry in &namespace.entries {
         let NamespaceEntry {
             path,
             hid,
@@ -97,29 +104,29 @@ pub(crate) fn find_root_bridges(aml: &[u8]) -> Result<Vec<RootBridge>, Error> {
         let Some(hid) = hid.as_ref().and_then(hid_from_value) else {
             continue;
         };
-        let Some(prt) = prt else {
+        let Some(prt) = prt.as_ref() else {
             continue;
         };
         let bus = match bbn {
             None => 0,
             Some(Value::Integer(raw)) => {
-                u8::try_from(raw).map_err(|_| Error::MalformedAml("_BBN does not fit u8"))?
+                u8::try_from(*raw).map_err(|_| Error::MalformedAml("_BBN does not fit u8"))?
             }
             Some(_) => return Err(Error::UnresolvedBbn),
         };
         let segment = match seg {
             None => 0,
             Some(Value::Integer(raw)) => {
-                u16::try_from(raw).map_err(|_| Error::MalformedAml("_SEG does not fit u16"))?
+                u16::try_from(*raw).map_err(|_| Error::MalformedAml("_SEG does not fit u16"))?
             }
             Some(_) => return Err(Error::UnresolvedSeg),
         };
         let Value::Package(items) = prt else {
             return Err(Error::MalformedPrt("_PRT is not a Package"));
         };
-        let entries = decode_prt(&items)?;
+        let entries = decode_prt(items)?;
         roots.push(RootBridge {
-            path,
+            path: path.clone(),
             hid,
             segment,
             bus,
@@ -278,7 +285,7 @@ fn hid_from_value(value: &Value) -> Option<RootBridgeHid> {
 }
 
 fn decode_prt(items: &Package) -> Result<Vec<Entry>, Error> {
-    let mut entries = Vec::with_capacity(items.len());
+    let mut entries = Vec::with_capacity(items.items.len());
     for item in items.slots() {
         let Some(item) = item else {
             continue;
@@ -286,7 +293,7 @@ fn decode_prt(items: &Package) -> Result<Vec<Entry>, Error> {
         let Value::Package(parts) = item else {
             return Err(Error::MalformedPrt("entry is not a Package"));
         };
-        if (0..parts.len()).all(|index| parts.get(index).is_none()) {
+        if parts.slots().all(|slot| slot.is_none()) {
             continue;
         }
         if parts.len() != 4 {
@@ -610,6 +617,9 @@ fn parse_var_package(data: &[u8], pos: &mut usize, depth: usize) -> Result<Value
         usize::try_from(count).map_err(|_| Error::MalformedAml("VarPackage count out of range"))?;
     let elements = body.get(inner_pos..).ok_or(Error::Truncated)?;
     let items = parse_package_items(elements, depth)?;
+    if count > items.len() {
+        return Err(Error::MalformedAml("VarPackage count exceeds parsed items"));
+    }
     Ok(Value::Package(Package { items, count }))
 }
 
