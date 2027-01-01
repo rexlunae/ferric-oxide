@@ -15,7 +15,8 @@ placement policy is implemented beyond what [Scheduling](./scheduling.md) and
 [Timers and timekeeping](./ferric-architecture.md#timers-and-timekeeping)
 describe. The periodic PIT still schedules the kernel; `kernel.time.one_shot`
 provides continuous clocks and per-CPU one-shot hardware but nothing schedules
-from it, `crates/exec-core` is host-tested without a kernel binding, the
+from it, `crates/exec-core` holds the host-tested executor state machine without
+a kernel binding ([#180], extended in [#501]), the
 `crates/sched-core` topology snapshot is prepared in PR [#475] without kernel
 discovery or placement wiring, and its `completion` module is wired into the
 kernel's blocked scheme call path (`crates/kernel/src/scheme/completion.rs`);
@@ -143,7 +144,9 @@ The existing host-tested foundations are consumed rather than duplicated:
 `crates/timed` provides `Nanos`, `Duration`, `Deadline`, rate conversions,
 calibration and `ArmedDeadline`; `crates/sched-core` provides EEVDF accounting,
 the `alloc`-feature run-queue model, wake-up routing and the PR [#475]
-topology snapshot; `crates/exec-core` provides the executor state machine.
+topology snapshot; `crates/exec-core` provides the executor state machine
+(task states, generation identity, waker vtable, cancellation requests, the
+sleep handshake and deferred cleanup).
 
 ## Timekeeping: clocksource and clockevent
 
@@ -1430,6 +1433,7 @@ tests and publish actual results, never this document.
 [#177]: https://github.com/rexlunae/ferric-oxide/issues/177
 [#178]: https://github.com/rexlunae/ferric-oxide/issues/178
 [#179]: https://github.com/rexlunae/ferric-oxide/issues/179
+[#180]: https://github.com/rexlunae/ferric-oxide/issues/180
 [#182]: https://github.com/rexlunae/ferric-oxide/issues/182
 [#183]: https://github.com/rexlunae/ferric-oxide/issues/183
 [#184]: https://github.com/rexlunae/ferric-oxide/issues/184
@@ -1447,6 +1451,7 @@ tests and publish actual results, never this document.
 [#485]: https://github.com/rexlunae/ferric-oxide/pull/485
 [#488]: https://github.com/rexlunae/ferric-oxide/pull/488
 [#491]: https://github.com/rexlunae/ferric-oxide/pull/491
+[#501]: https://github.com/rexlunae/ferric-oxide/pull/501
 [Intel SDM]: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 [FreeBSD eventtimer documentation]: https://man.freebsd.org/cgi/man.cgi?query=eventtimers&sektion=4
 [CBS paper]: https://retis.santannapisa.it/~giorgio/paps/2004/rtsj04-cbs.pdf

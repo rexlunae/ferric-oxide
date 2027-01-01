@@ -26,10 +26,7 @@ fn main() {
     // planned use); 40 000 keeps the loops below it while exercising the pool.
     let mut exec = Executor::new(
         Arc::clone(&clock) as Arc<dyn Clock>,
-        Config {
-            capacity: 40_000,
-            ..Config::default()
-        },
+        Config::new(40_000, 64).expect("valid config"),
     );
 
     // Spawn: how fast can the pool admit a closure.
@@ -58,7 +55,7 @@ fn main() {
     }
     let start = Instant::now();
     for waker in &wakers {
-        waker.wake();
+        waker.wake_by_ref();
     }
     ns_per("wake", ops, start);
     let start = Instant::now();

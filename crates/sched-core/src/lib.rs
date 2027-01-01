@@ -47,6 +47,10 @@
 //! cover host tests; hardware backends and the shared deadline service remain
 //! kernel work.
 //!
+//! The host-testable kernel async executor core lives in the separate
+//! `ferric-exec-core` crate, not here: scheduler policy and accounting stay
+//! separate from executor state.
+//!
 //! # Examples
 //!
 //! ```

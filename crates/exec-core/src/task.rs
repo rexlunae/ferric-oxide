@@ -11,6 +11,10 @@ use core::sync::atomic::AtomicU64;
 /// The per-task wake bit, also consumed by the allocation-backed executor.
 pub(crate) const WAKE: u64 = 1;
 
+/// The per-task cancel-request bit, also consumed by the allocation-backed
+/// executor's flag word.
+pub(crate) const CANCEL: u64 = 1 << 1;
+
 /// A task's identity: its pool slot and the slot's generation.
 ///
 /// The generation makes ids unique across reuses: the pool reuses a slot only
@@ -61,6 +65,7 @@ impl fmt::Display for TaskId {
 /// every transition. A single poll runs until it returns one of these; the
 /// executor's batch budget applies between tasks, never inside one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Step {
     /// The task finished with `result`, which a later
     /// `Executor::join` returns.
@@ -68,6 +73,8 @@ pub enum Step {
         /// The task's result.
         result: u64,
     },
+    /// The task observed a cancellation request and settled as cancelled.
+    Cancelled,
     /// The task has nothing to do and must be woken (or cancelled). The executor
     /// re-checks the wake flag once more before sleeping (the sleep/readiness
     /// handshake), so a wake that arrived during the poll is never lost.
@@ -89,14 +96,16 @@ pub enum Step {
 ///
 /// The executor creates one context per poll and passes it to the task body.
 ///
-/// Cancellation is *not* observable from inside a poll: the executor processes
-/// cancel requests between tasks, never inside one, so a poll that never returns
-/// runs to completion and a cancel issued while a task runs takes effect at the
-/// task's next step boundary (documented in the crate and the design).
+/// Cancellation is a request rather than an asynchronous interrupt: a task
+/// observes it through [`cancel_requested`](TaskCtx::cancel_requested) and can
+/// return [`Step::Cancelled`], so a poll that never returns runs to completion
+/// and a cancel issued while a task runs takes effect at the task's next step
+/// boundary (documented in the crate and the design).
 pub struct TaskCtx<'a> {
-    /// The task's slot's wake flag, so [`wake`](TaskCtx::wake) is visible to the
-    /// executor's sleep handshake. Constructed by the executor only.
-    pub(crate) wake: &'a AtomicU64,
+    /// The task's slot's flag word, so [`wake`](TaskCtx::wake) and
+    /// [`cancel_requested`](TaskCtx::cancel_requested) see the executor's
+    /// handshake and cancellation state. Constructed by the executor only.
+    pub(crate) flags: &'a AtomicU64,
 }
 
 impl TaskCtx<'_> {
@@ -107,7 +116,12 @@ impl TaskCtx<'_> {
     /// This is the deterministic, single-threaded form of self-wake; a task can
     /// also hold its own `Waker` and wake it from any thread.
     pub fn wake(&mut self) {
-        self.wake
-            .fetch_or(WAKE, core::sync::atomic::Ordering::Release);
+        self.flags
+            .fetch_or(WAKE, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Returns whether cancellation has been requested for this task.
+    pub fn cancel_requested(&self) -> bool {
+        self.flags.load(core::sync::atomic::Ordering::SeqCst) & CANCEL != 0
     }
 }

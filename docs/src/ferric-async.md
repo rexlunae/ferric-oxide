@@ -5,9 +5,12 @@ appropriately scheduled kernel workers, on top of the tickless scheduler
 and its shared deadline service ([#186], [#187]), with a separate admitted
 real-time class ([#189], [#190]). This page records the architecture
 decisions, the reuse audit, the task state machine and the invariants that
-host tests must hold. The executor remains planned: no async executor is running
-in the kernel yet, and no async performance claim is made. The host-testable core
-([#180], `crates/exec-core`) implements the state machine beside this page. The
+host tests must hold. The host-testable executor core exists in
+`crates/exec-core`, the single executor crate decided below (started in [#180]
+and extended in [#501] with typed task state transitions, cancellation
+requests, a stale-safe waker vtable and deferred cleanup), but it has no
+kernel binding yet: no async executor is running in the kernel, and no async
+performance claim is made. The
 scheduler-side contract this runtime binds to — clocksource/clockevent/deadline-
 service/policy split, partitioned EDF/CBS reservations and topology/NUMA
 placement — is in [Tickless scheduler, real-time reservations and topology:
@@ -58,7 +61,9 @@ futures and timer registration bound to it by [#181]. Scheduler policy
 accounting (EEVDF) lives in a separate host-testable module from [#187];
 `exec-core` does not know about weights or reservations. No dependency is
 added for the core itself; allocatable containers come from `alloc` when the
-`alloc` feature is on.
+`alloc` feature is on. [#501] extends this same crate with the full executor
+state machine, waker vtable, cancellation requests and race tests; it remains
+the only executor core, not a second copy in `crates/sched-core`.
 
 ## Task identity and state machine
 
@@ -70,7 +75,17 @@ a step. It is not a kernel context and has no stack.
   past completion, a late response) fail harmlessly on the new occupant. The
   generation is 32-bit and an exhausted slot retires rather than wrapping.
   Each occupancy has a distinct flag identity, so a paused stale waker cannot
-  mutate a new task. Out-of-pool public ids are rejected without indexing panics.
+  mutate a new task. The occupancy's shared `WakeState` is created at spawn;
+  `waker()` only clones it and `Waker::wake` borrows the handle, so the
+  wake/cancel path never drops shared state. Reaping or tearing down a slot
+  releases only the slot's share: a retained `Waker` keeps the wake state, the
+  channel and its notifier alive. Interrupt-context registrations must hand
+  their handles back to worker context, where `Executor::release_waker` drops
+  them, so the final release and the notifier's destructor run on the worker
+  before teardown. A handle that outlives the executor releases the shared
+  state (and after teardown the channel and notifier) on whichever context
+  drops it last, so interrupt-context code must not hold the final handle past
+  teardown. Out-of-pool public ids are rejected without indexing panics.
 - **States.**
 
 ```text
@@ -91,7 +106,9 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   sees the bit at its next check and, if it had decided to wait, stays
   queued/ready instead of sleeping. A wake after `Completed` or on a stale
   generation is dropped. A wake *before* the task reaches `Wait` is not lost:
-  the bit is set, and the task's first wait immediately re-reads it.
+  the bit is set, and the task's first wait immediately re-reads it. A wake
+  borrows its handle and never frees the shared wake state, channel or notifier
+  on the remote or interrupt path.
 - **Cancellation.** `cancel(id)` is a request, not a join termination:
   - `Pending`/`Ready`: the task moves to `Cancelled` and never runs.
   - `Running`: sets the task's cancel bit; the task's poll head observes it
@@ -108,7 +125,8 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   the result when reaped; the completion is stored until the joiner takes
   it, then the slot is released (generation bump). Detached tasks release slots
   on either completion or cancellation. Cancelling or waking a sleeper removes
-  its heap entry immediately; at most one live deadline per sleeping task remains.
+  its deadline entry immediately; at most one live deadline per sleeping task
+  remains.
 
 ## Ready queues, admission and polls
 
@@ -120,6 +138,9 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   no locks. A paused producer prevents the worker from sleeping until its
   publication finishes, while the scan lets other tasks keep making progress.
   Settled tasks invalidate their flags, so held wakers cannot enqueue new work.
+  Remote cancellations and wakes remove their ready-queue and sleeper entries
+  directly, so a burst of cancellations never rescans the queue per task; a
+  direct `cancel` also removes its entry without a scan.
 - **Admission.** `spawn` is fallible. Live tasks are bounded by pool
   capacity; notification hints and ready entries are also bounded by the pool.
   `Admission` errors are typed; a full pool or full queue never panics and
@@ -136,7 +157,7 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
 
 A task that has nothing to do returns `Wait` or `WaitDeadline`. The core
 rechecks its wake bit at the step boundary, so a concurrent wake requeues it.
-A deadline heap contains only live sleepers; `next_deadline()` exposes the
+A deadline set contains only live sleepers; `next_deadline()` exposes the
 current minimum for the shared timer service. The injected clock advances only
 when the caller enters the executor; there is no periodic clock polling.
 
@@ -160,9 +181,12 @@ and timer registration remain #181/#187 work; this PR does not install them.
   with the handshake above. Local completion, timer expiry and remote
   wakeups all take the same wake path, so they cannot arrive between the
   empty-queue check and sleep and strand work.
-- IRQ paths only ever call the wake channel and bits; they never allocate,
-  free task storage or run destructors. Task execution and cleanup happens
-  on the worker.
+- IRQ paths only call the wake channel and bits; they never allocate, free
+  task storage or run destructors. They hand `Waker` handles back to worker
+  context instead of dropping them; the worker releases the handles through
+  `Executor::release_waker` before teardown, and task execution and cleanup
+  happen on the worker. A handle dropped after teardown would free the channel
+  and notifier on the dropping context, so release happens before teardown.
 - Latency limits: until [#188] enables safe kernel-worker preemption, the
   kernel cannot interrupt an executor's single unbounded poll with a timer;
   a limited cooperative demonstration (bounded polls, documented latency)
@@ -277,3 +301,4 @@ automatic page migration, cluster-wide placement, per-executor heartbeats.
 [#191]: https://github.com/rexlunae/ferric-oxide/issues/191
 [#192]: https://github.com/rexlunae/ferric-oxide/issues/192
 [#475]: https://github.com/rexlunae/ferric-oxide/pull/475
+[#501]: https://github.com/rexlunae/ferric-oxide/pull/501
