@@ -403,8 +403,10 @@ struct Slot {
     generation: u32,
     state: TaskState,
     /// The shared handle state for this occupancy, containing the occupancy's
-    /// flag word, created at spawn and released by the worker at reap or
-    /// teardown so wakes only clone it.
+    /// flag word, created at spawn. Reap or teardown releases only this slot's
+    /// share; a retained `Waker` keeps the state, its channel and the notifier
+    /// alive until it is handed back and released in worker context through
+    /// [`Executor::release_waker`].
     wake: Option<Arc<WakeState>>,
     /// Key of this task's entry in the ready map, when queued.
     ready_key: Option<u64>,
@@ -455,6 +457,9 @@ impl Slot {
 /// each occupancy has exactly one `WakeState` allocation, shared by the slot
 /// and every waker. Stale targets fail the generation comparison and drop
 /// their notification without touching any newer occupant of the same slot.
+/// A retained [`Waker`] keeps this state, its channel and the notifier alive;
+/// interrupt-context registrations hand handles back to worker context so
+/// [`Executor::release_waker`] performs the final release there.
 pub struct WakeState {
     channel: Arc<Channel>,
     flags: AtomicU64,
@@ -566,6 +571,12 @@ static CORE_WAKER_VTABLE: WakerVTable = WakerVTable::CORE;
 /// destructors: they set the occupancy's atomic flag and publish a preallocated
 /// bitmap hint. Stale or duplicate operations are dropped harmlessly. The
 /// executor owner applies state changes when it next drains the channel.
+///
+/// Dropping the last handle of an occupancy releases its shared wake state;
+/// after executor teardown that drop also frees the channel and runs the
+/// notifier's destructor on the dropping context. Interrupt-context
+/// registrations must hand their handles back to worker context and release
+/// them through [`Executor::release_waker`].
 #[derive(Clone)]
 pub struct Waker {
     state: Arc<WakeState>,
@@ -738,6 +749,21 @@ impl Executor {
             state: Arc::clone(state),
             vtable: &CORE_WAKER_VTABLE,
         })
+    }
+
+    /// Releases a [`Waker`] handle in worker context.
+    ///
+    /// [`Waker::wake`], [`Waker::wake_by_ref`] and [`Waker::cancel`] borrow
+    /// their handle and never release shared state, but dropping the last
+    /// handle of an occupancy frees its wake state; after executor teardown
+    /// that drop also frees the channel and runs the notifier's destructor.
+    /// Interrupt-context registrations must hand their handles back to the
+    /// worker instead of dropping them, and the worker calls this method before
+    /// executor teardown so the final release runs here. A handle that is not
+    /// handed back frees the shared state (and the channel and notifier once
+    /// the executor is gone) on whichever context drops it last.
+    pub fn release_waker(&mut self, waker: Waker) {
+        drop(waker);
     }
 
     /// Returns the current state for `id`, or `None` for a stale or out-of-pool id.
@@ -1273,6 +1299,8 @@ impl Drop for Executor {
     fn drop(&mut self) {
         // Every live task body is dropped exactly once here. Held wakers see a
         // zeroed generation and become stale, so they cannot touch a dead pool.
+        // Handles that were not handed back through `release_waker` keep their
+        // wake state, the channel and the notifier alive past this teardown.
         for slot in &mut self.slots {
             if let Some(wake) = &slot.wake {
                 wake.flags.store(0, Ordering::SeqCst);
@@ -2457,6 +2485,121 @@ mod tests {
             waker.cancel();
         }
         assert_eq!(drops.get(), 3);
+    }
+
+    /// Notifier whose destructor count and dropping thread are observable.
+    struct DropNotify {
+        drops: Arc<AtomicUsize>,
+        drop_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    }
+
+    impl Notify for DropNotify {
+        fn notify(&self) {}
+    }
+
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            *self.drop_thread.lock().expect("drop thread record") =
+                Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn interrupt_registration_hands_wakers_back_for_worker_release() {
+        use std::sync::mpsc;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drop_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let notifier: Arc<dyn Notify> = Arc::new(DropNotify {
+            drops: Arc::clone(&drops),
+            drop_thread: Arc::clone(&drop_thread),
+        });
+        let mut exec = Executor::with_notifier(
+            Arc::new(FakeClock::new()),
+            Config::new(1, 4).expect("valid config"),
+            notifier,
+        );
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        exec.poll();
+        let waker = exec.waker(id).expect("waker");
+
+        // Reaping releases only the slot's share; the retained handle keeps
+        // the wake state, the channel and the notifier alive.
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // A simulated interrupt registration owns the handle and hands it back
+        // to worker context instead of dropping it.
+        let (handoff, handed_back) = mpsc::channel::<Waker>();
+        let (release, released) = mpsc::channel::<()>();
+        let worker = std::thread::current().id();
+        let interrupt_drops = Arc::clone(&drops);
+        let interrupt_thread = Arc::clone(&drop_thread);
+        let interrupt = std::thread::spawn(move || {
+            let interrupt_id = std::thread::current().id();
+            handoff.send(waker).expect("hand off the waker");
+            released.recv().expect("wait for the worker release");
+            assert_eq!(interrupt_drops.load(Ordering::SeqCst), 1);
+            let record = *interrupt_thread.lock().expect("record");
+            assert_ne!(
+                record,
+                Some(interrupt_id),
+                "the notifier destructor did not run in interrupt context"
+            );
+        });
+        let handed_back = handed_back.recv().expect("worker receives the waker");
+        exec.release_waker(handed_back);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // With every handle handed back, executor teardown on the worker drops
+        // the channel and runs the notifier destructor there.
+        drop(exec);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *drop_thread.lock().expect("record"),
+            Some(worker),
+            "the notifier destructor ran on the worker"
+        );
+        release.send(()).expect("release the interrupt thread");
+        interrupt.join().expect("interrupt thread joined");
+    }
+
+    #[test]
+    fn retained_waker_keeps_the_notifier_alive_past_executor_teardown() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drop_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let notifier: Arc<dyn Notify> = Arc::new(DropNotify {
+            drops: Arc::clone(&drops),
+            drop_thread: Arc::clone(&drop_thread),
+        });
+        let mut exec = Executor::with_notifier(
+            Arc::new(FakeClock::new()),
+            Config::new(1, 4).expect("valid config"),
+            notifier,
+        );
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        exec.poll();
+        let waker = exec.waker(id).expect("waker");
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+
+        // Teardown does not free the channel or the notifier while a handle is
+        // retained; the last handle owns the release, so interrupt-context
+        // registrations must hand handles back before teardown.
+        drop(exec);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(drop_thread.lock().expect("record").is_none());
+        drop(waker);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *drop_thread.lock().expect("record"),
+            Some(std::thread::current().id()),
+            "the retained handle releases the notifier on its final drop"
+        );
     }
 
     #[test]

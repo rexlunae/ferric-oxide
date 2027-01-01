@@ -75,10 +75,17 @@ a step. It is not a kernel context and has no stack.
   past completion, a late response) fail harmlessly on the new occupant. The
   generation is 32-bit and an exhausted slot retires rather than wrapping.
   Each occupancy has a distinct flag identity, so a paused stale waker cannot
-  mutate a new task. The occupancy's shared `WakeState` is created at spawn and
-  released by the worker at reap or teardown, so `waker()` only clones it and
-  `Waker::wake` borrows the handle instead of dropping shared state on the
-  notifying path. Out-of-pool public ids are rejected without indexing panics.
+  mutate a new task. The occupancy's shared `WakeState` is created at spawn;
+  `waker()` only clones it and `Waker::wake` borrows the handle, so the
+  wake/cancel path never drops shared state. Reaping or tearing down a slot
+  releases only the slot's share: a retained `Waker` keeps the wake state, the
+  channel and its notifier alive. Interrupt-context registrations must hand
+  their handles back to worker context, where `Executor::release_waker` drops
+  them, so the final release and the notifier's destructor run on the worker
+  before teardown. A handle that outlives the executor releases the shared
+  state (and after teardown the channel and notifier) on whichever context
+  drops it last, so interrupt-context code must not hold the final handle past
+  teardown. Out-of-pool public ids are rejected without indexing panics.
 - **States.**
 
 ```text
@@ -174,9 +181,12 @@ and timer registration remain #181/#187 work; this PR does not install them.
   with the handshake above. Local completion, timer expiry and remote
   wakeups all take the same wake path, so they cannot arrive between the
   empty-queue check and sleep and strand work.
-- IRQ paths only ever call the wake channel and bits; they never allocate,
-  free task storage or run destructors. Task execution and cleanup happens
-  on the worker.
+- IRQ paths only call the wake channel and bits; they never allocate, free
+  task storage or run destructors. They hand `Waker` handles back to worker
+  context instead of dropping them; the worker releases the handles through
+  `Executor::release_waker` before teardown, and task execution and cleanup
+  happen on the worker. A handle dropped after teardown would free the channel
+  and notifier on the dropping context, so release happens before teardown.
 - Latency limits: until [#188] enables safe kernel-worker preemption, the
   kernel cannot interrupt an executor's single unbounded poll with a timer;
   a limited cooperative demonstration (bounded polls, documented latency)

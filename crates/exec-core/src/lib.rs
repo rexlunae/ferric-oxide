@@ -28,8 +28,12 @@
 //! - Wakes and cancellations from another thread or an interrupt context only set
 //!   an atomic flag on the task's slot and publish a preallocated bitmap hint: no allocation, no lock, no destructor runs on the
 //!   notifying path. The owner (the worker) performs state changes and drops task
-//!   bodies. `Waker` dispatches through a `WakerVTable` whose hooks reject
-//!   stale generations and coalesce duplicate wake or cancel requests.
+//!   bodies. Dropping a `Waker` handle can release shared wake state, and after
+//!   executor teardown the channel and notifier, so interrupt-context
+//!   registrations hand handles back to worker context for release through
+//!   `Executor::release_waker`. `Waker` dispatches through a `WakerVTable`
+//!   whose hooks reject stale generations and coalesce duplicate wake or cancel
+//!   requests.
 //! - The executor exposes `Executor::next_deadline` and `Executor::schedulable`:
 //!   blocking workers use `with_notifier` and `prepare_sleep` with an armed,
 //!   latched scheduler wait. `new` is polling-only; kernel bindings are future work.
