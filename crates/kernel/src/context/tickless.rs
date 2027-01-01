@@ -599,15 +599,17 @@ mod tests {
             &mut event,
             sources(None, Some(project_deadline(now, far)), true),
         );
-        assert_eq!(plan.action, TimerAction::Arm { deadline: checkpoint });
+        assert_eq!(
+            plan.action,
+            TimerAction::Arm {
+                deadline: checkpoint
+            }
+        );
         assert!(!plan.fire_now);
         assert_eq!(event.armed_deadline(), Some(checkpoint));
 
         // Deadlines beyond u64 are projected too instead of being dropped.
-        assert_eq!(
-            project_deadline(now, u128::from(u64::MAX) + 1),
-            checkpoint
-        );
+        assert_eq!(project_deadline(now, u128::from(u64::MAX) + 1), checkpoint);
         // Future deadlines inside the half-range keep their exact value, and
         // due deadlines stay due.
         let near = now.wrapping_add(PREEMPT_INTERVAL_NS);
