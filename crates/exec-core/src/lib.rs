@@ -15,18 +15,21 @@
 //! - A *task* is one unit of async work with no stack of its own. Its pollable head
 //!   is a `FnMut(&mut TaskCtx) -> Step` closure stored in a fixed pool slot; the
 //!   pool bounds live tasks (`Executor::spawn` is fallible) and never panics.
-//! - A task is `Ready`, `Running`, waiting for a wake (`Waiting`), waiting for a
-//!   deadline (`Sleeping`), `Completed` or `Cancelled`. Task ids carry a
-//!   generation, so a stale `Waker` handle (from before a completion, a reap
-//!   or a reuse) cannot act on a new occupant.
+//! - A task moves through the checked [`TaskState`] transitions: `Pending`,
+//!   `Ready`, `Running`, `Waiting`, `Sleeping`, `Completed` or `Cancelled`; a
+//!   reaped slot is `Free`, or `Retired` once its generation is exhausted. Task
+//!   ids carry a generation, so a stale `Waker` handle (from before a completion,
+//!   a reap or a reuse) cannot act on a new occupant.
 //! - `Executor::poll` runs at most a configured budget of ready tasks, draining
 //!   due deadlines and the wake channel between tasks. A budget does not interrupt
 //!   a single unbounded poll, and a cancel that lands during one applies at the
-//!   task's next step boundary.
+//!   task's next step boundary, where the body can observe it through
+//!   [`TaskCtx::cancel_requested`] and return [`Step::Cancelled`].
 //! - Wakes and cancellations from another thread or an interrupt context only set
 //!   an atomic flag on the task's slot and publish a preallocated bitmap hint: no allocation, no lock, no destructor runs on the
 //!   notifying path. The owner (the worker) performs state changes and drops task
-//!   bodies.
+//!   bodies. [`Waker`] dispatches through a [`WakerVTable`] whose hooks reject
+//!   stale generations and coalesce duplicate wake or cancel requests.
 //! - The executor exposes `Executor::next_deadline` and `Executor::schedulable`:
 //!   blocking workers use `with_notifier` and `prepare_sleep` with an armed,
 //!   latched scheduler wait. `new` is polling-only; kernel bindings are future work.
@@ -78,5 +81,6 @@ pub use task::{Step, TaskCtx, TaskId};
 
 #[cfg(feature = "alloc")]
 pub use exec::{
-    Admission, CancelError, Config, Executor, JoinOutcome, Notify, PollOutcome, Stats, Waker,
+    AdmissionError, CancelError, Config, ConfigError, Executor, JoinOutcome, Notify, PollOutcome,
+    Stats, TaskState, TransitionError, WakeState, Waker, WakerVTable,
 };

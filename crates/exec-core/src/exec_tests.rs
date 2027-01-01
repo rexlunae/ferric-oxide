@@ -79,17 +79,14 @@ fn spawn_refuses_when_the_pool_is_full_and_changes_nothing() {
     let clock = clock();
     let mut exec = Executor::new(
         Arc::clone(&clock) as Arc<dyn Clock>,
-        crate::Config {
-            capacity: 2,
-            budget: 2,
-        },
+        crate::Config::new(2, 2).expect("valid config"),
     );
     let runs = Rc::new(Cell::new(0));
     let _a = exec.spawn(counter(Rc::clone(&runs), 1)).expect("spawn a");
     let _b = exec.spawn(counter(Rc::clone(&runs), 2)).expect("spawn b");
     assert_eq!(
         exec.spawn(counter(runs, 3)),
-        Err(crate::Admission::PoolFull)
+        Err(crate::AdmissionError::PoolFull)
     );
     let stats = exec.stats();
     assert_eq!(stats.spawned, 2, "the refused spawn changed nothing");
@@ -103,10 +100,7 @@ fn the_poll_budget_bounds_a_batch_and_never_a_single_poll() {
     let clock = clock();
     let mut exec = Executor::new(
         Arc::clone(&clock) as Arc<dyn Clock>,
-        crate::Config {
-            capacity: 16,
-            budget: 2,
-        },
+        crate::Config::new(16, 2).expect("valid config"),
     );
     let runs = Rc::new(Cell::new(0));
     let mut ids = Vec::new();
@@ -161,7 +155,7 @@ fn duplicate_wakes_coalesce() {
     assert_eq!(exec.poll().ran, 1, "first run waits");
     // Ten wakes before the next poll: one request, one re-run.
     for _ in 0..10 {
-        waker.wake();
+        waker.wake_by_ref();
     }
     let outcome = exec.poll();
     assert_eq!(outcome.ran, 1);
@@ -177,7 +171,7 @@ fn a_wake_before_the_wait_is_not_lost() {
     let id = exec.spawn(wait_until(2, Rc::clone(&runs))).expect("spawn");
     let waker = exec.waker(id).expect("a live waker");
     // The wake lands while the task is ready but before it has run.
-    waker.wake();
+    waker.wake_by_ref();
     let outcome = exec.poll();
     assert_eq!(outcome.ran, 1, "one run");
     assert_eq!(runs.get(), 1, "the wake was spent by the run itself");
@@ -195,12 +189,12 @@ fn a_wake_after_completion_is_dropped() {
     assert_eq!(exec.join(id), Some(crate::JoinOutcome::Done(7)));
     // The slot is free; the stale handle's wake must not resurrect or disturb
     // anything, and a respawned task in the same slot is untouched.
-    waker.wake();
+    waker.wake_by_ref();
     let new_id = exec
         .spawn(counter(Rc::new(Cell::new(0)), 9))
         .expect("spawn");
     assert_ne!(new_id, id, "the slot freed and could be reused");
-    waker.wake();
+    waker.wake_by_ref();
     assert!(
         exec.schedulable(),
         "the new task is ready; the stale wake woke nothing else"
@@ -229,7 +223,7 @@ fn a_stale_generation_waker_cannot_touch_the_new_occupant() {
         waker.is_stale(),
         "the old handle is stale for the new occupant"
     );
-    waker.wake();
+    waker.wake_by_ref();
     exec.poll();
     assert_eq!(
         runs.get(),
@@ -393,7 +387,7 @@ fn a_wake_beats_a_deadline_sleep() {
     exec.poll();
     assert_eq!(runs.get(), 1);
     let waker = exec.waker(id).expect("a live waker");
-    waker.wake();
+    waker.wake_by_ref();
     let outcome = exec.poll();
     assert_eq!(
         outcome.ran, 1,
@@ -413,9 +407,13 @@ fn cancel_settles_queued_waiting_and_sleeping_tasks() {
         .spawn(counter(Rc::clone(&queued_runs), 1))
         .expect("spawn");
     exec.cancel(queued).expect("cancel");
+    assert_eq!(exec.state(queued), Some(crate::TaskState::Cancelled));
     let outcome = exec.poll();
     assert_eq!(outcome.ran, 0);
-    assert_eq!(outcome.cancelled, 1, "the queued task was filtered");
+    assert_eq!(
+        outcome.cancelled, 0,
+        "the cancel settled the queued task before the poll"
+    );
     assert_eq!(queued_runs.get(), 0, "it never ran");
     assert_eq!(exec.join(queued), Some(crate::JoinOutcome::Cancelled));
 
@@ -468,8 +466,8 @@ fn cancel_via_the_waker_settles_a_waiting_task_at_the_next_poll() {
     let outcome = exec.poll();
     assert_eq!(outcome.ran, 0);
     assert_eq!(
-        outcome.cancelled, 0,
-        "a waiting task is not a queued filter"
+        outcome.cancelled, 1,
+        "the remote cancel settled the waiting task"
     );
     assert_eq!(exec.join(id), Some(crate::JoinOutcome::Cancelled));
     assert_eq!(runs.get(), 1, "it never ran again");
@@ -665,7 +663,7 @@ fn wake_storm_from_many_threads_loses_nothing() {
             let waker = waker.clone();
             scope.spawn(move || {
                 for _ in 0..2_500 {
-                    waker.wake();
+                    waker.wake_by_ref();
                 }
             });
         }
@@ -717,7 +715,7 @@ fn many_sleeping_tasks_wake_each_exactly_once() {
     }
     assert_eq!(completed.load(Ordering::SeqCst), 0, "sleeping, not ready");
     for waker in &wakers {
-        waker.wake();
+        waker.wake_by_ref();
     }
     for _ in 0..8 {
         exec.poll();
@@ -732,7 +730,7 @@ fn many_sleeping_tasks_wake_each_exactly_once() {
     assert_eq!(exec.stats().notifications, 256);
     assert_eq!(exec.poll().ran, 0);
     for waker in &wakers {
-        waker.wake(); // Wakes after completion settle nothing.
+        waker.wake_by_ref(); // Wakes after completion settle nothing.
     }
     assert_eq!(exec.poll().ran, 0);
     let _ = wakers;

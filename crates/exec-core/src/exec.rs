@@ -1,113 +1,346 @@
 //! The executor: the fixed task pool, the ready queue, the thread-safe wake
 //! channel and the poll loop, with the sleep/readiness handshake.
 //!
-//! # Wake channel
+//! This is one implementation of the executor state machine described in
+//! `docs/src/ferric-async.md`: fixed-pool task identity with generations, legal
+//! state transitions, per-executor bounded ready queues, a waker vtable that
+//! drops stale or duplicate wakes, the sleep/wake handshake, and cancellation and
+//! drop ownership. It is an `alloc`-gated, `no_std` model with no kernel binding
+//! and no timer or scheduler dependency: a [`Clock`] is injected and a
+//! [`Notify`] callback models the binding's latched worker wake.
 //!
-//! Each task has atomic wake/cancel flags. A preallocated bitmap carries slot
-//! hints, so stalled producers cannot reserve ring cells or overwrite unread
-//! entries. An in-flight producer count covers publication gaps; the owner scans
-//! flags if a producer is paused. Notifications allocate nothing and never lock.
-//! Kernel bindings supply a latched worker notification and arm it before
-//! [`Executor::prepare_sleep`]. No kernel worker is bound by this crate itself.
+//! ```text
+//!             spawn
+//! Pending ──────────► Ready ──► Running ◄──► Ready     (yield, or wake while running)
+//!    │                  │            │
+//!    │ cancel           │ cancel     │ WaitDeadline ──► Sleeping(deadline) ──► Ready (clock)
+//!    ▼                  ▼            ▼                │
+//! Cancelled ◄───────────┴────────────┴────────────────┘
+//! Running ──► Completed ──► (reaped: id + generation released)      Wait ──► Ready (wake)
+//! ```
+//!
+//! # Invariants
+//!
+//! - **Generation identity.** [`TaskId`] is a pool index plus a 32-bit
+//!   generation. Reaping bumps the generation, and an exhausted slot retires
+//!   instead of wrapping. Every task occupancy has a distinct atomic flag word,
+//!   so a stale waker, even one paused mid-publication, cannot mutate a newer
+//!   occupant of the same slot.
+//! - **Bounded admission.** [`Executor::spawn`] returns
+//!   [`AdmissionError::PoolFull`] instead of growing or panicking. Ready entries
+//!   and notification hints are bounded by the pool capacity.
+//! - **Coalesced wakes.** A task is enqueued at most once. Duplicate wakes set
+//!   one flag; wake bits are re-checked at every step boundary, so a wake issued
+//!   while a task is running and before it reaches [`Step::Wait`] is not lost.
+//! - **Sleep handshake.** [`Executor::prepare_sleep`] arms a latch and rechecks
+//!   ready work, notification hints, in-flight producers and due deadlines. A
+//!   producer publishing after that check consumes the latch and calls
+//!   [`Notify::notify`], so the worker cannot block past a late wake.
+//! - **Exactly one outcome.** Completion and cancellation settle a task once.
+//!   Late wakes, duplicates, or stale ids fail harmlessly with typed errors or
+//!   dropped notifications. Dropping interest is not cancellation: detached
+//!   tasks keep their storage until they settle, then release it once.
+//!
+//! # Examples
+//!
+//! ```
+//! extern crate alloc;
+//! use alloc::sync::Arc;
+//! use ferric_exec_core::{Executor, FakeClock, JoinOutcome, Step};
+//!
+//! let clock = Arc::new(FakeClock::new());
+//! let mut executor = Executor::new(clock, Default::default());
+//! let task = executor.spawn(|_| Step::Done { result: 42 }).expect("admission");
+//! executor.poll();
+//! assert_eq!(executor.join(task), Some(JoinOutcome::Done(42)));
+//! ```
 
 use alloc::boxed::Box;
 use alloc::collections::{BinaryHeap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
-use crate::task::{Step, TaskCtx, TaskId};
+use crate::task::{CANCEL, Step, TaskCtx, TaskId, WAKE};
 
-/// The wake flag of a slot's flag word.
-pub(crate) use crate::task::WAKE;
-/// The cancel flag of a slot's flag word.
-const CANCEL: u64 = 1 << 1;
 /// Where a slot's flag word keeps its generation.
 const GEN_SHIFT: u32 = 2;
 /// The generation mask of a slot's flag word.
 const GEN_MASK: u64 = (u32::MAX as u64) << GEN_SHIFT;
-
-/// Retire a slot at exhaustion rather than reviving an old id.
+/// An exhausted slot retires instead of wrapping its generation.
 const MAX_GENERATION: u32 = u32::MAX;
 
-/// A task slot's flag word: `generation << 2 | cancel | wake`.
-fn flags(generation: u32, wake: bool, cancel: bool) -> u64 {
-    (u64::from(generation) << GEN_SHIFT) | u64::from(wake) | (u64::from(cancel) << 1)
+/// Builds a slot flag word: `generation << 2 | cancel | wake`.
+const fn flag_word(generation: u32, wake: bool, cancel: bool) -> u64 {
+    (generation as u64) << GEN_SHIFT | (wake as u64) | ((cancel as u64) << 1)
 }
 
-/// A task's pollable head: how a task asks the executor for its next step.
-type TaskBody = Box<dyn FnMut(&mut TaskCtx) -> Step>;
-
-/// A task's state, owned by the executor thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    /// Queued, will run in a later batch.
-    Ready,
-    /// A poll is running its body right now.
-    Running,
-    /// Waiting for a wake (or cancel); the worker may sleep.
-    Waiting,
-    /// Waiting for its deadline; the scheduler arms the earliest one.
-    Sleeping,
-    /// Finished; the result waits for a join or the release of join interest.
-    Completed,
-    /// Cancelled; it will never run again.
-    Cancelled,
-    /// No task.
+/// Lifecycle state of one task occupancy.
+///
+/// Transitions are legal only as described by [`Self::can_transition_to`].
+/// `Free` is an unused slot; `Retired` is a slot whose generation was exhausted
+/// and will never be reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TaskState {
+    /// The slot has no occupant and can be admitted.
     Free,
+    /// The slot was reserved for a new task that is not yet queued.
+    Pending,
+    /// The task is queued in the ready queue.
+    Ready,
+    /// A poll is executing the task body.
+    Running,
+    /// The task waits for a wake or cancellation.
+    Waiting,
+    /// The task waits for a deadline, a wake, or cancellation.
+    Sleeping,
+    /// The task completed and keeps its result until join or drop.
+    Completed,
+    /// The task was cancelled and keeps its slot until join or drop.
+    Cancelled,
+    /// The slot's generation was exhausted; it is never reused.
+    Retired,
 }
 
-/// One pool slot.
-struct Slot {
-    /// The slot's generation (also the upper bits of the flag word).
-    generation: u32,
-    /// The task's state.
-    state: State,
-    /// The wake and cancel flags, shared with every [`Waker`] of this task.
-    flags: Arc<AtomicU64>,
-    /// The task's current sleep deadline, when `state` is `Sleeping`.
-    deadline: Option<u64>,
-    /// Whether a joiner may still come for this task; cleared by `drop_interest`.
-    join_interest: bool,
-    /// The completed result, when `state` is `Completed`.
-    result: Option<u64>,
-    /// The task body; absent while running (taken out) or finished.
-    body: Option<TaskBody>,
+impl TaskState {
+    /// Returns whether `self -> next` is a legal executor transition.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::Free => matches!(next, Self::Pending),
+            Self::Pending => matches!(next, Self::Ready | Self::Cancelled),
+            Self::Ready => matches!(next, Self::Running | Self::Cancelled),
+            Self::Running => matches!(
+                next,
+                Self::Ready | Self::Waiting | Self::Sleeping | Self::Completed | Self::Cancelled
+            ),
+            Self::Waiting | Self::Sleeping => matches!(next, Self::Ready | Self::Cancelled),
+            Self::Completed | Self::Cancelled => matches!(next, Self::Free | Self::Retired),
+            Self::Retired => false,
+        }
+    }
+
+    /// Applies one legal transition or returns [`TransitionError::Illegal`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransitionError::Illegal`] when [`Self::can_transition_to`]
+    /// rejects `next`.
+    pub const fn transition(self, next: Self) -> Result<Self, TransitionError> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(TransitionError::Illegal {
+                from: self,
+                to: next,
+            })
+        }
+    }
+
+    /// Returns whether the state holds a live task that can be woken or cancelled.
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::Ready | Self::Running | Self::Waiting | Self::Sleeping
+        )
+    }
+
+    /// Returns whether the task has settled and awaits reaping.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled)
+    }
 }
 
-impl Slot {
-    fn free(generation: u32) -> Self {
-        Self {
-            generation,
-            state: State::Free,
-            // A never-spawned slot has no flag word clients; generation 0 in the
-            // word makes any stray waker fail its check.
-            flags: Arc::new(AtomicU64::new(0)),
-            deadline: None,
-            join_interest: false,
-            result: None,
-            body: None,
+/// Why a task state transition was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TransitionError {
+    /// The requested transition is not part of the state machine.
+    Illegal {
+        /// State before the attempted transition.
+        from: TaskState,
+        /// Rejected target state.
+        to: TaskState,
+    },
+}
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Illegal { from, to } => {
+                write!(f, "illegal task transition from {from:?} to {to:?}")
+            }
         }
     }
 }
 
-/// The scheduler binding's latched notification of an armed worker.
+impl core::error::Error for TransitionError {}
+
+/// Why an executor configuration was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// A pool must have at least one task slot.
+    ZeroCapacity,
+    /// A poll batch must run at least one task when work is ready.
+    ZeroBudget,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroCapacity => f.write_str("executor capacity must be at least one task"),
+            Self::ZeroBudget => f.write_str("executor poll budget must be at least one task"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// Bounded executor configuration.
 ///
-/// Implementations used from interrupt context must be allocation-free,
+/// The pool capacity bounds live tasks, ready entries and notification hints;
+/// the poll budget bounds how many task bodies one [`Executor::poll`] may run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Config {
+    capacity: u16,
+    budget: u16,
+}
+
+impl Config {
+    /// Creates a validated configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::ZeroCapacity`] or [`ConfigError::ZeroBudget`]
+    /// when either bound is zero.
+    pub const fn new(capacity: u16, budget: u16) -> Result<Self, ConfigError> {
+        if capacity == 0 {
+            return Err(ConfigError::ZeroCapacity);
+        }
+        if budget == 0 {
+            return Err(ConfigError::ZeroBudget);
+        }
+        Ok(Self { capacity, budget })
+    }
+
+    /// Returns the task-slot bound as `usize`.
+    pub const fn capacity(self) -> usize {
+        self.capacity as usize
+    }
+
+    /// Returns the poll batch budget as `usize`.
+    pub const fn budget(self) -> usize {
+        self.budget as usize
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            capacity: 1024,
+            budget: 64,
+        }
+    }
+}
+
+/// Why [`Executor::spawn`] refused a task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdmissionError {
+    /// Every slot is live or retained; nothing was spawned or changed.
+    PoolFull,
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PoolFull => f.write_str("executor task pool is full"),
+        }
+    }
+}
+
+impl core::error::Error for AdmissionError {}
+
+/// Why [`Executor::cancel`] refused a task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CancelError {
+    /// The id is out of pool, stale, or names an unoccupied or retired slot.
+    InvalidId,
+    /// The task already completed or was already cancelled.
+    NotLive,
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidId => f.write_str("task id is stale or out of pool"),
+            Self::NotLive => f.write_str("task is not live"),
+        }
+    }
+}
+
+impl core::error::Error for CancelError {}
+
+/// The settled outcome of a task returned by [`Executor::join`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum JoinOutcome {
+    /// The task completed with this result.
+    Done(u64),
+    /// The task was cancelled before completing.
+    Cancelled,
+}
+
+/// The scheduler binding's latched notification for an armed worker.
+///
+/// An implementation used from interrupt context must be allocation-free,
 /// nonblocking and must not run task destructors. The binding arms its wait
-/// registration before calling [`Executor::prepare_sleep`]; a notification must
-/// remain observable until the worker consumes it, even before it blocks.
+/// registration before [`Executor::prepare_sleep`]; a notification must remain
+/// observable until the worker consumes it, even before it actually blocks.
 pub trait Notify: Send + Sync {
     /// Signals the worker's armed wait registration.
     fn notify(&self);
 }
 
-struct PollOnly;
-impl Notify for PollOnly {
-    fn notify(&self) {}
+/// Counters accumulated by one executor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    /// Tasks ever spawned.
+    pub spawned: u64,
+    /// Tasks that completed.
+    pub completed: u64,
+    /// Tasks that were cancelled.
+    pub cancelled: u64,
+    /// Settled slots that were released.
+    pub reaped: u64,
+    /// Notification hint bits drained from the channel.
+    pub notifications: u64,
+    /// Poll calls taken.
+    pub polls: u64,
 }
+
+/// What one [`Executor::poll`] batch did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PollOutcome {
+    /// Task bodies that ran.
+    pub ran: u64,
+    /// Tasks settled as cancelled during the batch.
+    pub cancelled: u64,
+    /// Waiting or sleeping tasks woken by the channel.
+    pub woken: u64,
+    /// Sleeping tasks whose deadline came due.
+    pub due: u64,
+    /// Tasks still in the ready queue after the batch.
+    pub ready_after: u64,
+}
+
+/// A task's pollable head: how a task asks for its next step.
+type TaskBody = Box<dyn FnMut(&mut TaskCtx<'_>) -> Step>;
 
 /// Preallocated slot hints plus the producer/worker publication handshake.
 struct Channel {
@@ -132,10 +365,10 @@ impl Channel {
     }
 
     fn push(&self, index: usize) {
-        // Reserve the count first. A consumer may see a reservation before
+        // Reserve the count first. A consumer may observe a reservation before
         // its bit; `writers` keeps the flag-scan fallback and sleep check active.
         self.hints.fetch_add(1, Ordering::SeqCst);
-        let mask = 1 << (index % 64);
+        let mask = 1u64 << (index % 64);
         if self.pending[index / 64].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
             self.hints.fetch_sub(1, Ordering::SeqCst);
         }
@@ -147,141 +380,88 @@ impl Channel {
         }
     }
 
-    fn take(&self, index: usize) -> u64 {
-        let bits = self.pending[index].swap(0, Ordering::SeqCst);
+    fn take(&self, word: usize) -> u64 {
+        let bits = self.pending[word].swap(0, Ordering::SeqCst);
         self.hints
             .fetch_sub(bits.count_ones() as usize, Ordering::SeqCst);
         bits
     }
 
-    fn pending(&self) -> bool {
+    fn has_pending(&self) -> bool {
         self.writers.load(Ordering::SeqCst) != 0 || self.hints.load(Ordering::SeqCst) != 0
     }
 }
 
-/// The executor's bounded configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Config {
-    /// Task slots; also the bound on live tasks and queued work.
-    pub capacity: u16,
-    /// The maximum number of tasks one [`poll`](Executor::poll) may run. A batch
-    /// budget never interrupts a single poll.
-    pub budget: u16,
+/// No-op notification for polling-only executors.
+struct PollOnly;
+
+impl Notify for PollOnly {
+    fn notify(&self) {}
 }
 
-impl Default for Config {
-    fn default() -> Self {
+/// One pool slot.
+struct Slot {
+    generation: u32,
+    state: TaskState,
+    flags: Arc<AtomicU64>,
+    deadline: Option<u64>,
+    join_interest: bool,
+    result: Option<u64>,
+    body: Option<TaskBody>,
+}
+
+impl Slot {
+    fn free(generation: u32) -> Self {
         Self {
-            capacity: 1024,
-            budget: 64,
+            generation,
+            state: TaskState::Free,
+            // A never-spawned slot has no flag-word clients; generation 0 makes
+            // any stray waker fail its generation check.
+            flags: Arc::new(AtomicU64::new(0)),
+            deadline: None,
+            join_interest: false,
+            result: None,
+            body: None,
         }
+    }
+
+    fn transition(&mut self, next: TaskState) {
+        debug_assert!(
+            self.state.can_transition_to(next),
+            "illegal task transition from {:?} to {next:?}",
+            self.state
+        );
+        self.state = next;
     }
 }
 
-/// Why [`Executor::spawn`] refused a task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Admission {
-    /// Every slot is live; nothing was spawned and nothing was changed.
-    PoolFull,
-}
-
-/// Why [`Executor::cancel`] refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CancelError {
-    /// The id's generation does not match its slot: it was reaped and reused, or
-    /// never existed, or its index lies outside this pool.
-    InvalidId,
-    /// The task already completed or was cancelled.
-    NotLive,
-}
-
-/// The settled outcome of a task, from [`Executor::join`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoinOutcome {
-    /// The task finished with this result.
-    Done(u64),
-    /// The task was cancelled before it finished.
-    Cancelled,
-}
-
-/// What one [`Executor::poll`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PollOutcome {
-    /// Tasks whose body ran.
-    pub ran: u64,
-    /// Ready tasks filtered because a cancel had settled them.
-    pub cancelled: u64,
-    /// Tasks woken out of a wait by the channel.
-    pub woken: u64,
-    /// Sleeping tasks whose deadline came due.
-    pub due: u64,
-    /// Still queued after the batch.
-    pub ready_after: u64,
-}
-
-/// The executor's cheap counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// Tasks ever spawned.
-    pub spawned: u64,
-    /// Tasks that completed.
-    pub completed: u64,
-    /// Tasks cancelled.
-    pub cancelled: u64,
-    /// Slot notification hints drained (coalesced wakes and cancels).
-    pub notifications: u64,
-    /// Reserved stale-entry count (bitmap hints always inspect the current slot).
-    pub stale: u64,
-    /// Polls taken.
-    pub polls: u64,
-}
-
-/// A thread-safe handle to one task, for waking and cancelling it from another
-/// thread or an interrupt context.
+/// The shared wake target behind a [`Waker`].
 ///
-/// The handle is `Send + Sync` and its methods allocate nothing, take no locks
-/// and run no task destructors: they set the slot's flag and publish a bitmap hint.
-/// The executor's owner applies the outcome. A handle for a reaped or reused
-/// slot is stale and its calls are dropped ([`is_stale`](Waker::is_stale)).
-#[derive(Clone)]
-pub struct Waker {
+/// One value is created per [`Executor::waker`] call and holds the occupancy's
+/// flag-word identity. Stale targets fail the generation comparison and drop
+/// their notification without touching any newer occupant of the same slot.
+pub struct WakeState {
     channel: Arc<Channel>,
     flags: Arc<AtomicU64>,
     id: TaskId,
 }
 
-impl Waker {
-    /// The task this handle names.
-    pub fn id(&self) -> TaskId {
-        self.id
-    }
-
-    /// Whether the slot still holds the generation this handle was made for.
-    pub fn is_stale(&self) -> bool {
-        self.generation() != self.id.generation()
-    }
-
-    /// Asks the executor to run the task again, coalescing duplicate wakes. A
-    /// wake for a completed or reaped task is dropped.
-    pub fn wake(&self) {
-        self.notify(WAKE, || {});
-    }
-
-    /// Asks the executor to cancel the task (see
-    /// [`Executor::cancel`](Executor::cancel) for the semantics). Cancelling an
-    /// already settled task is dropped.
-    pub fn cancel(&self) {
-        self.notify(CANCEL, || {});
-    }
-
-    /// The flag word's current generation (0 for a never-spawned slot).
+impl WakeState {
     fn generation(&self) -> u32 {
         ((self.flags.load(Ordering::SeqCst) & GEN_MASK) >> GEN_SHIFT) as u32
     }
 
+    fn is_stale(&self) -> bool {
+        self.generation() != self.id.generation()
+    }
+
+    fn notify(&self, flag: u64) {
+        self.notify_with(flag, || {});
+    }
+
     // The producer count precedes the flag, covering every publication gap.
     // `after_flag` is an empty inlined closure except in deterministic tests.
-    fn notify(&self, flag: u64, after_flag: impl FnOnce()) {
+    fn notify_with(&self, flag: u64, after_flag: impl FnOnce()) {
         self.channel.writers.fetch_add(1, Ordering::SeqCst);
         let mut now = self.flags.load(Ordering::SeqCst);
         loop {
@@ -307,8 +487,123 @@ impl Waker {
     }
 }
 
-/// The executor. Owned by its worker (initially one worker, later pinned per-CPU
-/// workers); only the [`Waker`] handles are thread-safe.
+fn vtable_wake(state: &WakeState) {
+    state.notify(WAKE);
+}
+
+fn vtable_wake_by_ref(state: &WakeState) {
+    state.notify(WAKE);
+}
+
+fn vtable_cancel(state: &WakeState) {
+    state.notify(CANCEL);
+}
+
+fn vtable_is_stale(state: &WakeState) -> bool {
+    state.is_stale()
+}
+
+/// The vtable dispatched by [`Waker`].
+///
+/// The core uses one static vtable; every operation rejects stale generations
+/// and coalesces duplicate wake or cancel flags through the slot flag word.
+pub struct WakerVTable {
+    wake: fn(&WakeState),
+    wake_by_ref: fn(&WakeState),
+    cancel: fn(&WakeState),
+    is_stale: fn(&WakeState) -> bool,
+}
+
+impl WakerVTable {
+    const CORE: Self = Self {
+        wake: vtable_wake,
+        wake_by_ref: vtable_wake_by_ref,
+        cancel: vtable_cancel,
+        is_stale: vtable_is_stale,
+    };
+
+    /// Dispatches a consuming wake through the vtable.
+    pub fn wake(&self, state: &WakeState) {
+        (self.wake)(state);
+    }
+
+    /// Dispatches a by-reference wake through the vtable.
+    pub fn wake_by_ref(&self, state: &WakeState) {
+        (self.wake_by_ref)(state);
+    }
+
+    /// Dispatches a cancel request through the vtable.
+    pub fn cancel(&self, state: &WakeState) {
+        (self.cancel)(state);
+    }
+
+    /// Reports whether `state` no longer names its original occupancy.
+    pub fn is_stale(&self, state: &WakeState) -> bool {
+        (self.is_stale)(state)
+    }
+}
+
+static CORE_WAKER_VTABLE: WakerVTable = WakerVTable::CORE;
+
+/// A thread-safe handle to one task for waking or cancelling it remotely.
+///
+/// Waking and cancelling allocate nothing, take no locks and run no task
+/// destructors: they set the occupancy's atomic flag and publish a preallocated
+/// bitmap hint. Stale or duplicate operations are dropped harmlessly. The
+/// executor owner applies state changes when it next drains the channel.
+#[derive(Clone)]
+pub struct Waker {
+    state: Arc<WakeState>,
+    vtable: &'static WakerVTable,
+}
+
+impl fmt::Debug for Waker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waker")
+            .field("id", &self.id())
+            .field("stale", &self.is_stale())
+            .finish()
+    }
+}
+
+impl Waker {
+    /// Returns the task id this handle names.
+    pub fn id(&self) -> TaskId {
+        self.state.id
+    }
+
+    /// Returns whether the slot no longer holds this handle's generation.
+    pub fn is_stale(&self) -> bool {
+        self.vtable.is_stale(&self.state)
+    }
+
+    /// Returns the vtable this handle dispatches through.
+    pub fn vtable(&self) -> &'static WakerVTable {
+        self.vtable
+    }
+
+    /// Wakes the task once, coalescing duplicates; wakes after settle are dropped.
+    pub fn wake(self) {
+        self.vtable.wake(&self.state);
+    }
+
+    /// Wakes the task once without consuming the handle.
+    pub fn wake_by_ref(&self) {
+        self.vtable.wake_by_ref(&self.state);
+    }
+
+    /// Requests cancellation, coalescing duplicates; cancels after settle drop.
+    pub fn cancel(&self) {
+        self.vtable.cancel(&self.state);
+    }
+}
+
+/// The executor core. Owned by one worker; only [`Waker`] handles are shared.
+///
+/// The executor does not run on its own. The caller spawns tasks, calls
+/// [`poll`](Self::poll) to run bounded batches, and uses
+/// [`prepare_sleep`](Self::prepare_sleep) with a latched [`Notify`]
+/// registration for worker sleep. No kernel binding is installed here.
 pub struct Executor {
     config: Config,
     clock: Arc<dyn Clock>,
@@ -319,39 +614,26 @@ pub struct Executor {
     ready: VecDeque<TaskId>,
     /// Sleeping tasks, earliest deadline first.
     sleepers: BinaryHeap<Reverse<(u64, TaskId)>>,
-    /// The cross-thread notification channel.
+    /// Cross-thread wake and cancel notification channel.
     channel: Arc<Channel>,
     stats: Stats,
 }
 
 impl Executor {
-    /// An executor with `config`, reading time from `clock` (nothing here polls
-    /// the clock; it is only consulted when the worker enters the executor or
-    /// asks whether it may sleep). This polling-only constructor has no worker
-    /// notification; use [`with_notifier`](Self::with_notifier) for blocking workers.
+    /// Creates a polling-only executor with `config` and `clock`.
     ///
-    /// # Panics
-    /// Panics when capacity or budget is zero.
+    /// Use [`with_notifier`](Self::with_notifier) for a blocking worker whose
+    /// scheduler wait registration must be signalled after a late wake.
     pub fn new(clock: Arc<dyn Clock>, config: Config) -> Self {
         Self::with_notifier(clock, config, Arc::new(PollOnly))
     }
 
-    /// Creates a core with the binding's latched worker notification.
+    /// Creates an executor with the binding's latched worker notification.
     ///
-    /// Arm the scheduler wait before [`prepare_sleep`](Self::prepare_sleep).
-    ///
-    /// # Panics
-    /// Panics when capacity or budget is zero.
+    /// The binding arms its scheduler wait before calling
+    /// [`prepare_sleep`](Self::prepare_sleep).
     pub fn with_notifier(clock: Arc<dyn Clock>, config: Config, notifier: Arc<dyn Notify>) -> Self {
-        assert!(
-            config.capacity > 0,
-            "an executor needs at least one task slot"
-        );
-        assert!(
-            config.budget > 0,
-            "an executor needs a poll budget of at least one"
-        );
-        let capacity = usize::from(config.capacity);
+        let capacity = config.capacity();
         let slots = (0..capacity)
             .map(|index| Slot::free(index as u32 + 1))
             .collect();
@@ -368,182 +650,227 @@ impl Executor {
         }
     }
 
-    /// The configuration this executor was built with.
+    /// Returns the configuration this executor was built with.
     pub fn config(&self) -> Config {
         self.config
     }
 
-    /// Spawns `body` as a task, returning its id, or [`Admission::PoolFull`]
-    /// when every slot is live: nothing is spawned, nothing is changed, and no
-    /// queue ever panics.
+    /// Spawns `body` as a task, returning its id or [`AdmissionError::PoolFull`].
+    ///
+    /// A refused spawn changes nothing: no slot, queue entry or counter moves.
+    /// A successful spawn starts in [`TaskState::Ready`] at the tail of the
+    /// ready queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdmissionError::PoolFull`] when every slot is live or retained.
     pub fn spawn(
         &mut self,
-        body: impl FnMut(&mut TaskCtx) -> Step + 'static,
-    ) -> Result<TaskId, Admission> {
-        let index = self.free.pop_front().ok_or(Admission::PoolFull)?;
+        body: impl FnMut(&mut TaskCtx<'_>) -> Step + 'static,
+    ) -> Result<TaskId, AdmissionError> {
+        let Some(index) = self.free.pop_front() else {
+            return Err(AdmissionError::PoolFull);
+        };
         let slot = &mut self.slots[usize::from(index)];
-        debug_assert_eq!(slot.state, State::Free);
+        debug_assert_eq!(slot.state, TaskState::Free);
         let generation = slot.generation;
-        // Clear both flags for the new occupant before the id can escape.
-        // A distinct flag identity prevents even a paused old waker's CAS from
-        // affecting this occupancy. Allocation happens at spawn, never at wake.
-        slot.flags = Arc::new(AtomicU64::new(flags(generation, false, false)));
-        slot.state = State::Ready;
-        slot.join_interest = true;
+        slot.transition(TaskState::Pending);
+        // A fresh flag-word identity keeps a paused stale waker's CAS away from
+        // this occupancy. Allocation happens at spawn, never on a wake path.
+        slot.flags = Arc::new(AtomicU64::new(flag_word(generation, false, false)));
         slot.deadline = None;
+        slot.join_interest = true;
         slot.result = None;
         slot.body = Some(Box::new(body));
+        slot.transition(TaskState::Ready);
         let id = TaskId::new(index, generation);
         self.ready.push_back(id);
         self.stats.spawned += 1;
         Ok(id)
     }
 
-    /// A [`Waker`] for `id`, or `None` when the id is stale or settled.
+    /// Returns a [`Waker`] for `id`, or `None` when the id is stale or settled.
     pub fn waker(&self, id: TaskId) -> Option<Waker> {
         let slot = self.slots.get(id.index())?;
-        if slot.generation != id.generation()
-            || !matches!(
-                slot.state,
-                State::Ready | State::Running | State::Waiting | State::Sleeping
-            )
-        {
+        if slot.generation != id.generation() || !slot.state.is_live() {
             return None;
         }
         Some(Waker {
-            channel: Arc::clone(&self.channel),
-            flags: Arc::clone(&slot.flags),
-            id,
+            state: Arc::new(WakeState {
+                channel: Arc::clone(&self.channel),
+                flags: Arc::clone(&slot.flags),
+                id,
+            }),
+            vtable: &CORE_WAKER_VTABLE,
         })
     }
 
-    /// Runs up to `config.budget` ready tasks: first the due sleepers and the
-    /// channel, then the batch, draining the channel between tasks. A single
-    /// task's poll is never interrupted; a task that never returns keeps the
-    /// worker.
+    /// Returns the current state for `id`, or `None` for a stale or out-of-pool id.
+    pub fn state(&self, id: TaskId) -> Option<TaskState> {
+        let slot = self.slots.get(id.index())?;
+        if slot.generation != id.generation()
+            || matches!(slot.state, TaskState::Free | TaskState::Retired)
+        {
+            return None;
+        }
+        Some(slot.state)
+    }
+
+    /// Runs up to `config.budget` ready task bodies.
+    ///
+    /// Due sleepers and the wake channel are drained before the batch and
+    /// between tasks. A batch budget never interrupts a single poll body: a
+    /// task that never returns keeps the worker. Yielded and woken tasks
+    /// requeue at the tail, so ordering is deterministic FIFO.
     pub fn poll(&mut self) -> PollOutcome {
-        let mut outcome = PollOutcome {
-            ran: 0,
-            cancelled: 0,
-            woken: 0,
-            due: 0,
-            ready_after: 0,
-        };
+        let mut outcome = PollOutcome::default();
         self.stats.polls += 1;
         let now = self.clock.now();
         self.wake_due(now, &mut outcome);
         self.drain(&mut outcome);
-        for _ in 0..self.config.budget {
+        let mut budget = self.config.budget();
+        while budget > 0 {
             let Some(id) = self.ready.pop_front() else {
                 break;
             };
             self.drain(&mut outcome);
-            let slot = &mut self.slots[id.index()];
+            let Some(slot) = self.slots.get_mut(id.index()) else {
+                continue;
+            };
             if slot.generation != id.generation() {
-                continue; // A stale queue entry; impossible, but never act on it.
-            }
-            if slot.state == State::Cancelled {
-                outcome.cancelled += 1;
                 continue;
             }
+            if slot.state == TaskState::Cancelled {
+                // A cancel applied by the drain above already counted this task.
+                continue;
+            }
+            if slot.state != TaskState::Ready {
+                continue;
+            }
+            let Some(mut body) = slot.body.take() else {
+                continue;
+            };
             slot.flags.fetch_and(!WAKE, Ordering::SeqCst);
-            let mut body = slot.body.take().expect("a ready task has a body");
-            slot.state = State::Running;
+            slot.transition(TaskState::Running);
             let step = {
-                let mut ctx = TaskCtx { wake: &slot.flags };
+                let mut ctx = TaskCtx { flags: &slot.flags };
                 body(&mut ctx)
             };
+            let slot = &mut self.slots[id.index()];
             match step {
                 Step::Done { result } => {
-                    // The body is dropped here, exactly once; the slot and the
-                    // result stay for a join (or the release of join interest).
                     drop(body);
-                    let slot = &mut self.slots[id.index()];
-                    slot.state = State::Completed;
+                    slot.transition(TaskState::Completed);
                     slot.result = Some(result);
+                    slot.deadline = None;
                     slot.flags.store(0, Ordering::SeqCst);
                     self.stats.completed += 1;
-                    if !slot.join_interest {
+                    let detached = !slot.join_interest;
+                    if detached {
                         self.reap(id);
                     }
+                    outcome.ran += 1;
+                    budget -= 1;
+                }
+                Step::Cancelled => {
+                    drop(body);
+                    slot.transition(TaskState::Cancelled);
+                    slot.deadline = None;
+                    slot.flags.store(0, Ordering::SeqCst);
+                    self.stats.cancelled += 1;
+                    let detached = !slot.join_interest;
+                    if detached {
+                        self.reap(id);
+                    }
+                    outcome.ran += 1;
+                    outcome.cancelled += 1;
+                    budget -= 1;
                 }
                 Step::Wait | Step::WaitDeadline { .. } | Step::Yield => {
-                    let slot = &mut self.slots[id.index()];
-                    let woken_early = slot.flags.load(Ordering::Acquire) & WAKE != 0;
-                    let settled = match step {
-                        Step::Wait => {
-                            if woken_early {
-                                // The sleep handshake: a wake from during the poll
-                                // (or the task's own `ctx.wake`) means "run again",
-                                // not "sleep now".
-                                State::Ready
-                            } else {
-                                State::Waiting
+                    let flags = slot.flags.load(Ordering::SeqCst);
+                    let woken_early = flags & WAKE != 0;
+                    let cancel_requested = flags & CANCEL != 0;
+                    if cancel_requested {
+                        drop(body);
+                        slot.transition(TaskState::Cancelled);
+                        slot.deadline = None;
+                        slot.flags.store(0, Ordering::SeqCst);
+                        self.stats.cancelled += 1;
+                        let detached = !slot.join_interest;
+                        if detached {
+                            self.reap(id);
+                        }
+                        outcome.cancelled += 1;
+                    } else {
+                        match step {
+                            Step::Wait => {
+                                if woken_early {
+                                    slot.transition(TaskState::Ready);
+                                    slot.body = Some(body);
+                                    self.ready.push_back(id);
+                                } else {
+                                    slot.transition(TaskState::Waiting);
+                                    slot.body = Some(body);
+                                }
                             }
-                        }
-                        Step::WaitDeadline { deadline } => {
-                            if woken_early || deadline <= now {
-                                // A wake beats the sleep; a deadline already past
-                                // is never discarded or delayed.
-                                State::Ready
-                            } else {
-                                slot.deadline = Some(deadline);
-                                self.sleepers.push(Reverse((deadline, id)));
-                                State::Sleeping
+                            Step::WaitDeadline { deadline } => {
+                                if woken_early || deadline <= now {
+                                    // A wake beats the sleep; an already-due
+                                    // deadline is never discarded.
+                                    slot.transition(TaskState::Ready);
+                                    slot.body = Some(body);
+                                    self.ready.push_back(id);
+                                } else {
+                                    slot.transition(TaskState::Sleeping);
+                                    slot.deadline = Some(deadline);
+                                    slot.body = Some(body);
+                                    self.sleepers.push(Reverse((deadline, id)));
+                                }
                             }
+                            Step::Yield => {
+                                slot.transition(TaskState::Ready);
+                                slot.body = Some(body);
+                                self.ready.push_back(id);
+                            }
+                            _ => {}
                         }
-                        Step::Yield => State::Ready,
-                        Step::Done { .. } => unreachable!(),
-                    };
-                    slot.state = settled;
-                    match settled {
-                        State::Cancelled => {
-                            drop(body);
-                            self.stats.cancelled += 1;
-                        }
-                        State::Ready => {
-                            slot.body = Some(body);
-                            self.ready.push_back(id);
-                        }
-                        State::Waiting | State::Sleeping => {
-                            slot.body = Some(body);
-                        }
-                        _ => unreachable!(),
                     }
+                    outcome.ran += 1;
+                    budget -= 1;
                 }
             }
-            // The step-boundary drain: a wake or cancel that landed while the
-            // body ran settles now, at the task's step boundary: a wake turns
-            // the just-returned `Wait` into a re-enqueue, a cancel settles it.
+            // The step-boundary drain settles a wake or cancel that landed
+            // while the body ran, before the next task.
             self.drain(&mut outcome);
-            outcome.ran += 1;
         }
         outcome.ready_after = self.ready.len() as u64;
         outcome
     }
 
-    /// Moves the sleepers whose deadline is due or past into the ready queue.
+    /// Moves sleepers whose deadline is due or past into the ready queue.
     fn wake_due(&mut self, now: u64, outcome: &mut PollOutcome) {
         while let Some(&Reverse((deadline, id))) = self.sleepers.peek() {
             if deadline > now {
                 break;
             }
             self.sleepers.pop();
-            let slot = &mut self.slots[id.index()];
+            let Some(slot) = self.slots.get_mut(id.index()) else {
+                continue;
+            };
             if slot.generation != id.generation() {
                 continue;
             }
-            if slot.state != State::Sleeping || slot.deadline != Some(deadline) {
-                continue; // Woken, cancelled or re-slept since; its own entry rules.
+            if slot.state != TaskState::Sleeping || slot.deadline != Some(deadline) {
+                continue;
             }
             slot.deadline = None;
-            slot.state = State::Ready;
+            slot.transition(TaskState::Ready);
             self.ready.push_back(id);
             outcome.due += 1;
         }
     }
 
-    /// Consumes bitmap hints, with a flag scan for paused producers.
+    /// Consumes bitmap hints, with a flag scan while producers are in flight.
     fn drain(&mut self, outcome: &mut PollOutcome) {
         if self.channel.hints.load(Ordering::SeqCst) != 0 {
             // Snapshot each word once: repeated low-index wakes cannot starve
@@ -551,10 +878,10 @@ impl Executor {
             for word in 0..self.channel.pending.len() {
                 let mut bits = self.channel.take(word);
                 while bits != 0 {
-                    let bit = bits.trailing_zeros();
+                    let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     self.stats.notifications += 1;
-                    self.apply(word * 64 + bit as usize, outcome);
+                    self.apply(word * 64 + bit, outcome);
                 }
             }
         }
@@ -565,136 +892,210 @@ impl Executor {
         }
     }
 
+    /// Applies the recorded wake or cancel flags of one slot.
     fn apply(&mut self, index: usize, outcome: &mut PollOutcome) {
-        let slot = &mut self.slots[index];
-        let word = slot.flags.fetch_and(GEN_MASK, Ordering::SeqCst);
-        if word & GEN_MASK == 0 {
+        if index >= self.slots.len() {
             return;
         }
-        let id = TaskId::new(index as u16, slot.generation);
+        let (word, id, state, sleeping) = {
+            let slot = &mut self.slots[index];
+            let word = slot.flags.fetch_and(GEN_MASK, Ordering::SeqCst);
+            let generation = ((word & GEN_MASK) >> GEN_SHIFT) as u32;
+            if generation == 0 || generation != slot.generation {
+                return;
+            }
+            (
+                word,
+                TaskId::new(index as u16, slot.generation),
+                slot.state,
+                slot.deadline,
+            )
+        };
         if word & CANCEL != 0 {
-            self.settle_cancel(id);
-        } else if word & WAKE != 0 && matches!(slot.state, State::Waiting | State::Sleeping) {
-            let sleeping = slot.deadline.take().is_some();
-            slot.state = State::Ready;
-            if sleeping {
-                self.sleepers.retain(|Reverse((_, task))| *task != id);
+            if matches!(
+                state,
+                TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping
+            ) && self.settle_cancel(id)
+            {
+                outcome.cancelled += 1;
+            }
+        } else if word & WAKE != 0 && matches!(state, TaskState::Waiting | TaskState::Sleeping) {
+            {
+                let slot = &mut self.slots[index];
+                slot.deadline = None;
+                slot.transition(TaskState::Ready);
             }
             self.ready.push_back(id);
+            if sleeping.is_some() {
+                self.sleepers.retain(|Reverse((_, task))| *task != id);
+            }
             outcome.woken += 1;
         }
     }
 
-    fn settle_cancel(&mut self, id: TaskId) {
-        let slot = &mut self.slots[id.index()];
-        if !matches!(slot.state, State::Ready | State::Waiting | State::Sleeping) {
-            return;
-        }
-        let sleeping = slot.deadline.take().is_some();
-        slot.state = State::Cancelled;
-        slot.flags.store(0, Ordering::SeqCst);
-        slot.body.take();
-        let detached = !slot.join_interest;
+    /// Settles a non-running live task as cancelled; returns whether it settled.
+    fn settle_cancel(&mut self, id: TaskId) -> bool {
+        let (sleeping, was_ready, detached) = {
+            let Some(slot) = self.slots.get_mut(id.index()) else {
+                return false;
+            };
+            if slot.generation != id.generation() {
+                return false;
+            }
+            if !matches!(
+                slot.state,
+                TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping
+            ) {
+                return false;
+            }
+            let was_ready = slot.state == TaskState::Ready;
+            let sleeping = slot.deadline.take().is_some();
+            let detached = !slot.join_interest;
+            slot.transition(TaskState::Cancelled);
+            slot.body.take();
+            slot.flags.store(0, Ordering::SeqCst);
+            (sleeping, was_ready, detached)
+        };
         self.stats.cancelled += 1;
+        if was_ready {
+            self.ready.retain(|task| *task != id);
+        }
         if sleeping {
             self.sleepers.retain(|Reverse((_, task))| *task != id);
         }
         if detached {
             self.reap(id);
         }
+        true
     }
 
-    /// Cancels a live task at its next step boundary.
+    /// Cancels a live task.
+    ///
+    /// Pending, ready, waiting and sleeping tasks settle as cancelled
+    /// immediately, with their ready entry or deadline removed. A running task
+    /// has its cancel flag set and observes it through
+    /// [`TaskCtx::cancel_requested`]; cancellation then settles at the next step
+    /// boundary unless the task returns [`Step::Done`] first.
     ///
     /// # Errors
-    /// Returns [`CancelError::InvalidId`] for stale or out-of-pool ids and
-    /// [`CancelError::NotLive`] when the task has already settled.
+    ///
+    /// Returns [`CancelError::InvalidId`] for a stale or out-of-pool id and
+    /// [`CancelError::NotLive`] when the task already settled.
     pub fn cancel(&mut self, id: TaskId) -> Result<(), CancelError> {
-        let slot = self.slots.get(id.index()).ok_or(CancelError::InvalidId)?;
-        if slot.generation != id.generation() || slot.state == State::Free {
+        let Some(slot) = self.slots.get(id.index()) else {
+            return Err(CancelError::InvalidId);
+        };
+        if slot.generation != id.generation()
+            || matches!(slot.state, TaskState::Free | TaskState::Retired)
+        {
             return Err(CancelError::InvalidId);
         }
-        if !matches!(slot.state, State::Ready | State::Waiting | State::Sleeping) {
-            return Err(CancelError::NotLive);
+        match slot.state {
+            TaskState::Pending | TaskState::Ready | TaskState::Waiting | TaskState::Sleeping => {
+                self.settle_cancel(id);
+                Ok(())
+            }
+            TaskState::Running => {
+                self.slots[id.index()]
+                    .flags
+                    .fetch_or(CANCEL, Ordering::SeqCst);
+                Ok(())
+            }
+            TaskState::Completed | TaskState::Cancelled => Err(CancelError::NotLive),
+            TaskState::Free | TaskState::Retired => Err(CancelError::InvalidId),
         }
-        self.settle_cancel(id);
-        Ok(())
     }
 
-    /// Returns a completed or cancelled task's outcome and frees its slot, or
-    /// `None` while it still runs (or is queued, waiting or sleeping). The task
-    /// body is always dropped at completion, whether or not it is joined.
+    /// Reaps `id` and returns its settled outcome, or `None` while it is live.
+    ///
+    /// A completed result is taken exactly once; the slot is released on the
+    /// same call, bumping generation and letting later ids fail as stale.
     pub fn join(&mut self, id: TaskId) -> Option<JoinOutcome> {
         let outcome = {
             let slot = self.slots.get_mut(id.index())?;
             if slot.generation != id.generation() {
-                None
-            } else {
-                match slot.state {
-                    State::Completed => Some(JoinOutcome::Done(
-                        slot.result.take().expect("a completed task has a result"),
-                    )),
-                    State::Cancelled => Some(JoinOutcome::Cancelled),
-                    _ => None,
-                }
+                return None;
+            }
+            match slot.state {
+                TaskState::Completed => JoinOutcome::Done(
+                    slot.result
+                        .take()
+                        .expect("a completed task keeps its result until join"),
+                ),
+                TaskState::Cancelled => JoinOutcome::Cancelled,
+                _ => return None,
             }
         };
-        if outcome.is_some() {
-            self.reap(id);
-        }
-        outcome
+        self.reap(id);
+        Some(outcome)
     }
 
-    /// Releases the join interest in `id`: the slot is freed as soon as the task
-    /// settles, instead of waiting for a `join`. Stale ids are ignored.
+    /// Releases join interest in `id`; a stale id is ignored.
+    ///
+    /// This does not cancel the task or its external I/O. If the task is
+    /// already settled, its slot is released immediately. If it is still live,
+    /// cleanup is deferred until it completes or is cancelled, then its storage
+    /// is released without a join.
     pub fn drop_interest(&mut self, id: TaskId) {
-        let Some(slot) = self.slots.get_mut(id.index()) else {
-            return;
+        let settled = {
+            let Some(slot) = self.slots.get_mut(id.index()) else {
+                return;
+            };
+            if slot.generation != id.generation()
+                || matches!(slot.state, TaskState::Free | TaskState::Retired)
+            {
+                return;
+            }
+            slot.join_interest = false;
+            matches!(slot.state, TaskState::Completed | TaskState::Cancelled)
         };
-        if slot.generation != id.generation() {
-            return;
-        }
-        slot.join_interest = false;
-        if matches!(slot.state, State::Completed | State::Cancelled) {
+        if settled {
             self.reap(id);
         }
     }
 
-    /// Removes all storage owned by a settled task; exhausted ids never wrap.
+    /// Releases a settled task's storage; an exhausted generation retires.
     fn reap(&mut self, id: TaskId) {
         let slot = &mut self.slots[id.index()];
-        if slot.state == State::Cancelled {
+        debug_assert!(matches!(
+            slot.state,
+            TaskState::Completed | TaskState::Cancelled
+        ));
+        if slot.state == TaskState::Cancelled {
             self.ready.retain(|task| *task != id);
         }
-        debug_assert!(matches!(slot.state, State::Completed | State::Cancelled));
-        slot.state = State::Free;
         slot.deadline = None;
         slot.join_interest = false;
         slot.result = None;
         slot.body = None;
         slot.flags.store(0, Ordering::SeqCst);
-        if slot.generation != MAX_GENERATION {
+        if slot.generation == MAX_GENERATION {
+            slot.transition(TaskState::Retired);
+        } else {
             slot.generation += 1;
+            slot.transition(TaskState::Free);
             self.free.push_back(id.index() as u16);
         }
+        self.stats.reaped += 1;
     }
 
-    /// The earliest deadline a sleeping task waits for, for the kernel's shared
-    /// rearm protocol; `None` when no task waits on time. The executor never
-    /// reads the clock on its own, so nothing here polls time.
+    /// Returns the earliest sleeping deadline, or `None` when no task sleeps.
+    ///
+    /// The caller passes this value to the shared timer service; the executor
+    /// never programs a timer or polls the clock by itself.
     pub fn next_deadline(&self) -> Option<u64> {
         self.sleepers.peek().map(|Reverse((deadline, _))| *deadline)
     }
 
-    /// Whether the worker has work: a ready task, a notification pending in the
-    /// channel, or a sleeping task that might already be due. When this is false
-    /// and [`next_deadline`](Executor::next_deadline) is `None`, the worker may
-    /// use [`prepare_sleep`](Self::prepare_sleep) after arming its binding wait.
+    /// Returns whether the worker has work it must not sleep past.
+    ///
+    /// True when a task is ready, a notification is pending or a producer is in
+    /// flight, or a sleeping deadline is already due.
     pub fn schedulable(&self) -> bool {
         if !self.ready.is_empty() {
             return true;
         }
-        if self.channel.pending() {
+        if self.channel.has_pending() {
             return true;
         }
         match self.next_deadline() {
@@ -705,12 +1106,12 @@ impl Executor {
 
     /// Arms the core's wake latch and rechecks pending work before blocking.
     ///
-    /// The scheduler binding must first arm its latched notification wait and
-    /// timer for [`next_deadline`](Self::next_deadline). If this returns false,
-    /// disarm that wait and poll again. If true, block using that registration:
-    /// a concurrent producer signals it even between this check and blocking.
-    /// [`new`](Self::new) has no notifier and supports polling only; a sleeping
-    /// worker must be constructed with [`with_notifier`](Self::with_notifier).
+    /// The binding must first arm its latched notification wait and timer for
+    /// [`next_deadline`](Self::next_deadline). If this returns `false`, disarm
+    /// that wait and poll again. If it returns `true`, block on the armed
+    /// registration: a concurrent producer signals it even between this check
+    /// and blocking. [`new`](Self::new) is polling-only; a blocking worker must
+    /// use [`with_notifier`](Self::with_notifier).
     pub fn prepare_sleep(&self) -> bool {
         self.channel.armed.store(true, Ordering::SeqCst);
         if self.schedulable() {
@@ -720,7 +1121,7 @@ impl Executor {
         self.channel.armed.load(Ordering::SeqCst)
     }
 
-    /// The counters since construction.
+    /// Returns the executor's counters.
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -728,9 +1129,8 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        // Every live task body is dropped exactly once, here; a worker teardown
-        // drops whatever ran on it. The kernel's cancellation protocol must have
-        // settled external request ownership before the executor goes.
+        // Every live task body is dropped exactly once here. Held wakers see a
+        // zeroed generation and become stale, so they cannot touch a dead pool.
         for slot in &mut self.slots {
             slot.flags.store(0, Ordering::SeqCst);
             slot.body.take();
@@ -739,23 +1139,1215 @@ impl Drop for Executor {
 }
 
 #[cfg(test)]
-mod regressions {
+mod tests {
     extern crate std;
+
     use super::*;
     use crate::FakeClock;
-    use std::sync::mpsc;
+    use alloc::format;
+    use alloc::rc::Rc;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropGuard(Rc<Cell<u64>>);
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingNotify {
+        count: AtomicUsize,
+    }
+
+    impl Notify for CountingNotify {
+        fn notify(&self) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn executor(capacity: u16, budget: u16) -> Executor {
+        Executor::new(
+            Arc::new(FakeClock::new()),
+            Config::new(capacity, budget).expect("valid test config"),
+        )
+    }
+
+    fn executor_with(capacity: u16, budget: u16, clock: &Arc<FakeClock>) -> Executor {
+        Executor::new(
+            Arc::clone(clock) as Arc<dyn Clock>,
+            Config::new(capacity, budget).expect("valid test config"),
+        )
+    }
+
+    fn record_body(
+        order: Rc<RefCell<Vec<u64>>>,
+        value: u64,
+    ) -> impl FnMut(&mut TaskCtx<'_>) -> Step {
+        move |_| {
+            order.borrow_mut().push(value);
+            Step::Done { result: value }
+        }
+    }
+
+    fn deadline_body(
+        order: Rc<RefCell<Vec<u64>>>,
+        value: u64,
+        deadline: u64,
+    ) -> impl FnMut(&mut TaskCtx<'_>) -> Step {
+        let mut first = true;
+        move |_| {
+            order.borrow_mut().push(value);
+            if first {
+                first = false;
+                Step::WaitDeadline { deadline }
+            } else {
+                Step::Done { result: value }
+            }
+        }
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn task_state_machine_accepts_only_legal_transitions() {
+        let all = [
+            TaskState::Free,
+            TaskState::Pending,
+            TaskState::Ready,
+            TaskState::Running,
+            TaskState::Waiting,
+            TaskState::Sleeping,
+            TaskState::Completed,
+            TaskState::Cancelled,
+            TaskState::Retired,
+        ];
+        let legal = [
+            (TaskState::Free, TaskState::Pending),
+            (TaskState::Pending, TaskState::Ready),
+            (TaskState::Pending, TaskState::Cancelled),
+            (TaskState::Ready, TaskState::Running),
+            (TaskState::Ready, TaskState::Cancelled),
+            (TaskState::Running, TaskState::Ready),
+            (TaskState::Running, TaskState::Waiting),
+            (TaskState::Running, TaskState::Sleeping),
+            (TaskState::Running, TaskState::Completed),
+            (TaskState::Running, TaskState::Cancelled),
+            (TaskState::Waiting, TaskState::Ready),
+            (TaskState::Waiting, TaskState::Cancelled),
+            (TaskState::Sleeping, TaskState::Ready),
+            (TaskState::Sleeping, TaskState::Cancelled),
+            (TaskState::Completed, TaskState::Free),
+            (TaskState::Completed, TaskState::Retired),
+            (TaskState::Cancelled, TaskState::Free),
+            (TaskState::Cancelled, TaskState::Retired),
+        ];
+        for from in all {
+            for to in all {
+                let expected = legal.contains(&(from, to));
+                assert_eq!(from.can_transition_to(to), expected, "{from:?} -> {to:?}");
+                assert_eq!(
+                    from.transition(to),
+                    if expected {
+                        Ok(to)
+                    } else {
+                        Err(TransitionError::Illegal { from, to })
+                    }
+                );
+            }
+        }
+        for state in [
+            TaskState::Pending,
+            TaskState::Ready,
+            TaskState::Running,
+            TaskState::Waiting,
+            TaskState::Sleeping,
+        ] {
+            assert!(state.is_live());
+        }
+        for state in [
+            TaskState::Free,
+            TaskState::Completed,
+            TaskState::Cancelled,
+            TaskState::Retired,
+        ] {
+            assert!(!state.is_live());
+        }
+        assert!(TaskState::Completed.is_terminal());
+        assert!(TaskState::Cancelled.is_terminal());
+        assert!(!TaskState::Running.is_terminal());
+    }
+
+    #[test]
+    fn configuration_and_errors_are_typed() {
+        assert_eq!(Config::new(0, 1), Err(ConfigError::ZeroCapacity));
+        assert_eq!(Config::new(1, 0), Err(ConfigError::ZeroBudget));
+        let config = Config::new(3, 4).expect("valid config");
+        assert_eq!(config.capacity(), 3);
+        assert_eq!(config.budget(), 4);
+        assert_eq!(Config::default().capacity(), 1024);
+        assert_eq!(Config::default().budget(), 64);
+        assert_eq!(
+            AdmissionError::PoolFull.to_string(),
+            "executor task pool is full"
+        );
+        assert_eq!(
+            CancelError::InvalidId.to_string(),
+            "task id is stale or out of pool"
+        );
+        assert_eq!(CancelError::NotLive.to_string(), "task is not live");
+    }
+
+    #[test]
+    fn task_id_displays_and_reports_its_parts() {
+        let id = TaskId::new(7, 3);
+        assert_eq!(id.index(), 7);
+        assert_eq!(id.generation(), 3);
+        assert_eq!(id.to_string(), "task 7@3");
+    }
+
+    #[test]
+    fn spawn_is_fifo_bounded_and_deterministic() {
+        let mut exec = executor(2, 1);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let a = exec
+            .spawn(record_body(Rc::clone(&order), 1))
+            .expect("first task admitted");
+        let b = exec
+            .spawn(record_body(Rc::clone(&order), 2))
+            .expect("second task admitted");
+        assert_eq!(
+            exec.spawn(record_body(Rc::clone(&order), 3)),
+            Err(AdmissionError::PoolFull)
+        );
+        assert_eq!(exec.stats().spawned, 2, "a full pool changes nothing");
+        assert_eq!(exec.state(a), Some(TaskState::Ready));
+        assert_eq!(exec.state(b), Some(TaskState::Ready));
+
+        let first = exec.poll();
+        assert_eq!(first.ran, 1);
+        assert_eq!(first.ready_after, 1);
+        assert_eq!(order.borrow().as_slice(), &[1]);
+        let second = exec.poll();
+        assert_eq!(second.ran, 1);
+        assert_eq!(second.ready_after, 0);
+        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
+        assert_eq!(exec.join(b), Some(JoinOutcome::Done(2)));
+        assert_eq!(exec.stats().completed, 2);
+    }
+
+    #[test]
+    fn completion_keeps_result_until_join_and_drops_body_once() {
+        let drops = Rc::new(Cell::new(0));
+        let mut exec = executor(1, 4);
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn(move |_| {
+                let _ = &guard;
+                Step::Done { result: 9 }
+            })
+            .expect("spawn");
+        assert_eq!(exec.join(id), None, "nothing settled yet");
+        exec.poll();
+        assert_eq!(drops.get(), 1, "the body is dropped at completion");
+        assert_eq!(exec.state(id), Some(TaskState::Completed));
+        assert_eq!(
+            exec.spawn(|_| Step::Wait),
+            Err(AdmissionError::PoolFull),
+            "the result retains the slot until join"
+        );
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(9)));
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), None);
+        assert_eq!(exec.join(id), None, "the slot was released");
+        assert!(exec.spawn(|_| Step::Wait).is_ok());
+    }
+
+    #[test]
+    fn late_wake_after_completion_is_dropped() {
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Done { result: 11 }).expect("spawn");
+        let waker = exec.waker(id).expect("live waker");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Completed));
+        assert!(waker.is_stale(), "settled occupancies invalidate flags");
+        waker.wake_by_ref();
+        waker.cancel();
+        assert_eq!(exec.poll().ran, 0);
+        assert_eq!(exec.state(id), Some(TaskState::Completed));
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(11)));
+    }
+
+    #[test]
+    fn out_of_pool_and_wrong_generation_ids_are_rejected_without_panics() {
+        let mut exec = executor(2, 4);
+        let live = exec.spawn(|_| Step::Wait).expect("spawn");
+        for id in [
+            TaskId::new(2, 1),
+            TaskId::new(u16::MAX, 1),
+            TaskId::new(0, 99),
+            TaskId::new(0, 0),
+        ] {
+            assert_eq!(exec.state(id), None);
+            assert!(exec.waker(id).is_none());
+            assert_eq!(exec.cancel(id), Err(CancelError::InvalidId));
+            assert_eq!(exec.join(id), None);
+            exec.drop_interest(id);
+        }
+        assert_eq!(exec.state(live), Some(TaskState::Ready));
+    }
+
+    #[test]
+    fn stale_waker_cannot_touch_a_reused_slot() {
+        let mut exec = executor(1, 4);
+        let first = exec.spawn(|_| Step::Wait).expect("spawn");
+        let old_waker = exec.waker(first).expect("waker");
+        let old_flags = Arc::clone(&old_waker.state.flags);
+        exec.cancel(first).expect("cancel");
+        assert_eq!(exec.join(first), Some(JoinOutcome::Cancelled));
+        assert!(old_waker.is_stale());
+
+        let second = exec.spawn(|_| Step::Wait).expect("reused slot");
+        assert_eq!(second.index(), first.index());
+        assert_ne!(second.generation(), first.generation());
+        assert!(!Arc::ptr_eq(&old_flags, &exec.slots[0].flags));
+        exec.poll();
+        assert_eq!(exec.state(second), Some(TaskState::Waiting));
+
+        old_waker.wake_by_ref();
+        old_waker.cancel();
+        assert_eq!(
+            exec.poll().ran,
+            0,
+            "old handles act on the old occupancy only"
+        );
+        assert_eq!(exec.state(second), Some(TaskState::Waiting));
+
+        let new_waker = exec.waker(second).expect("new waker");
+        new_waker.wake();
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(exec.state(second), Some(TaskState::Waiting));
+        exec.cancel(second).expect("cancel second");
+        assert_eq!(exec.join(second), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn waker_vtable_coalesces_duplicates_and_rejects_stale_handles() {
+        assert_send_sync::<Waker>();
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    runs.set(runs.get() + 1);
+                    Step::Wait
+                }
+            })
+            .expect("spawn");
+        exec.poll();
+        assert_eq!(runs.get(), 1);
+
+        let waker = exec.waker(id).expect("waker");
+        assert_eq!(waker.id(), id);
+        assert!(format!("{waker:?}").contains("Waker"));
+        let vtable = waker.vtable();
+        for _ in 0..100 {
+            waker.wake_by_ref();
+        }
+        waker.clone().wake();
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1, "duplicate wakes coalesce into one run");
+        assert_eq!(outcome.woken, 1);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        assert_eq!(exec.poll().ran, 0, "no wake remains after the run");
+
+        exec.cancel(id).expect("cancel");
+        assert!(waker.is_stale());
+        assert!(vtable.is_stale(&waker.state));
+        vtable.wake_by_ref(&waker.state);
+        waker.wake();
+        assert_eq!(exec.poll().ran, 0);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn budget_bounds_a_batch_and_yield_requeues_at_the_tail() {
+        let mut exec = executor(4, 2);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let mut ids = Vec::new();
+        for value in 1..=4 {
+            let order = Rc::clone(&order);
+            let mut first = true;
+            ids.push(
+                exec.spawn(move |_| {
+                    order.borrow_mut().push(value);
+                    if first {
+                        first = false;
+                        Step::Yield
+                    } else {
+                        Step::Done { result: value }
+                    }
+                })
+                .expect("spawn"),
+            );
+        }
+        let first = exec.poll();
+        assert_eq!(first.ran, 2);
+        assert_eq!(
+            first.ready_after, 4,
+            "yielded tasks requeue behind the rest"
+        );
+        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        let second = exec.poll();
+        assert_eq!(second.ran, 2);
+        assert_eq!(second.ready_after, 4);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3, 4]);
+        let third = exec.poll();
+        assert_eq!(third.ran, 2);
+        assert_eq!(third.ready_after, 2);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3, 4, 1, 2]);
+        let fourth = exec.poll();
+        assert_eq!(fourth.ran, 2);
+        assert_eq!(fourth.ready_after, 0);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 3, 4, 1, 2, 3, 4]);
+        for (index, id) in ids.into_iter().enumerate() {
+            assert_eq!(exec.join(id), Some(JoinOutcome::Done(index as u64 + 1)));
+        }
+    }
+
+    #[test]
+    fn wake_while_ready_coalesces_with_the_queued_run() {
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    runs.set(runs.get() + 1);
+                    Step::Done { result: runs.get() }
+                }
+            })
+            .expect("spawn");
+        let waker = exec.waker(id).expect("waker");
+        waker.wake_by_ref();
+        waker.wake_by_ref();
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(outcome.ready_after, 0);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(1)));
+    }
+
+    #[test]
+    fn wake_during_poll_before_wait_requeues_instead_of_sleeping() {
+        let mut exec = executor(1, 1);
+        let runs = Rc::new(Cell::new(0));
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                let slot = Rc::clone(&slot);
+                move |_| {
+                    let n = runs.get() + 1;
+                    runs.set(n);
+                    if n == 1 {
+                        let waker = slot.borrow().clone().expect("waker installed");
+                        waker.wake();
+                        Step::Wait
+                    } else {
+                        Step::Done { result: n }
+                    }
+                }
+            })
+            .expect("spawn");
+        *slot.borrow_mut() = Some(exec.waker(id).expect("waker"));
+        let first = exec.poll();
+        assert_eq!(first.ran, 1);
+        assert_eq!(first.woken, 0, "not a sleep-to-wake transition");
+        assert_eq!(
+            exec.state(id),
+            Some(TaskState::Ready),
+            "early wake requeues instead of sleeping"
+        );
+        assert_eq!(first.ready_after, 1);
+        let second = exec.poll();
+        assert_eq!(second.ran, 1);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(2)));
+    }
+
+    #[test]
+    fn self_wake_storm_is_bounded_and_a_single_wake_is_not_permanent() {
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |ctx| {
+                    runs.set(runs.get() + 1);
+                    ctx.wake();
+                    Step::Wait
+                }
+            })
+            .expect("spawn");
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 4, "exactly the budget ran in one batch");
+        assert_eq!(runs.get(), 4);
+        assert_eq!(outcome.ready_after, 1);
+        assert!(exec.schedulable());
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+
+        let runs = Rc::new(Cell::new(0));
+        let mut exec = executor(1, 4);
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |ctx| {
+                    let n = runs.get() + 1;
+                    runs.set(n);
+                    if n == 1 {
+                        ctx.wake();
+                    }
+                    Step::Wait
+                }
+            })
+            .expect("spawn");
+        assert_eq!(exec.poll().ran, 2);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        assert_eq!(exec.poll().ran, 0);
+    }
+
+    #[test]
+    fn deadlines_order_earliest_first_and_wake_removes_the_entry() {
+        let clock = Arc::new(FakeClock::new());
+        let mut exec = executor_with(3, 4, &clock);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let a = exec
+            .spawn(deadline_body(Rc::clone(&order), 1, 200))
+            .expect("spawn a");
+        let b = exec
+            .spawn(deadline_body(Rc::clone(&order), 2, 100))
+            .expect("spawn b");
+        let first = exec.poll();
+        assert_eq!(first.ran, 2);
+        assert_eq!(first.due, 0);
+        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        assert_eq!(exec.state(a), Some(TaskState::Sleeping));
+        assert_eq!(exec.state(b), Some(TaskState::Sleeping));
+        assert_eq!(exec.next_deadline(), Some(100));
+
+        clock.advance(99);
+        let quiet = exec.poll();
+        assert_eq!(quiet.ran, 0);
+        assert_eq!(quiet.due, 0);
+        assert_eq!(exec.next_deadline(), Some(100));
+
+        clock.advance(1);
+        let due = exec.poll();
+        assert_eq!(due.due, 1);
+        assert_eq!(due.ran, 1);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 2]);
+        assert_eq!(exec.state(b), Some(TaskState::Completed));
+        assert_eq!(exec.state(a), Some(TaskState::Sleeping));
+        assert_eq!(exec.next_deadline(), Some(200));
+
+        let waker = exec.waker(a).expect("waker");
+        waker.wake();
+        let woken = exec.poll();
+        assert_eq!(woken.woken, 1);
+        assert_eq!(woken.ran, 1);
+        assert_eq!(order.borrow().as_slice(), &[1, 2, 2, 1]);
+        assert_eq!(exec.state(a), Some(TaskState::Completed));
+        assert_eq!(exec.next_deadline(), None);
+        assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
+        assert_eq!(exec.join(b), Some(JoinOutcome::Done(2)));
+    }
+
+    #[test]
+    fn already_due_deadline_runs_again_without_sleeping() {
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    let n = runs.get() + 1;
+                    runs.set(n);
+                    if n >= 2 {
+                        Step::Done { result: n }
+                    } else {
+                        Step::WaitDeadline { deadline: 0 }
+                    }
+                }
+            })
+            .expect("spawn");
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 2);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(exec.next_deadline(), None);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(2)));
+    }
+
+    #[test]
+    fn waking_a_sleeper_removes_its_deadline_entry_immediately() {
+        let mut exec = executor(1, 4);
+        let id = exec
+            .spawn(|_| Step::WaitDeadline { deadline: u64::MAX })
+            .expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Sleeping));
+        assert_eq!(exec.next_deadline(), Some(u64::MAX));
+        let waker = exec.waker(id).expect("waker");
+        for _ in 0..1000 {
+            waker.wake_by_ref();
+            let outcome = exec.poll();
+            assert_eq!(outcome.woken, 1);
+            assert_eq!(outcome.due, 0);
+            assert_eq!(exec.state(id), Some(TaskState::Sleeping));
+            assert_eq!(exec.sleepers.len(), 1, "at most one live deadline");
+            assert_eq!(exec.next_deadline(), Some(u64::MAX));
+        }
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.next_deadline(), None);
+        assert!(exec.sleepers.is_empty());
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn deadline_and_wake_race_requeues_once() {
+        let clock = Arc::new(FakeClock::new());
+        let mut exec = executor_with(1, 4, &clock);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    let n = runs.get() + 1;
+                    runs.set(n);
+                    if n == 1 {
+                        Step::WaitDeadline { deadline: 100 }
+                    } else {
+                        Step::Done { result: n }
+                    }
+                }
+            })
+            .expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Sleeping));
+        let waker = exec.waker(id).expect("waker");
+        clock.advance(100);
+        waker.wake_by_ref();
+        let outcome = exec.poll();
+        assert_eq!(outcome.due, 1);
+        assert_eq!(outcome.woken, 0, "wake coalesced with the due sleeper");
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(outcome.ready_after, 0);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(2)));
+    }
+
+    #[test]
+    fn woken_task_requeues_behind_ready_work_and_respects_budget() {
+        let mut exec = executor(3, 2);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let c_id = exec.spawn(|_| Step::Wait).expect("spawn c");
+        let c_waker = exec.waker(c_id).expect("c waker");
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(exec.state(c_id), Some(TaskState::Waiting));
+        let a = exec
+            .spawn({
+                let order = Rc::clone(&order);
+                let c_waker = c_waker.clone();
+                move |_| {
+                    order.borrow_mut().push(1);
+                    c_waker.wake_by_ref();
+                    Step::Done { result: 1 }
+                }
+            })
+            .expect("spawn a");
+        let b = exec
+            .spawn({
+                let order = Rc::clone(&order);
+                move |_| {
+                    order.borrow_mut().push(2);
+                    Step::Done { result: 2 }
+                }
+            })
+            .expect("spawn b");
+        let first = exec.poll();
+        assert_eq!(first.ran, 2);
+        assert_eq!(first.ready_after, 1);
+        assert_eq!(order.borrow().as_slice(), &[1, 2]);
+        assert_eq!(exec.state(a), Some(TaskState::Completed));
+        assert_eq!(exec.state(b), Some(TaskState::Completed));
+        assert_eq!(exec.state(c_id), Some(TaskState::Ready));
+        let second = exec.poll();
+        assert_eq!(second.ran, 1);
+        assert_eq!(second.ready_after, 0);
+        assert_eq!(exec.state(c_id), Some(TaskState::Waiting));
+        assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
+        assert_eq!(exec.join(b), Some(JoinOutcome::Done(2)));
+    }
+
+    #[test]
+    fn cancel_ready_task_never_runs_and_drops_body_once() {
+        let drops = Rc::new(Cell::new(0));
+        let mut exec = executor(2, 4);
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn(move |_| {
+                let _ = &guard;
+                panic!("a cancelled ready task must not run")
+            })
+            .expect("spawn");
+        exec.cancel(id).expect("cancel ready");
+        assert_eq!(drops.get(), 1, "the body drops at cancellation");
+        assert_eq!(exec.state(id), Some(TaskState::Cancelled));
+        assert!(exec.ready.is_empty());
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 0);
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), None);
+    }
+
+    #[test]
+    fn cancel_waiting_and_sleeping_tasks_removes_queue_and_deadline() {
+        let mut exec = executor(2, 4);
+        let waiting = exec.spawn(|_| Step::Wait).expect("spawn waiting");
+        let sleeping = exec
+            .spawn(|_| Step::WaitDeadline { deadline: 50 })
+            .expect("spawn sleeping");
+        exec.poll();
+        assert_eq!(exec.state(waiting), Some(TaskState::Waiting));
+        assert_eq!(exec.state(sleeping), Some(TaskState::Sleeping));
+        assert_eq!(exec.next_deadline(), Some(50));
+        exec.cancel(waiting).expect("cancel waiting");
+        exec.cancel(sleeping).expect("cancel sleeping");
+        assert_eq!(exec.next_deadline(), None);
+        assert!(exec.sleepers.is_empty());
+        assert_eq!(exec.state(waiting), Some(TaskState::Cancelled));
+        assert_eq!(exec.state(sleeping), Some(TaskState::Cancelled));
+        assert_eq!(exec.cancel(waiting), Err(CancelError::NotLive));
+        assert_eq!(exec.cancel(sleeping), Err(CancelError::NotLive));
+        assert_eq!(exec.join(waiting), Some(JoinOutcome::Cancelled));
+        assert_eq!(exec.join(sleeping), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn cancel_running_task_observes_the_flag_and_settles_once() {
+        let mut exec = executor(2, 4);
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let drops = Rc::new(Cell::new(0));
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn({
+                let slot = Rc::clone(&slot);
+                move |ctx| {
+                    let _ = &guard;
+                    let waker = slot.borrow().clone().expect("waker installed");
+                    waker.cancel();
+                    assert!(ctx.cancel_requested());
+                    Step::Cancelled
+                }
+            })
+            .expect("spawn");
+        *slot.borrow_mut() = Some(exec.waker(id).expect("waker"));
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(outcome.cancelled, 1);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), Some(TaskState::Cancelled));
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        assert_eq!(exec.cancel(id), Err(CancelError::InvalidId));
+    }
+
+    #[test]
+    fn completion_wins_when_running_task_returns_done_after_cancel_request() {
+        let mut exec = executor(1, 4);
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let id = exec
+            .spawn({
+                let slot = Rc::clone(&slot);
+                move |_| {
+                    let waker = slot.borrow().clone().expect("waker installed");
+                    waker.cancel();
+                    Step::Done { result: 7 }
+                }
+            })
+            .expect("spawn");
+        *slot.borrow_mut() = Some(exec.waker(id).expect("waker"));
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(
+            exec.state(id),
+            Some(TaskState::Completed),
+            "completion wins over a pending cancel request"
+        );
+        assert_eq!(exec.cancel(id), Err(CancelError::NotLive));
+        assert!(exec.waker(id).is_none());
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(7)));
+    }
+
+    #[test]
+    fn running_cancel_request_settles_at_step_boundary_when_task_waits() {
+        let mut exec = executor(1, 4);
+        let slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let drops = Rc::new(Cell::new(0));
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn({
+                let slot = Rc::clone(&slot);
+                move |_| {
+                    let _ = &guard;
+                    let waker = slot.borrow().clone().expect("waker installed");
+                    waker.cancel();
+                    Step::Wait
+                }
+            })
+            .expect("spawn");
+        *slot.borrow_mut() = Some(exec.waker(id).expect("waker"));
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(outcome.cancelled, 1);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), Some(TaskState::Cancelled));
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn executor_cancel_on_running_sets_flag_without_settling() {
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        // Reach Running directly to exercise the running branch; a
+        // single-threaded poll cannot reenter Executor::cancel.
+        exec.slots[0].state = TaskState::Running;
+        assert_eq!(exec.cancel(id), Ok(()));
+        assert_eq!(exec.state(id), Some(TaskState::Running));
+        assert_ne!(exec.slots[0].flags.load(Ordering::SeqCst) & CANCEL, 0);
+        assert!(exec.ready.is_empty());
+    }
+
+    #[test]
+    fn drop_interest_defers_cleanup_until_settle_and_drops_late_wakes() {
+        let drops = Rc::new(Cell::new(0));
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    let _ = &guard;
+                    let n = runs.get() + 1;
+                    runs.set(n);
+                    if n == 1 {
+                        Step::Wait
+                    } else {
+                        Step::Done { result: 5 }
+                    }
+                }
+            })
+            .expect("spawn");
+        let waker = exec.waker(id).expect("waker");
+        exec.drop_interest(id);
+        assert_eq!(exec.state(id), Some(TaskState::Ready));
+        assert_eq!(
+            exec.spawn(|_| Step::Wait),
+            Err(AdmissionError::PoolFull),
+            "a detached live task still owns its slot"
+        );
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        assert_eq!(drops.get(), 0, "drop interest does not cancel the task");
+        waker.wake_by_ref();
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), None, "detached settle released the slot");
+        assert!(waker.is_stale());
+        assert_eq!(exec.join(id), None);
+        let replacement = exec
+            .spawn(|_| Step::Done { result: 1 })
+            .expect("replacement spawn");
+        assert_eq!(replacement.index(), id.index());
+        assert_ne!(replacement.generation(), id.generation());
+        waker.wake();
+        exec.poll();
+        assert_eq!(exec.join(replacement), Some(JoinOutcome::Done(1)));
+    }
+
+    #[test]
+    fn drop_interest_on_settled_task_releases_slot_immediately() {
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Done { result: 1 }).expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Completed));
+        assert_eq!(exec.spawn(|_| Step::Wait), Err(AdmissionError::PoolFull));
+        exec.drop_interest(id);
+        assert_eq!(exec.state(id), None);
+        assert_eq!(exec.join(id), None, "the result was dropped with interest");
+        assert!(exec.spawn(|_| Step::Wait).is_ok());
+    }
+
+    #[test]
+    fn detached_cancellation_reaps_immediately_and_frees_capacity() {
+        let drops = Rc::new(Cell::new(0));
+        let mut exec = executor(1, 4);
+        let guard = DropGuard(Rc::clone(&drops));
+        let id = exec
+            .spawn(move |_| {
+                let _ = &guard;
+                Step::WaitDeadline { deadline: 99 }
+            })
+            .expect("spawn");
+        exec.poll();
+        assert_eq!(exec.next_deadline(), Some(99));
+        exec.drop_interest(id);
+        assert_eq!(exec.spawn(|_| Step::Wait), Err(AdmissionError::PoolFull));
+        exec.cancel(id).expect("cancel detached sleeper");
+        assert_eq!(drops.get(), 1);
+        assert_eq!(exec.state(id), None);
+        assert_eq!(exec.next_deadline(), None);
+        assert!(exec.spawn(|_| Step::Wait).is_ok());
+    }
+
+    #[test]
+    fn executor_drop_releases_live_bodies_once_and_stales_wakers() {
+        let drops = Rc::new(Cell::new(0));
+        let wakers = {
+            let mut exec = executor(3, 4);
+            let mut wakers = Vec::new();
+            for _ in 0..3 {
+                let guard = DropGuard(Rc::clone(&drops));
+                let id = exec
+                    .spawn(move |_| {
+                        let _ = &guard;
+                        Step::Wait
+                    })
+                    .expect("spawn");
+                wakers.push(exec.waker(id).expect("waker"));
+            }
+            assert_eq!(exec.poll().ran, 3);
+            wakers
+        };
+        assert_eq!(drops.get(), 3);
+        for waker in &wakers {
+            assert!(waker.is_stale());
+            waker.wake_by_ref();
+            waker.cancel();
+        }
+        assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn generation_exhaustion_retires_slot_instead_of_wrapping() {
+        let mut exec = executor(1, 4);
+        exec.slots[0].generation = MAX_GENERATION;
+        let id = exec.spawn(|_| Step::Wait).expect("spawn at max generation");
+        assert_eq!(id.generation(), MAX_GENERATION);
+        let waker = exec.waker(id).expect("waker");
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+        assert!(waker.is_stale());
+        assert_eq!(exec.state(id), None);
+        assert!(exec.free.is_empty());
+        assert_eq!(exec.spawn(|_| Step::Wait), Err(AdmissionError::PoolFull));
+        assert_eq!(exec.stats().reaped, 1);
+    }
+
+    #[test]
+    fn wake_and_cancel_race_settles_once_with_cancel_winning_coalesced_flags() {
+        let mut exec = executor(1, 4);
+        let runs = Rc::new(Cell::new(0));
+        let id = exec
+            .spawn({
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    runs.set(runs.get() + 1);
+                    Step::Wait
+                }
+            })
+            .expect("spawn");
+        exec.poll();
+        let waker = exec.waker(id).expect("waker");
+        waker.wake_by_ref();
+        waker.cancel();
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 0);
+        assert_eq!(outcome.cancelled, 1, "cancel wins a same-drain race");
+        assert_eq!(runs.get(), 1);
+        assert_eq!(exec.state(id), Some(TaskState::Cancelled));
+        assert!(waker.is_stale());
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn cancellations_after_settle_are_typed_and_late_wakes_dropped() {
+        let mut exec = executor(2, 4);
+        let completed = exec
+            .spawn(|_| Step::Done { result: 3 })
+            .expect("spawn completed");
+        let completed_waker = exec.waker(completed).expect("waker");
+        let cancelled = exec.spawn(|_| Step::Wait).expect("spawn cancelled");
+        exec.cancel(cancelled).expect("cancel");
+        exec.poll();
+        assert_eq!(exec.cancel(completed), Err(CancelError::NotLive));
+        assert_eq!(exec.cancel(cancelled), Err(CancelError::NotLive));
+        completed_waker.wake();
+        assert_eq!(exec.poll().ran, 0);
+        assert_eq!(exec.join(completed), Some(JoinOutcome::Done(3)));
+        assert_eq!(exec.join(cancelled), Some(JoinOutcome::Cancelled));
+        assert_eq!(exec.cancel(completed), Err(CancelError::InvalidId));
+    }
+
+    #[test]
+    fn prepare_sleep_rechecks_work_and_arms_the_latch() {
+        let clock = Arc::new(FakeClock::new());
+        let notify = Arc::new(CountingNotify::default());
+        let notifier: Arc<dyn Notify> = notify.clone();
+        let mut exec = Executor::with_notifier(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Config::new(1, 4).expect("valid config"),
+            notifier,
+        );
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        assert!(exec.schedulable(), "ready work blocks sleep");
+        assert!(!exec.prepare_sleep());
+        assert_eq!(notify.count.load(Ordering::SeqCst), 0);
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        assert!(!exec.schedulable());
+        assert!(exec.prepare_sleep(), "idle worker arms the latch");
+
+        let waker = exec.waker(id).expect("waker");
+        waker.wake_by_ref();
+        assert_eq!(
+            notify.count.load(Ordering::SeqCst),
+            1,
+            "a late wake consumes the armed latch"
+        );
+        assert!(exec.schedulable());
+        assert!(!exec.prepare_sleep());
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+
+        // An unarmed wake publishes a hint without calling the notifier, but
+        // the pending hint still prevents sleeping.
+        waker.wake_by_ref();
+        assert_eq!(notify.count.load(Ordering::SeqCst), 1);
+        assert!(exec.schedulable());
+        assert!(!exec.prepare_sleep());
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        exec.cancel(id).expect("cancel");
+        exec.join(id);
+        assert!(!exec.schedulable());
+    }
+
+    #[test]
+    fn prepare_sleep_respects_due_deadlines() {
+        let clock = Arc::new(FakeClock::new());
+        let notify = Arc::new(CountingNotify::default());
+        let notifier: Arc<dyn Notify> = notify.clone();
+        let mut exec = Executor::with_notifier(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Config::new(1, 4).expect("valid config"),
+            notifier,
+        );
+        clock.set(1000);
+        let id = exec
+            .spawn({
+                let mut first = true;
+                move |_| {
+                    if first {
+                        first = false;
+                        Step::WaitDeadline { deadline: 1500 }
+                    } else {
+                        Step::Done { result: 3 }
+                    }
+                }
+            })
+            .expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Sleeping));
+        assert_eq!(exec.next_deadline(), Some(1500));
+        assert!(!exec.schedulable());
+        assert!(exec.prepare_sleep());
+        assert_eq!(notify.count.load(Ordering::SeqCst), 0);
+        clock.set(1500);
+        assert!(
+            exec.schedulable(),
+            "a due deadline prevents sleeping past it"
+        );
+        assert!(!exec.prepare_sleep());
+        exec.poll();
+        assert_eq!(exec.join(id), Some(JoinOutcome::Done(3)));
+    }
+
+    #[test]
+    fn publication_gap_blocks_sleep_and_flag_scan_reaches_task() {
+        use std::sync::mpsc;
+
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        let waker = exec.waker(id).expect("waker");
+        let (published, observed) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            waker.state.notify_with(WAKE, || {
+                published.send(()).unwrap();
+                resumed.recv().unwrap();
+            });
+        });
+        observed.recv().unwrap();
+        assert!(exec.schedulable(), "in-flight producer blocks sleep");
+        assert!(!exec.prepare_sleep());
+        let outcome = exec.poll();
+        assert_eq!(
+            outcome.ran, 1,
+            "flag scan reaches the task before hint publication"
+        );
+        assert_eq!(outcome.woken, 1, "scan applies the wake from the flags");
+        resume.send(()).unwrap();
+        producer.join().unwrap();
+        exec.poll();
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+    }
+
+    #[test]
+    fn stalled_cancel_producer_does_not_overwrite_other_notifications() {
+        use std::sync::mpsc;
+
+        let mut exec = executor(2, 2);
+        let a = exec.spawn(|_| Step::Wait).expect("spawn a");
+        let b = exec.spawn(|_| Step::Wait).expect("spawn b");
+        exec.poll();
+        let cancel = exec.waker(a).expect("a waker");
+        let repeated = cancel.clone();
+        let wake = exec.waker(b).expect("b waker");
+        let (published, observed) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            cancel.state.notify_with(CANCEL, || {
+                published.send(()).unwrap();
+                resumed.recv().unwrap();
+            });
+        });
+        observed.recv().unwrap();
+        for _ in 0..100 {
+            repeated.cancel();
+            wake.wake_by_ref();
+            let outcome = exec.poll();
+            assert_eq!(
+                outcome.ran, 1,
+                "other tasks make progress while a producer is paused"
+            );
+        }
+        assert_eq!(exec.join(a), Some(JoinOutcome::Cancelled));
+        resume.send(()).unwrap();
+        producer.join().unwrap();
+        exec.poll();
+        assert_eq!(exec.state(b), Some(TaskState::Waiting));
+        assert!(exec.channel.pending.len() <= 1);
+    }
+
+    #[test]
+    fn many_wakers_one_executor_coalesce_without_loss() {
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        let waker = exec.waker(id).expect("waker");
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let waker = waker.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    waker.wake_by_ref();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 1);
+        assert_eq!(exec.state(id), Some(TaskState::Waiting));
+        assert_eq!(exec.poll().ran, 0);
+        exec.cancel(id).expect("cancel");
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn remote_waker_cancel_settles_waiting_task_without_running_it() {
+        let mut exec = executor(1, 4);
+        let id = exec.spawn(|_| Step::Wait).expect("spawn");
+        exec.poll();
+        let waker = exec.waker(id).expect("waker");
+        waker.cancel();
+        let outcome = exec.poll();
+        assert_eq!(outcome.ran, 0);
+        assert_eq!(outcome.cancelled, 1);
+        assert_eq!(exec.state(id), Some(TaskState::Cancelled));
+        assert!(waker.is_stale());
+        assert_eq!(exec.join(id), Some(JoinOutcome::Cancelled));
+    }
+
+    #[test]
+    fn saturated_admission_and_stale_operations_never_panic() {
+        let mut exec = executor(2, 2);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let a = exec
+            .spawn(record_body(Rc::clone(&order), 1))
+            .expect("spawn a");
+        let b = exec
+            .spawn(record_body(Rc::clone(&order), 2))
+            .expect("spawn b");
+        let stale_waker = exec.waker(a).expect("waker");
+        for _ in 0..1000 {
+            assert_eq!(
+                exec.spawn(record_body(Rc::clone(&order), 9)),
+                Err(AdmissionError::PoolFull)
+            );
+        }
+        exec.poll();
+        assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
+        assert_eq!(exec.join(b), Some(JoinOutcome::Done(2)));
+        for _ in 0..1000 {
+            stale_waker.wake_by_ref();
+            stale_waker.cancel();
+            assert_eq!(exec.poll().ran, 0);
+            assert_eq!(exec.join(a), None);
+            assert_eq!(exec.cancel(a), Err(CancelError::InvalidId));
+            exec.drop_interest(a);
+            assert_eq!(exec.state(a), None);
+        }
+        assert_eq!(exec.stats().spawned, 2);
+        assert_eq!(exec.stats().completed, 2);
+    }
+
+    // --- regressions carried over from the original executor core module ---
 
     fn single() -> Executor {
         Executor::new(
             Arc::new(FakeClock::new()),
-            Config {
-                capacity: 1,
-                budget: 1,
-            },
+            Config::new(1, 1).expect("single config"),
         )
     }
 
-    struct Signal(mpsc::Sender<()>);
+    struct Signal(std::sync::mpsc::Sender<()>);
+
     impl Notify for Signal {
         fn notify(&self) {
             self.0.send(()).unwrap();
@@ -764,6 +2356,8 @@ mod regressions {
 
     #[test]
     fn publication_gap_prevents_sleep_and_pending_wake_is_scanned() {
+        use std::sync::mpsc;
+
         let mut exec = single();
         let id = exec.spawn(|_| Step::Wait).unwrap();
         exec.poll();
@@ -771,7 +2365,7 @@ mod regressions {
         let (published, observed) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
         let producer = std::thread::spawn(move || {
-            waker.notify(WAKE, || {
+            waker.state.notify_with(WAKE, || {
                 published.send(()).unwrap();
                 resumed.recv().unwrap();
             });
@@ -791,13 +2385,12 @@ mod regressions {
 
     #[test]
     fn armed_worker_is_signalled_after_the_final_empty_check() {
+        use std::sync::mpsc;
+
         let (signal, received) = mpsc::channel();
         let mut exec = Executor::with_notifier(
             Arc::new(FakeClock::new()),
-            Config {
-                capacity: 1,
-                budget: 1,
-            },
+            Config::new(1, 1).expect("valid config"),
             Arc::new(Signal(signal)),
         );
         let id = exec.spawn(|_| Step::Wait).unwrap();
@@ -847,7 +2440,7 @@ mod regressions {
         let waker = exec.waker(id).unwrap();
         exec.poll();
         for _ in 0..1000 {
-            waker.wake();
+            waker.wake_by_ref();
             exec.poll();
             assert_eq!(exec.sleepers.len(), 1);
         }
@@ -861,16 +2454,21 @@ mod regressions {
     #[test]
     fn stale_wakers_do_not_revive_after_the_old_16_bit_wrap() {
         let mut exec = single();
+        // Start just below the old 16-bit generation boundary so crossing it
+        // needs only a few reuses; a 16-bit generation would now collide with
+        // the first id.
+        exec.slots[0].generation = u32::from(u16::MAX) - 1;
         let first = exec.spawn(|_| Step::Wait).unwrap();
         let stale = exec.waker(first).unwrap();
         exec.cancel(first).unwrap();
         exec.join(first);
-        for _ in 0..=u16::MAX {
+        for _ in 0..4 {
             let id = exec.spawn(|_| Step::Wait).unwrap();
             exec.cancel(id).unwrap();
             exec.join(id);
         }
         let current = exec.spawn(|_| Step::Done { result: 7 }).unwrap();
+        assert_eq!(current.generation(), u32::from(u16::MAX) + 4);
         assert_ne!(first, current);
         stale.cancel();
         exec.poll();
@@ -886,18 +2484,14 @@ mod regressions {
         exec.cancel(id).unwrap();
         exec.join(id);
         assert!(old.is_stale());
-        assert_eq!(exec.spawn(|_| Step::Wait), Err(Admission::PoolFull));
+        assert_eq!(exec.spawn(|_| Step::Wait), Err(AdmissionError::PoolFull));
     }
 
     #[test]
     fn stalled_cancel_producer_cannot_overwrite_other_notifications() {
-        let mut exec = Executor::new(
-            Arc::new(FakeClock::new()),
-            Config {
-                capacity: 2,
-                budget: 2,
-            },
-        );
+        use std::sync::mpsc;
+
+        let mut exec = executor(2, 2);
         let a = exec.spawn(|_| Step::Wait).unwrap();
         let b = exec.spawn(|_| Step::Wait).unwrap();
         exec.poll();
@@ -907,7 +2501,7 @@ mod regressions {
         let (published, observed) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
         let producer = std::thread::spawn(move || {
-            cancel.notify(CANCEL, || {
+            cancel.state.notify_with(CANCEL, || {
                 published.send(()).unwrap();
                 resumed.recv().unwrap();
             });
@@ -915,7 +2509,7 @@ mod regressions {
         observed.recv().unwrap();
         for _ in 0..100 {
             repeated.cancel();
-            wake.wake();
+            wake.wake_by_ref();
             assert_eq!(exec.poll().ran, 1, "other tasks still make progress");
         }
         assert_eq!(exec.join(a), Some(JoinOutcome::Cancelled));
@@ -923,7 +2517,7 @@ mod regressions {
         producer.join().unwrap();
         exec.poll();
         assert_eq!(exec.join(b), None);
-        assert!(exec.channel.pending.len() <= usize::from(exec.config.capacity).div_ceil(64));
+        assert!(exec.channel.pending.len() <= exec.config.capacity().div_ceil(64));
     }
 
     #[test]

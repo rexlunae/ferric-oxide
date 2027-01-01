@@ -6,9 +6,11 @@ and its shared deadline service ([#186], [#187]), with a separate admitted
 real-time class ([#189], [#190]). This page records the architecture
 decisions, the reuse audit, the task state machine and the invariants that
 host tests must hold. The host-testable executor core exists in
-`crates/sched-core/src/executor.rs` (alongside the earlier `crates/exec-core`
-prototype, [#180]), but it has no kernel binding yet: no async executor is
-running in the kernel, and no async performance claim is made. The
+`crates/exec-core`, the single executor crate decided below (started in [#180]
+and extended in [#501] with typed task state transitions, cancellation
+requests, a stale-safe waker vtable and deferred cleanup), but it has no
+kernel binding yet: no async executor is running in the kernel, and no async
+performance claim is made. The
 scheduler-side contract this runtime binds to — clocksource/clockevent/deadline-
 service/policy split, partitioned EDF/CBS reservations and topology/NUMA
 placement — is in [Tickless scheduler, real-time reservations and topology:
@@ -59,7 +61,9 @@ futures and timer registration bound to it by [#181]. Scheduler policy
 accounting (EEVDF) lives in a separate host-testable module from [#187];
 `exec-core` does not know about weights or reservations. No dependency is
 added for the core itself; allocatable containers come from `alloc` when the
-`alloc` feature is on.
+`alloc` feature is on. [#501] extends this same crate with the full executor
+state machine, waker vtable, cancellation requests and race tests; it remains
+the only executor core, not a second copy in `crates/sched-core`.
 
 ## Task identity and state machine
 
@@ -278,3 +282,4 @@ automatic page migration, cluster-wide placement, per-executor heartbeats.
 [#191]: https://github.com/rexlunae/ferric-oxide/issues/191
 [#192]: https://github.com/rexlunae/ferric-oxide/issues/192
 [#475]: https://github.com/rexlunae/ferric-oxide/pull/475
+[#501]: https://github.com/rexlunae/ferric-oxide/pull/501

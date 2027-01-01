@@ -47,11 +47,9 @@
 //! cover host tests; hardware backends and the shared deadline service remain
 //! kernel work.
 //!
-//! With the `alloc` feature, the `executor` module adds the host-testable kernel
-//! async executor core: generation-stamped task identity, a bounded state
-//! machine, per-executor ready queues, a stale-safe waker vtable, the sleep/wake
-//! handshake, and cancellation and drop semantics. It is host-tested and has no
-//! kernel binding yet.
+//! The host-testable kernel async executor core lives in the separate
+//! `ferric-exec-core` crate, not here: scheduler policy and accounting stay
+//! separate from executor state.
 //!
 //! # Examples
 //!
@@ -78,8 +76,6 @@ extern crate alloc;
 
 pub mod clock;
 pub mod completion;
-#[cfg(feature = "alloc")]
-pub mod executor;
 #[cfg(feature = "alloc")]
 pub mod placement;
 #[cfg(feature = "alloc")]

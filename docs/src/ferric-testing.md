@@ -1308,13 +1308,16 @@ host allocator test does not establish native progress or IRQ safety.
 
 ### Portable executor core
 
-`cargo test --locked -p ferric-exec-core` covers worker sleep/notify publication
-races, detached cancellation, live-only deadlines, stale and invalid ids, and
-bounded notification storage. Paused producers are coordinated by channels,
-without depending on timing. `cargo miri test --locked -p ferric-exec-core --lib`
-runs the same state/race checks. Host CI includes it with strict Clippy/Rustdoc.
-The crate is not linked into the kernel yet; these tests do not exercise actual
-interrupts, scheduler wait registration or timer hardware.
+`cargo test --locked -p ferric-exec-core` covers the legal task-state
+transitions, generation identity and slot retirement, bounded FIFO admission,
+worker sleep/notify publication races, the stale/duplicate-safe waker vtable and
+its hooks, cancellation requests and deferred cleanup, detached cancellation,
+live-only deadlines, stale and invalid ids, and bounded notification storage.
+Paused producers are coordinated by channels, without depending on timing.
+`cargo miri test --locked -p ferric-exec-core --lib` runs the same state/race
+checks. Host CI includes it with strict Clippy/Rustdoc. The crate is not linked
+into the kernel yet; these tests do not exercise actual interrupts, scheduler
+wait registration or timer hardware.
 
 ### Measured scheduler accounting
 
