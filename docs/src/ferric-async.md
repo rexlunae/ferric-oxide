@@ -118,7 +118,8 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   the result when reaped; the completion is stored until the joiner takes
   it, then the slot is released (generation bump). Detached tasks release slots
   on either completion or cancellation. Cancelling or waking a sleeper removes
-  its heap entry immediately; at most one live deadline per sleeping task remains.
+  its deadline entry immediately; at most one live deadline per sleeping task
+  remains.
 
 ## Ready queues, admission and polls
 
@@ -130,10 +131,9 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
   no locks. A paused producer prevents the worker from sleeping until its
   publication finishes, while the scan lets other tasks keep making progress.
   Settled tasks invalidate their flags, so held wakers cannot enqueue new work.
-  Remote cancellations and wakes leave stale ready-queue and sleeper entries for
-  one compaction pass at the end of a drain, so a burst of cancellations is
-  linear rather than one full queue scan per task; a direct `cancel` compacts
-  once after settling.
+  Remote cancellations and wakes remove their ready-queue and sleeper entries
+  directly, so a burst of cancellations never rescans the queue per task; a
+  direct `cancel` also removes its entry without a scan.
 - **Admission.** `spawn` is fallible. Live tasks are bounded by pool
   capacity; notification hints and ready entries are also bounded by the pool.
   `Admission` errors are typed; a full pool or full queue never panics and
@@ -150,7 +150,7 @@ Running ──► Completed ──► (reaped: id + generation released)      Wa
 
 A task that has nothing to do returns `Wait` or `WaitDeadline`. The core
 rechecks its wake bit at the step boundary, so a concurrent wake requeues it.
-A deadline heap contains only live sleepers; `next_deadline()` exposes the
+A deadline set contains only live sleepers; `next_deadline()` exposes the
 current minimum for the shared timer service. The injected clock advances only
 when the caller enters the executor; there is no periodic clock polling.
 

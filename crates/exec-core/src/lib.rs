@@ -15,7 +15,7 @@
 //! - A *task* is one unit of async work with no stack of its own. Its pollable head
 //!   is a `FnMut(&mut TaskCtx) -> Step` closure stored in a fixed pool slot; the
 //!   pool bounds live tasks (`Executor::spawn` is fallible) and never panics.
-//! - A task moves through the checked [`TaskState`] transitions: `Pending`,
+//! - A task moves through the checked `TaskState` transitions: `Pending`,
 //!   `Ready`, `Running`, `Waiting`, `Sleeping`, `Completed` or `Cancelled`; a
 //!   reaped slot is `Free`, or `Retired` once its generation is exhausted. Task
 //!   ids carry a generation, so a stale `Waker` handle (from before a completion,
@@ -28,7 +28,7 @@
 //! - Wakes and cancellations from another thread or an interrupt context only set
 //!   an atomic flag on the task's slot and publish a preallocated bitmap hint: no allocation, no lock, no destructor runs on the
 //!   notifying path. The owner (the worker) performs state changes and drops task
-//!   bodies. [`Waker`] dispatches through a [`WakerVTable`] whose hooks reject
+//!   bodies. `Waker` dispatches through a `WakerVTable` whose hooks reject
 //!   stale generations and coalesce duplicate wake or cancel requests.
 //! - The executor exposes `Executor::next_deadline` and `Executor::schedulable`:
 //!   blocking workers use `with_notifier` and `prepare_sleep` with an armed,
