@@ -11,22 +11,40 @@
 //! cycle on [`Reservation::wake`] (`q = Q`, `d = release + D`), dispatches to
 //! running, turns throttled when `q` reaches zero with work pending, and
 //! replenishes at `d` (`q = Q`, `d += P`) without carrying unused budget.
+//! Resuming a preserved or blocked cycle applies the CBS density check: when
+//! `q * P > Q * (d - now)` the cycle resets to `q = Q` and `d = now + P`.
 //! Yield keeps `q` and `d`; block keeps `q` and `d` but is not eligible until
 //! the next wake, including a block recorded after budget exhaustion. Work
 //! done and queue empty becomes inactive while its period is still open: the
 //! remaining `q` and `d` are preserved so a wake before `d` resumes the same
 //! cycle, and only a cycle past `d` starts fresh with `q = Q` and
-//! `d = release + D`. Budget arithmetic uses checked admission values and
-//! saturating runtime arithmetic.
+//! `d = release + D`.
+//!
+//! Measured execution is charged in the cycles where it actually ran, split at
+//! every deadline boundary the interval crosses, so an execution ending at `d`
+//! stays in the cycle ending at `d`. The running owner is tracked separately
+//! from eligibility, so execution after a budget-expiry interrupt is still
+//! charged until the task yields, blocks or finishes. Overrun debt is carried
+//! as a deficit and repaid from later cycles before budget is granted again.
+//! The original deadline of the unfinished job is tracked separately from the
+//! server replenishment deadline, so dispatch delay, deadline misses and
+//! maximum lateness survive replenishment and blocked-but-unfinished work
+//! reports its miss after a late I/O wake. Budget arithmetic uses checked
+//! admission values and saturating runtime arithmetic.
 //!
 //! [`CpuAdmissions`] enforces the per-CPU initial ceiling `sum(Q/P) <= 0.80`
-//! exactly with rational arithmetic, rejects duplicate ownership, soft-only
-//! claims, wrong CPUs, parameter overflow and table saturation with typed
-//! [`ReservationError`] values, and selects the eligible reservation with the
-//! earliest absolute deadline for EDF. [`ServiceClaim`] records the service
-//! claim: `Soft` never admits a reservation, `Firm` is admitted under the
-//! declared profile, and `Hard` is only kept when the profile carries
-//! [`HardClaimSupport::Established`]; otherwise it is downgraded to `Firm`.
+//! exactly with arbitrary-precision integer arithmetic (so pairwise-coprime
+//! periods never overflow an intermediate product), rejects duplicate
+//! ownership, soft-only claims, wrong CPUs, parameter overflow and table
+//! saturation with typed [`ReservationError`] values, and selects the eligible
+//! reservation with the earliest absolute deadline for EDF. Mutable access
+//! through [`CpuAdmissions::get_mut`] returns a restricted
+//! [`ReservationHandle`] that exposes state-machine events and read accessors
+//! only; replacing an admission requires remove and re-admit. [`ServiceClaim`]
+//! records the service claim: `Soft` never admits a reservation, `Firm` is
+//! admitted under the declared profile, and `Hard` is only kept when the
+//! profile carries [`HardClaimSupport::Established`]; otherwise it is
+//! downgraded to `Firm`.
 //!
 //! # Examples
 //!
@@ -62,6 +80,7 @@
 //! ```
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::{fmt, time::Duration};
 
 use crate::topology::{CoreClass, LogicalCpuId, TopologyEpoch};
@@ -415,7 +434,21 @@ pub struct Reservation {
     remaining: u64,
     deadline: u128,
     pending: bool,
+    /// True from dispatch until the executing task yields, blocks or finishes,
+    /// independent of whether budget exhaustion changed the state to
+    /// `Throttled`. Execution after a budget-expiry interrupt is still charged
+    /// until the actual switch-out.
+    running_owner: bool,
     eligible_since: Option<u128>,
+    /// Original absolute deadline of the unfinished job, kept separate from the
+    /// server replenishment deadline [`Self::deadline`]. Zero means no job is
+    /// unfinished.
+    job_deadline: u128,
+    /// Whether the unfinished job's own deadline miss was already counted.
+    job_missed: bool,
+    /// Overrun debt in nanoseconds, repaid from later replenishments before
+    /// budget is granted again.
+    deficit: u64,
     stats: ReservationStats,
 }
 
@@ -447,7 +480,11 @@ impl Reservation {
             remaining: 0,
             deadline: 0,
             pending: false,
+            running_owner: false,
             eligible_since: None,
+            job_deadline: 0,
+            job_missed: false,
+            deficit: 0,
             stats: ReservationStats::default(),
         })
     }
@@ -517,21 +554,26 @@ impl Reservation {
     /// Wakes the reservation at monotonic time `now`.
     ///
     /// From `Inactive`, this resumes the preserved cycle when the previous
-    /// cycle finished before its deadline and `now < d`, keeping its remaining
-    /// budget and deadline; a preserved cycle with no remaining budget resumes
-    /// as `Throttled` until `d`. Otherwise it starts a fresh cycle: `q = Q`
-    /// and `d = now + D`. If the reservation is already active with backlog,
-    /// or is running or throttled, the wake joins the current cycle without
-    /// resetting budget or moving `d` earlier. A blocked reservation joins its
-    /// preserved cycle; if its budget was already exhausted, an early wake
-    /// before `d` becomes `Throttled` with pending work until replenishment
-    /// rather than `Active`. If its deadline passed while blocked,
-    /// replenishment made it inactive first, so this starts a new cycle.
+    /// cycle finished before its deadline and `now < d`, applying the CBS
+    /// density check: when `q * P > Q * (d - now)` the preserved cycle is
+    /// abandoned and a fresh cycle starts with `q = Q` and `d = now + D`.
+    /// Otherwise the remaining budget and deadline are kept; a preserved cycle
+    /// with no remaining budget resumes as `Throttled` until `d`. With no
+    /// unexpired cycle, a fresh cycle starts (`q = Q`, `d = now + D`, less any
+    /// carried overrun deficit). If the reservation is already active with
+    /// backlog, or is running or throttled, the wake joins the current cycle
+    /// without resetting budget or moving `d` earlier. A blocked reservation
+    /// joins its preserved cycle with the same CBS density check; if its budget
+    /// was already exhausted, an early wake before `d` becomes `Throttled` with
+    /// pending work until replenishment rather than `Active`. If its deadline
+    /// passed while blocked, replenishment made it inactive first, so this
+    /// starts a new cycle while the unfinished job keeps its original deadline.
     pub fn wake(&mut self, now: u128) {
         self.service_deadlines(now, true);
         match self.state {
             ReservationState::Inactive => {
                 if self.deadline != 0 && now < self.deadline {
+                    self.resume_cycle(now);
                     self.pending = true;
                     if self.remaining > 0 {
                         self.state = ReservationState::Active;
@@ -542,17 +584,25 @@ impl Reservation {
                     }
                 } else {
                     self.pending = true;
-                    self.state = ReservationState::Active;
-                    self.remaining = self.params.budget_nanos;
-                    self.deadline = now.saturating_add(u128::from(self.params.deadline_nanos));
-                    self.eligible_since = Some(now);
-                    self.add_requested(1);
+                    self.start_fresh_cycle(now);
+                    if self.remaining > 0 {
+                        self.state = ReservationState::Active;
+                        self.eligible_since = Some(now);
+                    } else {
+                        self.state = ReservationState::Throttled;
+                        self.eligible_since = None;
+                    }
                 }
+                self.note_job_wake(now);
             }
             ReservationState::Active => {
                 if !self.pending {
+                    // A blocked reservation resuming after I/O gets the same
+                    // CBS density check as an idle-cycle resume.
+                    self.resume_cycle(now);
                     self.pending = true;
                     self.eligible_since = Some(now);
+                    self.note_job_wake(now);
                 }
                 // A wake before replenishment cannot make an exhausted cycle
                 // eligible; keep reporting it as throttled until `d`.
@@ -588,67 +638,108 @@ impl Reservation {
         }
         self.eligible_since = None;
         self.state = ReservationState::Running;
+        self.running_owner = true;
         Ok(())
     }
 
     /// Charges `elapsed` measured execution at `now`.
     ///
-    /// Due replenishment at or before `now` is serviced before charging, so a
-    /// nonpreemptible poll that crosses `d` is charged against the renewed
-    /// cycle and then throttled. The whole elapsed interval is charged;
-    /// execution beyond the remaining budget is recorded as overrun. When the
-    /// remaining budget reaches zero with pending work, the reservation is
-    /// throttled until replenishment at `d`.
+    /// The execution is settled in the cycles where it actually ran: the
+    /// measured interval ending at `now` is split at every cycle deadline it
+    /// crosses, each portion is charged to its own cycle, and an execution
+    /// ending exactly at `d` stays in the cycle ending at `d` instead of being
+    /// moved into the renewed cycle. A boundary strictly before `now` that the
+    /// interval crosses is replenished after charging the earlier portion, and
+    /// its replenishment is reported as missed because it was serviced past its
+    /// time. Execution beyond the available budget is recorded as overrun and
+    /// added to the deficit repaid from later replenishments. While this
+    /// reservation is still the running owner (even after budget exhaustion
+    /// turned the state to `Throttled`), subsequent charges are accepted until
+    /// it yields, blocks or finishes.
     ///
     /// # Errors
     ///
-    /// Returns [`ReservationError::NotRunning`] unless the reservation is
-    /// `Running`.
+    /// Returns [`ReservationError::NotRunning`] unless this reservation is
+    /// still the running owner.
     pub fn account(&mut self, now: u128, elapsed: Duration) -> Result<(), ReservationError> {
-        if self.state != ReservationState::Running {
+        if !self.running_owner {
             return Err(ReservationError::NotRunning(self.state));
         }
-        self.service_deadlines(now, true);
-        self.stats.consumed = self.stats.consumed.saturating_add(elapsed);
         let elapsed_nanos = elapsed.as_nanos();
-        let available = u128::from(self.remaining);
-        if elapsed_nanos >= available {
-            let overrun = duration_from_nanos(elapsed_nanos - available);
-            self.remaining = 0;
-            if overrun > self.stats.max_overrun {
-                self.stats.max_overrun = overrun;
-            }
-        } else {
-            self.remaining -= elapsed_nanos as u64;
+        let start = now.saturating_sub(elapsed_nanos);
+        let mut extra = elapsed_nanos.saturating_sub(now);
+        let mut cursor = start;
+        let mut outstanding = elapsed_nanos;
+
+        // Deadlines strictly before the measured interval are healed before
+        // charging; execution beginning at or after `d` belongs to the new
+        // cycle.
+        if self.deadline != 0 && cursor >= self.deadline {
+            self.service_deadlines(cursor, true);
         }
-        if self.remaining == 0 {
-            self.eligible_since = None;
-            if self.pending {
-                self.state = ReservationState::Throttled;
-            } else {
-                self.state = ReservationState::Inactive;
-                self.deadline = 0;
+        loop {
+            if self.deadline == 0 {
+                // Defensive: without a cycle deadline, charge the remainder to
+                // the current budget.
+                if outstanding > 0 {
+                    self.charge_budget(outstanding);
+                }
+                break;
+            }
+            let segment_end = now.min(self.deadline);
+            let wall = segment_end.saturating_sub(cursor);
+            let segment = wall.saturating_add(extra);
+            extra = 0;
+            if segment > 0 {
+                self.charge_budget(segment);
+                outstanding = outstanding.saturating_sub(segment);
+                cursor = cursor.saturating_add(wall);
+            }
+            if cursor >= now || outstanding == 0 {
+                break;
+            }
+            // Execution continues past the cycle deadline: settle that
+            // boundary as a missed replenishment and continue in the new
+            // cycle.
+            let boundary = self.deadline;
+            self.cross_boundary_in_account(boundary, now);
+            if self.deadline <= boundary {
+                break;
             }
         }
+        self.sample_job_lateness(now, true);
         Ok(())
     }
 
     /// Ends a running slice with an explicit yield at `now`.
     ///
     /// Yield consumes no extra budget, does not reset `q` and does not move
-    /// `d`; the reservation becomes `Active` again with the same deadline.
+    /// `d`; the reservation becomes `Active` again with the same deadline when
+    /// budget remains, or stays `Throttled` if budget was exhausted before the
+    /// switch-out. Yield is the actual switch-out, so it ends the running
+    /// owner even after budget exhaustion.
     ///
     /// # Errors
     ///
-    /// Returns [`ReservationError::NotRunning`] unless the reservation is
-    /// `Running`.
+    /// Returns [`ReservationError::NotRunning`] unless the reservation is the
+    /// running owner.
     pub fn yield_now(&mut self, now: u128) -> Result<(), ReservationError> {
-        if self.state != ReservationState::Running {
+        if !self.running_owner {
             return Err(ReservationError::NotRunning(self.state));
         }
         self.service_deadlines(now, true);
-        self.state = ReservationState::Active;
-        self.eligible_since = Some(now);
+        self.running_owner = false;
+        if self.remaining == 0 {
+            self.eligible_since = None;
+            self.state = if self.pending {
+                ReservationState::Throttled
+            } else {
+                ReservationState::Inactive
+            };
+        } else {
+            self.state = ReservationState::Active;
+            self.eligible_since = Some(now);
+        }
         Ok(())
     }
 
@@ -657,10 +748,11 @@ impl Reservation {
     /// A block recorded while already `Throttled` is accepted so an I/O wait
     /// that consumed the last of the budget is not lost: the reservation stops
     /// being pending and cannot become runnable at replenishment until an
-    /// explicit wake. The remaining budget `q` and deadline `d` are preserved,
-    /// but the reservation is no longer eligible until it wakes. If
-    /// replenishment at `d` finds no pending work, the reservation becomes
-    /// `Inactive` so a later release starts a fresh cycle.
+    /// explicit wake. The unfinished job keeps its own deadline while blocked.
+    /// The remaining budget `q` and deadline `d` are preserved, but the
+    /// reservation is no longer eligible until it wakes. If replenishment at
+    /// `d` finds no pending work, the reservation becomes `Inactive` so a later
+    /// release starts a fresh cycle.
     ///
     /// # Errors
     ///
@@ -674,6 +766,7 @@ impl Reservation {
             return Err(ReservationError::NotRunning(self.state));
         }
         self.service_deadlines(now, true);
+        self.running_owner = false;
         self.state = ReservationState::Active;
         self.pending = false;
         self.eligible_since = None;
@@ -689,16 +782,22 @@ impl Reservation {
     ///
     /// Deadline boundaries strictly before `now` with pending work are
     /// reported and healed as missed deadlines before the reservation becomes
-    /// inactive; completion exactly at `d` is on time.
+    /// inactive; completion exactly at `d` is on time. The completed job's own
+    /// deadline is checked separately from the server replenishment deadline
+    /// so a late completion still reports the lateness of its original job.
     pub fn finish(&mut self, now: u128) {
         self.service_deadlines(now, false);
-        if self.state == ReservationState::Inactive {
-            return;
-        }
-        self.state = ReservationState::Inactive;
+        self.close_job(now);
+        self.running_owner = false;
         self.pending = false;
         self.eligible_since = None;
-        if self.deadline <= now {
+        if self.state != ReservationState::Inactive {
+            self.state = ReservationState::Inactive;
+            if self.deadline <= now {
+                self.remaining = 0;
+                self.deadline = 0;
+            }
+        } else if self.deadline != 0 && now >= self.deadline {
             self.remaining = 0;
             self.deadline = 0;
         }
@@ -722,6 +821,128 @@ impl Reservation {
             .saturating_add(duration_from_nanos(total));
     }
 
+    // CBS density rule on resume: a preserved or blocked cycle may not keep
+    // more budget than its reservation density allows over the remaining time
+    // to `d`. When `q * P > Q * (d - now)` the cycle is abandoned and a fresh
+    // cycle starts at `now` with `q = Q` and `d = now + P`.
+    fn resume_cycle(&mut self, now: u128) {
+        let budget = u128::from(self.params.budget_nanos);
+        let period = u128::from(self.params.period_nanos);
+        let horizon = self.deadline.saturating_sub(now);
+        let density = u128::from(self.remaining).saturating_mul(period);
+        let allowed = budget.checked_mul(horizon);
+        if allowed.is_some_and(|allowed| density > allowed) {
+            self.start_fresh_cycle(now);
+        }
+    }
+
+    fn start_fresh_cycle(&mut self, now: u128) {
+        self.replenish_budget();
+        self.deadline = now.saturating_add(u128::from(self.params.deadline_nanos));
+        self.add_requested(1);
+    }
+
+    // Grants the nominal budget minus any carried overrun deficit. Debt is
+    // repaid from the budget before it becomes available to execute.
+    fn replenish_budget(&mut self) {
+        let budget = self.params.budget_nanos;
+        let repaid = budget.min(self.deficit);
+        self.deficit -= repaid;
+        self.remaining = budget - repaid;
+    }
+
+    fn note_job_wake(&mut self, now: u128) {
+        if self.job_deadline == 0 {
+            self.job_deadline = self.deadline;
+            self.job_missed = false;
+        } else {
+            self.sample_job_lateness(now, true);
+        }
+    }
+
+    // Lateness is sampled against the unfinished job's own deadline, which is
+    // tracked separately from the server replenishment deadline.
+    fn sample_job_lateness(&mut self, now: u128, count_miss: bool) {
+        if self.job_deadline == 0 || now <= self.job_deadline {
+            return;
+        }
+        let lateness = duration_from_nanos(now - self.job_deadline);
+        if lateness > self.stats.max_lateness {
+            self.stats.max_lateness = lateness;
+        }
+        if count_miss && !self.job_missed {
+            self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(1);
+            self.job_missed = true;
+        }
+    }
+
+    fn close_job(&mut self, now: u128) {
+        if self.job_deadline == 0 {
+            return;
+        }
+        self.sample_job_lateness(now, true);
+        self.job_deadline = 0;
+        self.job_missed = false;
+    }
+
+    fn charge_budget(&mut self, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        self.stats.consumed = self
+            .stats
+            .consumed
+            .saturating_add(duration_from_nanos(amount));
+        let available = u128::from(self.remaining);
+        if amount >= available {
+            let overrun = amount - available;
+            self.remaining = 0;
+            self.deficit = self
+                .deficit
+                .saturating_add(u64::try_from(overrun).unwrap_or(u64::MAX));
+            let overrun_duration = duration_from_nanos(overrun);
+            if overrun_duration > self.stats.max_overrun {
+                self.stats.max_overrun = overrun_duration;
+            }
+        } else {
+            self.remaining -= amount as u64;
+        }
+        if self.remaining == 0 {
+            self.eligible_since = None;
+            if self.pending || self.running_owner {
+                self.state = ReservationState::Throttled;
+            } else {
+                self.state = ReservationState::Inactive;
+                self.deadline = 0;
+            }
+        }
+    }
+
+    // Services a cycle deadline crossed by an execution interval ending at
+    // `now`, after the portion before the boundary was charged to the old
+    // cycle. The pending job missed the boundary and the replenishment event
+    // was serviced past its time, so both are counted; the new cycle starts
+    // with any carried deficit repaid.
+    fn cross_boundary_in_account(&mut self, boundary: u128, now: u128) {
+        self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(1);
+        self.stats.missed_replenishments = self.stats.missed_replenishments.saturating_add(1);
+        if self.job_deadline != 0 {
+            self.job_missed = true;
+            let lateness = duration_from_nanos(now.saturating_sub(self.job_deadline));
+            if lateness > self.stats.max_lateness {
+                self.stats.max_lateness = lateness;
+            }
+        }
+        self.add_requested(1);
+        self.replenish_budget();
+        self.deadline = boundary.saturating_add(u128::from(self.params.period_nanos));
+        self.state = if self.remaining > 0 {
+            ReservationState::Running
+        } else {
+            ReservationState::Throttled
+        };
+    }
+
     // Heals every deadline boundary due by `now` in one arithmetic step.
     // Inclusive services a boundary exactly at `now`; strict leaves a
     // completion exactly at its deadline on time.
@@ -731,6 +952,7 @@ impl Reservation {
                 self.remaining = 0;
                 self.deadline = 0;
             }
+            self.record_blocked_job_deadline(now, inclusive);
             return;
         }
         let due = if inclusive {
@@ -739,6 +961,7 @@ impl Reservation {
             now > self.deadline
         };
         if !due {
+            self.sample_job_lateness(now, true);
             return;
         }
         if !self.pending {
@@ -746,6 +969,7 @@ impl Reservation {
             self.remaining = 0;
             self.eligible_since = None;
             self.deadline = 0;
+            self.record_blocked_job_deadline(now, inclusive);
             return;
         }
 
@@ -760,9 +984,9 @@ impl Reservation {
         let next_deadline = first_deadline.saturating_add(count.saturating_mul(period));
         let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
         self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(count_u64);
-        let lateness = duration_from_nanos(now.saturating_sub(first_deadline));
-        if lateness > self.stats.max_lateness {
-            self.stats.max_lateness = lateness;
+        if self.job_deadline != 0 {
+            self.job_missed = true;
+            self.sample_job_lateness(now, false);
         }
         let missed = if inclusive && last_boundary == now {
             count.saturating_sub(1)
@@ -773,11 +997,50 @@ impl Reservation {
         self.stats.missed_replenishments =
             self.stats.missed_replenishments.saturating_add(missed_u64);
         self.add_requested(count);
-        self.remaining = self.params.budget_nanos;
+        let was_running = self.state == ReservationState::Running;
+        let previously_eligible = self.remaining > 0 && self.state != ReservationState::Throttled;
+        self.replenish_budget();
         self.deadline = next_deadline;
-        if self.state != ReservationState::Running {
-            self.state = ReservationState::Active;
-            self.eligible_since = Some(last_boundary);
+        if was_running {
+            self.running_owner = true;
+            self.state = if self.remaining > 0 {
+                ReservationState::Running
+            } else {
+                ReservationState::Throttled
+            };
+        } else {
+            // A throttled reservation that is replenished has been switched
+            // out; it is eligible again but is no longer the running owner.
+            self.running_owner = false;
+            if self.remaining == 0 {
+                self.state = ReservationState::Throttled;
+                self.eligible_since = None;
+            } else {
+                self.state = ReservationState::Active;
+                // Preserve a continuously eligible reservation's timestamp;
+                // a throttled reservation's eligibility starts at the first
+                // due boundary, not the last skipped one.
+                if !previously_eligible || self.eligible_since.is_none() {
+                    self.eligible_since = Some(first_deadline);
+                }
+            }
+        }
+    }
+
+    // Records the original job deadline miss for blocked-but-unfinished work
+    // whose server cycle is inactive, and keeps lateness current.
+    fn record_blocked_job_deadline(&mut self, now: u128, inclusive: bool) {
+        self.sample_job_lateness(now, true);
+        let reached = if self.job_deadline == 0 {
+            false
+        } else if inclusive {
+            now >= self.job_deadline
+        } else {
+            now > self.job_deadline
+        };
+        if reached && !self.job_missed {
+            self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(1);
+            self.job_missed = true;
         }
     }
 }
@@ -806,18 +1069,19 @@ impl CpuAdmissions {
     /// Admits a reservation on this CPU after checking ownership and capacity.
     ///
     /// Admission rejects a profile pinned to another CPU, a duplicate
-    /// reservation id, a soft service claim, a full table, overflowing
-    /// admission arithmetic and any request that would make `sum(Q/P) > 0.80`
-    /// for this CPU. The ceiling leaves explicit room for kernel/IRQ work and
-    /// best-effort progress.
+    /// reservation id, a soft service claim, a full table and any request that
+    /// would make `sum(Q/P) > 0.80` for this CPU. The ceiling is checked
+    /// exactly with arbitrary-precision integer arithmetic, so ordinary
+    /// pairwise-coprime periods do not overflow an intermediate denominator.
+    /// The ceiling leaves explicit room for kernel/IRQ work and best-effort
+    /// progress.
     ///
     /// # Errors
     ///
     /// Returns [`ReservationError::WrongCpu`],
     /// [`ReservationError::DuplicateReservation`],
     /// [`ReservationError::TableFull`],
-    /// [`ReservationError::SoftClaimNotAdmitted`],
-    /// [`ReservationError::ParameterOverflow`] or
+    /// [`ReservationError::SoftClaimNotAdmitted`] or
     /// [`ReservationError::Oversubscribed`].
     pub fn admit(
         &mut self,
@@ -839,27 +1103,13 @@ impl CpuAdmissions {
             return Err(ReservationError::TableFull);
         }
         let reservation = Reservation::new(params, claim, profile)?;
-        let mut total = Fraction::ZERO;
-        for existing in self.reservations.values() {
-            let ratio = Fraction::new(
-                u128::from(existing.params.budget_nanos),
-                u128::from(existing.params.period_nanos),
-            );
-            total = total
-                .checked_add(ratio)
-                .ok_or(ReservationError::ParameterOverflow)?;
-        }
-        let candidate = Fraction::new(
-            u128::from(params.budget_nanos),
-            u128::from(params.period_nanos),
-        );
-        total = total
-            .checked_add(candidate)
-            .ok_or(ReservationError::ParameterOverflow)?;
-        if !total
-            .le_ratio(UTILIZATION_NUMERATOR, UTILIZATION_DENOMINATOR)
-            .ok_or(ReservationError::ParameterOverflow)?
-        {
+        let mut ratios: Vec<(u64, u64)> = self
+            .reservations
+            .values()
+            .map(|existing| (existing.params.budget_nanos, existing.params.period_nanos))
+            .collect();
+        ratios.push((params.budget_nanos, params.period_nanos));
+        if !utilization_within_ceiling(&ratios) {
             return Err(ReservationError::Oversubscribed);
         }
         self.reservations.insert(id, reservation);
@@ -882,9 +1132,18 @@ impl CpuAdmissions {
         self.reservations.get(&id)
     }
 
-    /// Returns the admitted reservation with `id` for state-machine events.
-    pub fn get_mut(&mut self, id: ReservationId) -> Option<&mut Reservation> {
-        self.reservations.get_mut(&id)
+    /// Returns a restricted handle to the admitted reservation with `id` for
+    /// state-machine events.
+    ///
+    /// The handle exposes only the event methods and read accessors of
+    /// [`Reservation`]; it cannot replace the admitted reservation, change its
+    /// parameters or profile, or reset its accounting. Replacement requires
+    /// removing and re-admitting the reservation so the per-CPU ceiling is
+    /// checked again.
+    pub fn get_mut(&mut self, id: ReservationId) -> Option<ReservationHandle<'_>> {
+        self.reservations
+            .get_mut(&id)
+            .map(|reservation| ReservationHandle { reservation })
     }
 
     /// Returns the number of admitted reservations.
@@ -911,52 +1170,252 @@ impl CpuAdmissions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Fraction {
-    numerator: u128,
-    denominator: u128,
+/// Restricted mutable handle to an admitted reservation.
+///
+/// This proxy exposes only the state-machine events and read accessors, so a
+/// caller cannot replace the admitted reservation, alter its parameters or
+/// pinned profile, or reset its spent budget without re-admission.
+///
+/// # Examples
+///
+/// A handle cannot replace the admission through assignment:
+///
+/// ```compile_fail
+/// use core::time::Duration;
+/// use ferric_sched_core::{
+///     CoreClass, CpuAdmissions, HardClaimSupport, LogicalCpuId, Reservation, ReservationId,
+///     ReservationParams, ReservationProfile, ServiceClaim, TopologyEpoch,
+/// };
+///
+/// let mut admissions = CpuAdmissions::new(LogicalCpuId::new(0));
+/// let profile = ReservationProfile::new(
+///     LogicalCpuId::new(0),
+///     CoreClass::Performance,
+///     TopologyEpoch::new(1),
+///     HardClaimSupport::NotEstablished,
+/// );
+/// let params = ReservationParams::new(
+///     Duration::from_nanos(4),
+///     Duration::from_nanos(10),
+///     Duration::from_nanos(10),
+/// )
+/// .unwrap();
+/// admissions
+///     .admit(ReservationId::new(1), params, ServiceClaim::Firm, profile)
+///     .unwrap();
+/// let wider = ReservationParams::new(
+///     Duration::from_nanos(8),
+///     Duration::from_nanos(10),
+///     Duration::from_nanos(10),
+/// )
+/// .unwrap();
+/// let replacement = Reservation::new(wider, ServiceClaim::Firm, profile).unwrap();
+/// *admissions.get_mut(ReservationId::new(1)).unwrap() = replacement;
+/// ```
+#[derive(Debug)]
+pub struct ReservationHandle<'a> {
+    reservation: &'a mut Reservation,
 }
 
-impl Fraction {
-    const ZERO: Self = Self {
-        numerator: 0,
-        denominator: 1,
-    };
+impl ReservationHandle<'_> {
+    /// Returns the reservation parameters.
+    pub const fn params(&self) -> ReservationParams {
+        self.reservation.params()
+    }
 
-    fn new(numerator: u128, denominator: u128) -> Self {
-        let divisor = gcd(numerator, denominator);
+    /// Returns the declared profile.
+    pub const fn profile(&self) -> ReservationProfile {
+        self.reservation.profile()
+    }
+
+    /// Returns the effective service claim.
+    pub const fn service_claim(&self) -> ServiceClaim {
+        self.reservation.service_claim()
+    }
+
+    /// Returns the current state.
+    pub const fn state(&self) -> ReservationState {
+        self.reservation.state()
+    }
+
+    /// Returns the remaining budget `q` in the current cycle.
+    pub const fn remaining(&self) -> Duration {
+        self.reservation.remaining()
+    }
+
+    /// Returns the absolute deadline `d` while a cycle is active.
+    pub const fn deadline(&self) -> Option<u128> {
+        self.reservation.deadline()
+    }
+
+    /// Returns whether the reservation is eligible for EDF selection.
+    pub const fn is_eligible(&self) -> bool {
+        self.reservation.is_eligible()
+    }
+
+    /// Returns the reservation's accounting counters.
+    pub const fn stats(&self) -> ReservationStats {
+        self.reservation.stats()
+    }
+
+    /// Wakes the reservation at monotonic time `now`.
+    pub fn wake(&mut self, now: u128) {
+        self.reservation.wake(now);
+    }
+
+    /// Dispatches the reservation from `Active` to `Running` at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReservationError::NotEligible`] under the same conditions as
+    /// [`Reservation::dispatch`].
+    pub fn dispatch(&mut self, now: u128) -> Result<(), ReservationError> {
+        self.reservation.dispatch(now)
+    }
+
+    /// Charges `elapsed` measured execution at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReservationError::NotRunning`] under the same conditions as
+    /// [`Reservation::account`].
+    pub fn account(&mut self, now: u128, elapsed: Duration) -> Result<(), ReservationError> {
+        self.reservation.account(now, elapsed)
+    }
+
+    /// Ends a running slice with an explicit yield at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReservationError::NotRunning`] under the same conditions as
+    /// [`Reservation::yield_now`].
+    pub fn yield_now(&mut self, now: u128) -> Result<(), ReservationError> {
+        self.reservation.yield_now(now)
+    }
+
+    /// Ends a running slice by blocking at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReservationError::NotRunning`] under the same conditions as
+    /// [`Reservation::block`].
+    pub fn block(&mut self, now: u128) -> Result<(), ReservationError> {
+        self.reservation.block(now)
+    }
+
+    /// Marks work done and the queue empty at `now`, becoming `Inactive`.
+    pub fn finish(&mut self, now: u128) {
+        self.reservation.finish(now);
+    }
+
+    /// Services deadline replenishment or budget expiry through `now`.
+    pub fn tick(&mut self, now: u128) {
+        self.reservation.tick(now);
+    }
+}
+
+// Exact check of `sum(budget_i / period_i) <= 4/5` with arbitrary-precision
+// integers, so pairwise-coprime periods whose product exceeds `u128` are
+// admitted without an intermediate-product overflow.
+fn utilization_within_ceiling(ratios: &[(u64, u64)]) -> bool {
+    let mut denominator = BigUint::one();
+    for &(_, period) in ratios {
+        denominator.mul_u64(period);
+    }
+    let mut numerator = BigUint::zero();
+    for (index, &(budget, _)) in ratios.iter().enumerate() {
+        let mut term = BigUint::one();
+        for (other_index, &(_, period)) in ratios.iter().enumerate() {
+            if other_index != index {
+                term.mul_u64(period);
+            }
+        }
+        term.mul_u64(budget);
+        numerator.add_assign(&term);
+    }
+    // sum <= UTILIZATION_NUMERATOR / UTILIZATION_DENOMINATOR
+    let mut left = numerator;
+    left.mul_u64(u64::try_from(UTILIZATION_DENOMINATOR).unwrap_or(u64::MAX));
+    let mut right = denominator;
+    right.mul_u64(u64::try_from(UTILIZATION_NUMERATOR).unwrap_or(u64::MAX));
+    left.le(&right)
+}
+
+// Little-endian limb vector for exact admission arithmetic. `alloc` is
+// already required by this module, and the limb count is bounded by the
+// reservation table size times the period width.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BigUint {
+    limbs: Vec<u64>,
+}
+
+impl BigUint {
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
+    fn one() -> Self {
         Self {
-            numerator: numerator / divisor,
-            denominator: denominator / divisor,
+            limbs: alloc::vec![1],
         }
     }
 
-    fn checked_add(self, other: Self) -> Option<Self> {
-        let common = gcd(self.denominator, other.denominator);
-        let left = other.denominator / common;
-        let right = self.denominator / common;
-        let numerator = self
-            .numerator
-            .checked_mul(left)?
-            .checked_add(other.numerator.checked_mul(right)?)?;
-        let denominator = self.denominator.checked_mul(left)?;
-        Some(Self::new(numerator, denominator))
+    fn mul_u64(&mut self, factor: u64) {
+        let factor = u128::from(factor);
+        let mut carry = 0u128;
+        for limb in &mut self.limbs {
+            let product = u128::from(*limb) * factor + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
+        if carry != 0 {
+            self.limbs.push(carry as u64);
+        }
+        self.trim();
     }
 
-    fn le_ratio(self, numerator: u128, denominator: u128) -> Option<bool> {
-        let lhs = self.numerator.checked_mul(denominator)?;
-        let rhs = self.denominator.checked_mul(numerator)?;
-        Some(lhs <= rhs)
+    fn add_assign(&mut self, other: &Self) {
+        if self.limbs.len() < other.limbs.len() {
+            self.limbs.resize(other.limbs.len(), 0);
+        }
+        let mut carry = 0u128;
+        for (index, other_limb) in other.limbs.iter().enumerate() {
+            let sum = u128::from(self.limbs[index]) + u128::from(*other_limb) + carry;
+            self.limbs[index] = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut index = other.limbs.len();
+        while carry != 0 {
+            if index == self.limbs.len() {
+                self.limbs.push(carry as u64);
+                break;
+            }
+            let sum = u128::from(self.limbs[index]) + carry;
+            self.limbs[index] = sum as u64;
+            carry = sum >> 64;
+            index += 1;
+        }
+        self.trim();
     }
-}
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let remainder = a % b;
-        a = b;
-        b = remainder;
+    fn le(&self, other: &Self) -> bool {
+        match self.limbs.len().cmp(&other.limbs.len()) {
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            core::cmp::Ordering::Equal => self
+                .limbs
+                .iter()
+                .rev()
+                .cmp(other.limbs.iter().rev())
+                .is_le(),
+        }
     }
-    if a == 0 { 1 } else { a }
+
+    fn trim(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
 }
 
 fn nanos_u64(value: Duration) -> Result<u64, ReservationError> {
@@ -1100,18 +1559,21 @@ mod tests {
             reservation.dispatch(4),
             Err(ReservationError::NotEligible(ReservationState::Throttled))
         );
-        assert_eq!(
-            reservation.account(4, Duration::from_nanos(1)),
-            Err(ReservationError::NotRunning(ReservationState::Throttled))
-        );
+        // Execution still in the nonpreemptible section is charged after the
+        // budget-expiry interrupt throttled the reservation.
+        assert_eq!(reservation.account(4, Duration::from_nanos(1)), Ok(()));
+        assert_eq!(reservation.stats().consumed(), Duration::from_nanos(4));
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(1));
 
         reservation.tick(9);
         assert_eq!(reservation.state(), ReservationState::Throttled);
         assert_eq!(reservation.remaining(), Duration::ZERO);
 
+        // The overrun deficit is repaid from the next replenishment before
+        // budget is granted again.
         reservation.tick(10);
         assert_eq!(reservation.state(), ReservationState::Active);
-        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
         assert_eq!(reservation.deadline(), Some(20));
         assert!(reservation.is_eligible());
         assert_eq!(reservation.stats().deadline_misses(), 1);
@@ -1119,7 +1581,7 @@ mod tests {
 
         reservation.dispatch(10).unwrap();
         reservation.account(11, Duration::from_nanos(1)).unwrap();
-        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
+        assert_eq!(reservation.remaining(), Duration::from_nanos(1));
     }
 
     #[test]
@@ -1346,7 +1808,11 @@ mod tests {
         assert_eq!(reservation.stats().deadline_misses(), 1);
         assert_eq!(reservation.stats().missed_replenishments(), 1);
         assert_eq!(reservation.stats().max_lateness(), Duration::from_nanos(2));
-        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(9));
+        // Execution is settled in its actual cycles: 10ns in the cycle ending
+        // at 10 with 3ns available overruns by 7ns, and the 2ns after the
+        // boundary are charged to the renewed cycle (0ns available after the
+        // deficit repayment).
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(7));
         assert_eq!(reservation.stats().consumed(), Duration::from_nanos(12));
         assert_eq!(reservation.stats().requested(), Duration::from_nanos(6));
     }
@@ -1396,24 +1862,29 @@ mod tests {
             Err(ReservationError::NotEligible(ReservationState::Active))
         );
 
+        // Resuming the blocked cycle applies the CBS density check:
+        // q=2, P=10, d-now=4 gives 20 > 3*4, so the cycle resets to q=Q and
+        // d=now+P.
         reservation.wake(6);
         assert!(reservation.is_eligible());
-        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
-        assert_eq!(reservation.deadline(), Some(10));
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(16));
         reservation.dispatch(6).unwrap();
         reservation.block(7).unwrap();
 
         reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        reservation.tick(16);
         assert_eq!(reservation.state(), ReservationState::Inactive);
         assert_eq!(reservation.remaining(), Duration::ZERO);
         assert_eq!(reservation.deadline(), None);
 
         // A release after the blocked cycle becomes inactive starts fresh with
         // Q and a new deadline instead of amplifying budget.
-        reservation.wake(12);
+        reservation.wake(18);
         assert_eq!(reservation.state(), ReservationState::Active);
         assert_eq!(reservation.remaining(), Duration::from_nanos(3));
-        assert_eq!(reservation.deadline(), Some(22));
+        assert_eq!(reservation.deadline(), Some(28));
     }
 
     #[test]
@@ -1423,19 +1894,24 @@ mod tests {
         reservation.dispatch(0).unwrap();
         reservation.account(1, Duration::from_nanos(1)).unwrap();
         reservation.block(1).unwrap();
-        for now in [2, 3, 4] {
+        // Resuming from a block applies the CBS density check: at now=2 the
+        // preserved q=3 over d-now=8 passes, at now=3 q=3 over 7 fails and
+        // resets to q=4, d=13, and at now=4 resets to q=4, d=14.
+        for (now, remaining, deadline) in [(2, 3, 10), (3, 4, 13), (4, 4, 14)] {
             reservation.wake(now);
             assert!(reservation.remaining() <= Duration::from_nanos(4));
-            assert_eq!(reservation.remaining(), Duration::from_nanos(3));
-            assert_eq!(reservation.deadline(), Some(10));
+            assert_eq!(reservation.remaining(), Duration::from_nanos(remaining));
+            assert_eq!(reservation.deadline(), Some(deadline));
             reservation.dispatch(now).unwrap();
             reservation.block(now).unwrap();
         }
         reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        reservation.tick(14);
         assert_eq!(reservation.state(), ReservationState::Inactive);
-        reservation.wake(11);
+        reservation.wake(15);
         assert_eq!(reservation.remaining(), Duration::from_nanos(4));
-        assert_eq!(reservation.deadline(), Some(21));
+        assert_eq!(reservation.deadline(), Some(25));
     }
 
     #[test]
@@ -1739,5 +2215,251 @@ mod tests {
         assert_eq!(reservation.state(), ReservationState::Active);
         assert_eq!(reservation.remaining(), Duration::from_nanos(1));
         assert_eq!(reservation.deadline(), Some(u128::MAX));
+    }
+
+    #[test]
+    fn idle_and_blocked_resume_apply_cbs_density_check() {
+        let mut a = reservation(4, 20);
+        a.wake(0);
+        a.dispatch(0).unwrap();
+        a.account(1, Duration::from_nanos(1)).unwrap();
+        a.finish(1);
+        assert_eq!(a.remaining(), Duration::from_nanos(3));
+        // Resuming the idle cycle at 17 with q=3 and d=20 violates the CBS
+        // density: 3*20 > 4*(20-17), so A resets to q=Q and d=17+20=37.
+        a.wake(17);
+        assert_eq!(a.state(), ReservationState::Active);
+        assert_eq!(a.remaining(), Duration::from_nanos(4));
+        assert_eq!(a.deadline(), Some(37));
+
+        // B=(Q=3,P=5) has d=22; with A reset, EDF selects B and B completes
+        // on time despite total utilization 0.80.
+        let mut admissions = CpuAdmissions::new(LogicalCpuId::new(0));
+        let p = profile(0);
+        admissions
+            .admit(id(1), nanos(4, 20), ServiceClaim::Firm, p)
+            .unwrap();
+        admissions
+            .admit(id(2), nanos(3, 5), ServiceClaim::Firm, p)
+            .unwrap();
+        admissions.get_mut(id(1)).unwrap().wake(0);
+        admissions.get_mut(id(1)).unwrap().dispatch(0).unwrap();
+        admissions
+            .get_mut(id(1))
+            .unwrap()
+            .account(1, Duration::from_nanos(1))
+            .unwrap();
+        admissions.get_mut(id(1)).unwrap().finish(1);
+        admissions.get_mut(id(1)).unwrap().wake(17);
+        admissions.get_mut(id(2)).unwrap().wake(17);
+        assert_eq!(admissions.get(id(1)).unwrap().deadline(), Some(37));
+        assert_eq!(admissions.get(id(2)).unwrap().deadline(), Some(22));
+        assert_eq!(admissions.select(), Some(id(2)));
+        admissions.get_mut(id(2)).unwrap().dispatch(17).unwrap();
+        admissions
+            .get_mut(id(2))
+            .unwrap()
+            .account(20, Duration::from_nanos(3))
+            .unwrap();
+        admissions.get_mut(id(2)).unwrap().finish(20);
+        assert_eq!(admissions.get(id(2)).unwrap().stats().deadline_misses(), 0);
+
+        // The blocked wake path applies the same density check.
+        let mut blocked = reservation(4, 20);
+        blocked.wake(0);
+        blocked.dispatch(0).unwrap();
+        blocked.account(3, Duration::from_nanos(3)).unwrap();
+        blocked.block(3).unwrap();
+        assert_eq!(blocked.remaining(), Duration::from_nanos(1));
+        blocked.wake(17);
+        assert_eq!(blocked.remaining(), Duration::from_nanos(4));
+        assert_eq!(blocked.deadline(), Some(37));
+    }
+
+    #[test]
+    fn execution_after_budget_expiry_is_charged_until_switch_out() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.account(3, Duration::from_nanos(3)).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        // The running owner is retained separately from eligibility: a second
+        // charge for the nonpreemptible section is accepted and overruns.
+        assert_eq!(reservation.account(4, Duration::from_nanos(1)), Ok(()));
+        assert_eq!(reservation.stats().consumed(), Duration::from_nanos(4));
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(1));
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.deadline(), Some(10));
+        // The actual switch-out ends ownership; later charges are rejected.
+        reservation.block(4).unwrap();
+        assert_eq!(
+            reservation.account(5, Duration::from_nanos(1)),
+            Err(ReservationError::NotRunning(ReservationState::Active))
+        );
+    }
+
+    #[test]
+    fn charge_ending_at_deadline_stays_in_its_cycle_and_on_time_finish_is_not_a_miss() {
+        let mut reservation = reservation(4, 10);
+        reservation.wake(0);
+        reservation.dispatch(6).unwrap();
+        reservation.account(10, Duration::from_nanos(4)).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.deadline(), Some(10));
+        assert_eq!(reservation.stats().deadline_misses(), 0);
+        assert_eq!(reservation.stats().missed_replenishments(), 0);
+        assert_eq!(reservation.stats().consumed(), Duration::from_nanos(4));
+        reservation.finish(10);
+        assert_eq!(reservation.state(), ReservationState::Inactive);
+        assert_eq!(reservation.stats().deadline_misses(), 0);
+        assert_eq!(reservation.stats().missed_replenishments(), 0);
+        assert_eq!(reservation.stats().max_lateness(), Duration::ZERO);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), None);
+        assert_eq!(reservation.stats().requested(), Duration::from_nanos(4));
+    }
+
+    #[test]
+    fn overrun_deficit_is_carried_into_later_replenishments() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        // A 7-unit nonpreemptible slice in a 3/10 reservation overruns by 4.
+        reservation.account(7, Duration::from_nanos(7)).unwrap();
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(4));
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        reservation.tick(10);
+        // Replenishment repays the deficit instead of granting a full Q.
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.deadline(), Some(20));
+        // The 3ns budget repaid 3ns of the 4ns debt; the next replenishment
+        // pays the last 1ns and grants 2ns.
+        reservation.tick(20);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
+        assert_eq!(reservation.state(), ReservationState::Active);
+        reservation.dispatch(20).unwrap();
+        reservation.account(27, Duration::from_nanos(7)).unwrap();
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(5));
+        reservation.tick(30);
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+    }
+
+    #[test]
+    fn admission_requires_revalidation_to_replace_a_reservation() {
+        let mut admissions = CpuAdmissions::new(LogicalCpuId::new(0));
+        let p = profile(0);
+        admissions
+            .admit(id(1), nanos(4, 10), ServiceClaim::Firm, p)
+            .unwrap();
+        admissions
+            .admit(id(2), nanos(4, 10), ServiceClaim::Firm, p)
+            .unwrap();
+        {
+            let mut first = admissions.get_mut(id(1)).unwrap();
+            assert_eq!(first.params(), nanos(4, 10));
+            assert_eq!(first.profile(), p);
+            first.wake(0);
+            first.dispatch(0).unwrap();
+            first.account(1, Duration::from_nanos(1)).unwrap();
+            assert_eq!(first.remaining(), Duration::from_nanos(3));
+        }
+        // Replacing the admitted reservation requires remove + admit, which
+        // rechecks the ceiling and rejects a newly constructed 8/10 one.
+        admissions.remove(id(1)).unwrap();
+        assert_eq!(
+            admissions.admit(id(1), nanos(8, 10), ServiceClaim::Firm, p),
+            Err(ReservationError::Oversubscribed)
+        );
+    }
+
+    #[test]
+    fn unfinished_job_deadline_keeps_lateness_and_blocked_late_wake_reports_miss() {
+        let mut ticked = reservation(4, 10);
+        ticked.wake(0);
+        ticked.tick(10);
+        ticked.finish(13);
+        assert_eq!(ticked.stats().max_lateness(), Duration::from_nanos(3));
+        assert_eq!(ticked.stats().deadline_misses(), 1);
+
+        let mut direct = reservation(4, 10);
+        direct.wake(0);
+        direct.finish(13);
+        assert_eq!(direct.stats().max_lateness(), Duration::from_nanos(3));
+        assert_eq!(direct.stats().deadline_misses(), 1);
+        assert_eq!(direct.stats().missed_replenishments(), 1);
+
+        // Blocked-but-unfinished work keeps its original deadline across the
+        // inactive replenishment; a late I/O wake reports the miss.
+        let mut blocked = reservation(3, 10);
+        blocked.wake(0);
+        blocked.dispatch(0).unwrap();
+        blocked.account(1, Duration::from_nanos(1)).unwrap();
+        blocked.block(1).unwrap();
+        blocked.tick(10);
+        assert_eq!(blocked.state(), ReservationState::Inactive);
+        blocked.wake(12);
+        assert_eq!(blocked.state(), ReservationState::Active);
+        assert_eq!(blocked.deadline(), Some(22));
+        assert_eq!(blocked.stats().deadline_misses(), 1);
+        assert_eq!(blocked.stats().max_lateness(), Duration::from_nanos(2));
+        blocked.finish(15);
+        assert_eq!(blocked.stats().max_lateness(), Duration::from_nanos(5));
+    }
+
+    #[test]
+    fn replenishment_preserves_eligibility_start_and_throttled_uses_first_boundary() {
+        // Continuous eligibility: wake(0), dispatch(25) reports 25ns delay.
+        let mut continuous = reservation(3, 10);
+        continuous.wake(0);
+        continuous.dispatch(25).unwrap();
+        assert_eq!(
+            continuous.stats().max_dispatch_delay(),
+            Duration::from_nanos(25)
+        );
+
+        // A throttled reservation whose replenish event is delayed until 25:
+        // eligibility starts at the first due boundary (10), not the last (20).
+        let mut throttled = reservation(3, 10);
+        throttled.wake(0);
+        throttled.dispatch(0).unwrap();
+        throttled.account(3, Duration::from_nanos(3)).unwrap();
+        assert_eq!(throttled.state(), ReservationState::Throttled);
+        throttled.tick(25);
+        throttled.dispatch(25).unwrap();
+        assert_eq!(
+            throttled.stats().max_dispatch_delay(),
+            Duration::from_nanos(15)
+        );
+    }
+
+    #[test]
+    fn admission_handles_pairwise_coprime_periods_without_overflow() {
+        let mut admissions = CpuAdmissions::new(LogicalCpuId::new(0));
+        let p = profile(0);
+        let periods = [
+            1_000_000_007u64,
+            1_000_000_009,
+            1_000_000_021,
+            1_000_000_033,
+            1_000_000_087,
+        ];
+        for (index, period) in periods.into_iter().enumerate() {
+            let params = ReservationParams::new(
+                Duration::from_millis(1),
+                Duration::from_nanos(period),
+                Duration::from_nanos(period),
+            )
+            .unwrap();
+            admissions
+                .admit(id(index as u64), params, ServiceClaim::Firm, p)
+                .unwrap();
+        }
+        assert_eq!(admissions.len(), 5);
+        // The exact check still rejects going over the ceiling.
+        assert_eq!(
+            admissions.admit(id(99), nanos(8, 10), ServiceClaim::Firm, p),
+            Err(ReservationError::Oversubscribed)
+        );
     }
 }

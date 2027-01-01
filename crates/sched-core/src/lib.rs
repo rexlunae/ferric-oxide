@@ -98,8 +98,8 @@ pub use placement::{
 #[cfg(feature = "alloc")]
 pub use reservation::{
     CpuAdmissions, HardClaimSupport, MAX_RESERVATIONS_PER_CPU, Reservation, ReservationError,
-    ReservationId, ReservationParams, ReservationProfile, ReservationState, ReservationStats,
-    ServiceClaim,
+    ReservationHandle, ReservationId, ReservationParams, ReservationProfile, ReservationState,
+    ReservationStats, ServiceClaim,
 };
 #[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
