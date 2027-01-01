@@ -75,6 +75,10 @@
 //!     .account(100_000, Duration::from_micros(100))
 //!     .expect("running reservation accounts");
 //! assert_eq!(reservation.state(), ReservationState::Running);
+//! reservation
+//!     .account(1_000_000, Duration::from_micros(100))
+//!     .expect("execution ending at the deadline charges the old cycle");
+//! assert_eq!(reservation.remaining(), Duration::ZERO);
 //! reservation.tick(1_000_000);
 //! assert_eq!(reservation.remaining(), Duration::from_micros(200));
 //! ```
@@ -439,6 +443,10 @@ pub struct Reservation {
     /// `Throttled`. Execution after a budget-expiry interrupt is still charged
     /// until the actual switch-out.
     running_owner: bool,
+    /// True when `tick` reached a deadline boundary exactly at `now` while the
+    /// reservation was `Running`. Replenishment stays deferred so a charge or
+    /// completion ending at the boundary settles against the old cycle first.
+    boundary_deferred: bool,
     eligible_since: Option<u128>,
     /// Original absolute deadline of the unfinished job, kept separate from the
     /// server replenishment deadline [`Self::deadline`]. Zero means no job is
@@ -481,6 +489,7 @@ impl Reservation {
             deadline: 0,
             pending: false,
             running_owner: false,
+            boundary_deferred: false,
             eligible_since: None,
             job_deadline: 0,
             job_missed: false,
@@ -707,6 +716,11 @@ impl Reservation {
                 break;
             }
         }
+        if self.boundary_deferred && self.deadline != 0 && now >= self.deadline {
+            // A boundary at `now` deferred by `tick` is settled after the
+            // charge ending at it has been applied to the old cycle.
+            self.service_deadlines(now, true);
+        }
         self.sample_job_lateness(now, true);
         Ok(())
     }
@@ -790,6 +804,7 @@ impl Reservation {
         self.close_job(now);
         self.running_owner = false;
         self.pending = false;
+        self.boundary_deferred = false;
         self.eligible_since = None;
         if self.state != ReservationState::Inactive {
             self.state = ReservationState::Inactive;
@@ -803,14 +818,22 @@ impl Reservation {
         }
     }
 
-    /// Services deadline replenishment or budget expiry through `now`.
+    /// Services deadline replenishment through `now`.
     ///
     /// This is the single one-shot event hook for the reservation. Missed
     /// replenishments are counted and healed to the last boundary at or before
     /// `now` rather than queued; the next deadline is the first boundary after
-    /// `now`.
+    /// `now`. While the reservation is `Running`, a boundary exactly at `now`
+    /// stays pending until a charge or completion ending at that boundary is
+    /// settled against the old cycle, so replenishment does not discard unused
+    /// budget before that execution is accounted.
     pub fn tick(&mut self, now: u128) {
-        self.service_deadlines(now, true);
+        if self.state == ReservationState::Running && self.deadline != 0 && now >= self.deadline {
+            self.service_deadlines(now, false);
+            self.boundary_deferred = self.deadline != 0 && now == self.deadline;
+        } else {
+            self.service_deadlines(now, true);
+        }
     }
 
     fn add_requested(&mut self, cycles: u128) {
@@ -837,18 +860,23 @@ impl Reservation {
     }
 
     fn start_fresh_cycle(&mut self, now: u128) {
-        self.replenish_budget();
+        self.boundary_deferred = false;
+        self.replenish_budget(1);
         self.deadline = now.saturating_add(u128::from(self.params.deadline_nanos));
         self.add_requested(1);
     }
 
-    // Grants the nominal budget minus any carried overrun deficit. Debt is
-    // repaid from the budget before it becomes available to execute.
-    fn replenish_budget(&mut self) {
-        let budget = self.params.budget_nanos;
-        let repaid = budget.min(self.deficit);
-        self.deficit -= repaid;
-        self.remaining = budget - repaid;
+    // Grants the nominal budget for `cycles` consecutive replenishments,
+    // repaying carried overrun debt once per cycle before budget is granted.
+    // Only the final cycle's remaining budget is kept; unused budget from
+    // earlier cycles is discarded.
+    fn replenish_budget(&mut self, cycles: u128) {
+        let budget = u128::from(self.params.budget_nanos);
+        let debt_before_last = u128::from(self.deficit)
+            .saturating_sub(cycles.saturating_sub(1).saturating_mul(budget));
+        let repaid = budget.min(debt_before_last);
+        self.deficit = u64::try_from(debt_before_last - repaid).unwrap_or(u64::MAX);
+        self.remaining = u64::try_from(budget - repaid).unwrap_or(u64::MAX);
     }
 
     fn note_job_wake(&mut self, now: u128) {
@@ -934,7 +962,8 @@ impl Reservation {
             }
         }
         self.add_requested(1);
-        self.replenish_budget();
+        self.replenish_budget(1);
+        self.boundary_deferred = false;
         self.deadline = boundary.saturating_add(u128::from(self.params.period_nanos));
         self.state = if self.remaining > 0 {
             ReservationState::Running
@@ -952,6 +981,7 @@ impl Reservation {
                 self.remaining = 0;
                 self.deadline = 0;
             }
+            self.boundary_deferred = false;
             self.record_blocked_job_deadline(now, inclusive);
             return;
         }
@@ -969,6 +999,7 @@ impl Reservation {
             self.remaining = 0;
             self.eligible_since = None;
             self.deadline = 0;
+            self.boundary_deferred = false;
             self.record_blocked_job_deadline(now, inclusive);
             return;
         }
@@ -999,7 +1030,8 @@ impl Reservation {
         self.add_requested(count);
         let was_running = self.state == ReservationState::Running;
         let previously_eligible = self.remaining > 0 && self.state != ReservationState::Throttled;
-        self.replenish_budget();
+        self.replenish_budget(count);
+        self.boundary_deferred = false;
         self.deadline = next_deadline;
         if was_running {
             self.running_owner = true;
@@ -1009,9 +1041,10 @@ impl Reservation {
                 ReservationState::Throttled
             };
         } else {
-            // A throttled reservation that is replenished has been switched
-            // out; it is eligible again but is no longer the running owner.
-            self.running_owner = false;
+            // A throttled reservation that has not actually been switched out
+            // keeps its running owner across replenishment, so execution
+            // charged after the boundary is still accepted; its ownership ends
+            // only at yield, block or finish.
             if self.remaining == 0 {
                 self.state = ReservationState::Throttled;
                 self.eligible_since = None;
@@ -1308,7 +1341,7 @@ impl ReservationHandle<'_> {
         self.reservation.finish(now);
     }
 
-    /// Services deadline replenishment or budget expiry through `now`.
+    /// Services deadline replenishment through `now`.
     pub fn tick(&mut self, now: u128) {
         self.reservation.tick(now);
     }
@@ -2431,6 +2464,79 @@ mod tests {
             throttled.stats().max_dispatch_delay(),
             Duration::from_nanos(15)
         );
+    }
+
+    #[test]
+    fn running_owner_is_retained_across_replenishment() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.account(3, Duration::from_nanos(3)).unwrap();
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        reservation.tick(10);
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(3));
+        assert_eq!(reservation.deadline(), Some(20));
+        // The task was never switched out, so execution after the boundary is
+        // still charged against the replenished budget.
+        assert_eq!(reservation.account(11, Duration::from_nanos(1)), Ok(()));
+        assert_eq!(reservation.stats().consumed(), Duration::from_nanos(4));
+        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
+    }
+
+    #[test]
+    fn multi_boundary_replenishment_repays_deficit_per_serviced_cycle() {
+        let mut reservation = reservation(3, 10);
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        reservation.account(7, Duration::from_nanos(7)).unwrap();
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(4));
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+
+        reservation.tick(25);
+        // Two cycles were serviced: the first repays 3ns of the 4ns deficit and
+        // the second repays the last 1ns, leaving 2ns of the new budget.
+        assert_eq!(reservation.state(), ReservationState::Active);
+        assert_eq!(reservation.remaining(), Duration::from_nanos(2));
+        assert_eq!(reservation.deadline(), Some(30));
+        assert_eq!(reservation.stats().requested(), Duration::from_nanos(9));
+    }
+
+    #[test]
+    fn tick_at_deadline_settles_old_cycle_before_replenishing() {
+        let mut charged = reservation(4, 10);
+        charged.wake(0);
+        charged.dispatch(0).unwrap();
+        charged.tick(10);
+        // The boundary stays pending until execution ending at 10 is settled.
+        assert_eq!(charged.state(), ReservationState::Running);
+        assert_eq!(charged.deadline(), Some(10));
+        charged.account(10, Duration::from_nanos(4)).unwrap();
+        assert_eq!(charged.stats().consumed(), Duration::from_nanos(4));
+        assert_eq!(charged.remaining(), Duration::from_nanos(4));
+        assert_eq!(charged.deadline(), Some(20));
+        assert_eq!(charged.state(), ReservationState::Active);
+
+        // Completion exactly at the deadline is on time whether or not tick
+        // was called at the same time, matching account-then-finish.
+        let mut baseline = reservation(4, 10);
+        baseline.wake(0);
+        baseline.dispatch(0).unwrap();
+        baseline.account(10, Duration::from_nanos(4)).unwrap();
+        baseline.finish(10);
+        assert_eq!(baseline.stats().deadline_misses(), 0);
+
+        let mut ticked = reservation(4, 10);
+        ticked.wake(0);
+        ticked.dispatch(0).unwrap();
+        ticked.tick(10);
+        ticked.finish(10);
+        assert_eq!(ticked.state(), ReservationState::Inactive);
+        assert_eq!(ticked.stats().deadline_misses(), 0);
+        assert_eq!(ticked.stats().missed_replenishments(), 0);
+        assert_eq!(ticked.stats().max_lateness(), Duration::ZERO);
+        assert_eq!(ticked.remaining(), Duration::ZERO);
+        assert_eq!(ticked.deadline(), None);
     }
 
     #[test]
