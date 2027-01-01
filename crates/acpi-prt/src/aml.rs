@@ -135,7 +135,9 @@ pub(crate) fn roots_from_namespace(namespace: &Namespace) -> Result<Vec<RootBrid
             Some(_) => return Err(Error::UnresolvedSeg),
         };
         let Value::Package(items) = prt else {
-            return Err(Error::MalformedPrt("_PRT is not a Package"));
+            // A `Method(_PRT)` or other non-package value cannot be decoded
+            // statically; skip this bridge and keep routes from other bridges.
+            continue;
         };
         let entries = decode_prt(items)?;
         roots.push(RootBridge {
@@ -248,7 +250,7 @@ fn walk_term_list(
                     0x82 => {
                         let body = take_package(data, &mut pos, 2)?;
                         let (name, body_pos) = parse_name_string_at(body, 0)?;
-                        let path = join_path(prefix, &name, namespace)?;
+                        let path = declaration_path(prefix, &name)?;
                         namespace.ensure(&path);
                         let rest = body.get(body_pos..).ok_or(Error::Truncated)?;
                         walk_term_list(rest, &path, namespace, depth + 1)?;
@@ -362,19 +364,8 @@ fn as_u32(value: &Value) -> Option<u32> {
 }
 
 fn join_path(prefix: &str, name: &str, namespace: &Namespace) -> Result<String, Error> {
-    if let Some(rest) = name.strip_prefix('\\') {
-        return append_segments(&[], rest);
-    }
-    if name.starts_with('^') {
-        let mut segments = path_segments(prefix);
-        let mut rest = name;
-        while let Some(stripped) = rest.strip_prefix('^') {
-            rest = stripped;
-            if segments.pop().is_none() {
-                return Err(Error::InvalidName);
-            }
-        }
-        return append_segments(&segments, rest);
+    if let Some(path) = anchored_path(prefix, name)? {
+        return Ok(path);
     }
 
     let mut name_segments = Vec::new();
@@ -396,6 +387,31 @@ fn join_path(prefix: &str, name: &str, namespace: &Namespace) -> Result<String, 
         }
     }
     append_segments(&prefix_segments, name)
+}
+
+fn declaration_path(prefix: &str, name: &str) -> Result<String, Error> {
+    if let Some(path) = anchored_path(prefix, name)? {
+        return Ok(path);
+    }
+    append_segments(&path_segments(prefix), name)
+}
+
+fn anchored_path(prefix: &str, name: &str) -> Result<Option<String>, Error> {
+    if let Some(rest) = name.strip_prefix('\\') {
+        return append_segments(&[], rest).map(Some);
+    }
+    if name.starts_with('^') {
+        let mut segments = path_segments(prefix);
+        let mut rest = name;
+        while let Some(stripped) = rest.strip_prefix('^') {
+            rest = stripped;
+            if segments.pop().is_none() {
+                return Err(Error::InvalidName);
+            }
+        }
+        return append_segments(&segments, rest).map(Some);
+    }
+    Ok(None)
 }
 
 fn path_segments(path: &str) -> Vec<&str> {

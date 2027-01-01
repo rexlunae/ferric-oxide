@@ -167,7 +167,9 @@ matching the ACPI wildcard function (`0xFFFF`), and reports typed errors for
 malformed/truncated AML, unresolved `_BBN`/`_SEG` values, ambiguous
 segment/bus roots and unmatched queries; malformed input never panics.
 The parser does not evaluate AML methods, so a firmware `_PRT` implemented as a
-`Method` instead of a `Name` package is not decoded.
+`Method` instead of a `Name` package is not decoded; a root bridge whose `_PRT`
+is a method or other non-package value is skipped while other bridges still
+parse.
 
 Wiring `ferric-acpi-prt` into `pcid`'s `interrupt_map` construction on
 ACPI-only boots is a follow-up; issue #283 remains open until then. The crate

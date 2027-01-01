@@ -702,3 +702,60 @@ fn finding4_segments_ambiguity_and_deferred_prt_decoding() {
     assert_eq!(table.root_bridges()[0].path, "\\_SB.PCI0");
     assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x30)));
 }
+
+#[test]
+fn method_prt_bridge_is_skipped_without_blocking_static_bridges() {
+    let method_body = {
+        let mut body = name(relative_name("_HID"), int(0x080A_D041));
+        body.extend(method(relative_name("_PRT"), Vec::new()));
+        body
+    };
+    let static_body = {
+        let mut body = name(relative_name("_HID"), int(0x080A_D041));
+        body.extend(name(relative_name("_BBN"), int(1)));
+        body.extend(name(
+            relative_name("_PRT"),
+            package(1, &[gsi_entry(2, 0, 0, 0x20)]),
+        ));
+        body
+    };
+    let mut sb_body = device(relative_name("PCI0"), method_body);
+    sb_body.extend(device(relative_name("PCI1"), static_body));
+    let aml = scope(absolute_name("_SB"), sb_body);
+
+    let table = PrtTable::from_aml(&aml).expect("method bridge does not abort parse");
+    assert_eq!(table.root_bridges().len(), 1);
+    let root = &table.root_bridges()[0];
+    assert_eq!(root.path, "\\_SB.PCI1");
+    assert_eq!(root.entries().len(), 1);
+    assert_eq!(table.resolve(0, 1, 2, 0, Pin::IntA), Ok(Route::Gsi(0x20)));
+}
+
+#[test]
+fn nested_device_with_ancestor_name_keeps_both_prt_tables() {
+    let inner_body = {
+        let mut body = root_body(vec![gsi_entry(2, 0, 0, 0x20)]);
+        body.extend(name(relative_name("_BBN"), int(1)));
+        body
+    };
+    let outer_body = {
+        let mut body = root_body(vec![gsi_entry(1, 0, 0, 0x10)]);
+        body.extend(device(relative_name("PCI0"), inner_body));
+        body
+    };
+    let aml = scope(
+        absolute_name("_SB"),
+        device(relative_name("PCI0"), outer_body),
+    );
+
+    let table = PrtTable::from_aml(&aml).expect("nested device parses");
+    assert_eq!(table.root_bridges().len(), 2);
+    let outer = &table.root_bridges()[0];
+    let inner = &table.root_bridges()[1];
+    assert_eq!(outer.path, "\\_SB.PCI0");
+    assert_eq!(inner.path, "\\_SB.PCI0.PCI0");
+    assert_eq!(outer.entries().len(), 1);
+    assert_eq!(inner.entries().len(), 1);
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+    assert_eq!(table.resolve(0, 1, 2, 0, Pin::IntA), Ok(Route::Gsi(0x20)));
+}
