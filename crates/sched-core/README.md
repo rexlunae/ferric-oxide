@@ -76,7 +76,9 @@ first accepted transition wins, duplicate or contradictory transitions return
 typed errors, and `release` succeeds exactly once after a terminal outcome.
 `outcome` stays readable after release for a wake/resume path. The handle is
 deliberately not `Clone` or `Copy`, so one value carries the release right. The
-module is host-tested and not yet wired into the kernel's scheme paths.
+module is host-tested, and the kernel's blocked scheme call path binds it in
+`crates/kernel/src/scheme/completion.rs`; future waiters and ring teardown
+remain follow-up work.
 
 The kernel still owns runnable selection, affinity, locks, direct handoffs and
 architecture switching. Its wake-up lists remain lock-protected per-CPU state,
@@ -120,7 +122,9 @@ cancellation race with a single winner and single release, typed errors for
 every duplicate or contradictory transition (including double complete and
 double release), wake/resume outcome observation before and after release, and
 an acceptance test for #182's exactly-once completion and late-reply cleanup.
-They exercise the shared state machine, not the kernel's own scheme path. The
+They exercise the shared state machine; the kernel wrapper's blocked-call,
+cancellation-reply, single-release and stale-wake transitions are host-tested
+under `crates/kernel/tests/scheme_completion.rs`. The
 competing-task model selects independently of the kernel: it does not validate
 `select_next_context`, queue-key maintenance, direct physical handoffs or native
 fairness. Kernel priority writes still need wiring to the reweight event under

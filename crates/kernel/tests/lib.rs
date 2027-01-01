@@ -51,6 +51,8 @@ mod idle;
 mod records;
 #[path = "../src/context/reweight.rs"]
 mod reweight;
+#[cfg(test)]
+mod scheme_completion;
 #[path = "../src/sync/spin_wait.rs"]
 mod spin_wait;
 #[path = "../src/memory/tlb.rs"]

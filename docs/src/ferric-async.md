@@ -48,7 +48,7 @@ work, no hard real-time claim without a schedulability argument.
 | `userspace/base/drivers/executor` | Task spawning, ready queues, completion futures, event handling, `Hardware` trait for NVMe SQ/CQ | **Do not import.** It is `async`/await + `std::future::Future`-based, tied to user-space events, thread-local `LocalExecutor`, intrusive linked lists and driver hardware abstractions. Reuse its *ideas*: waker-vtable pattern, local ready queues with cross-thread notification, join/cancel handles. |
 | `userspace/base/drivers/storage/nvmed/percore.rs` | Per-CPU workers on one executor | Model per-CPU worker ownership after this; the kernel version is pinned workers, not thread-locals. |
 | `crates/kernel/src/scheme/ring/worker.rs` | Resolved file descriptions, caller credentials/address space, CQ reservation, cancel on close | Consumed as-is by the ring pilot ([#183]); the async backend reuses its request preparation, not its blocking waits. |
-| `crates/kernel/src/scheme/user.rs`, `WaitCondition` | Blocking scheme calls and waits | The future path adds a separate waiter representation ([#182]); blocking callers keep the legacy path and its direct-switch optimizations. |
+| `crates/kernel/src/scheme/user.rs`, `WaitCondition` | Blocking scheme calls and waits | The future path adds a separate waiter representation ([#182]); blocking callers keep the legacy path, its direct-switch optimizations, and owned completion tracking in `scheme/completion.rs`. |
 | `crates/sched-core`, `crates/kernel/src/context/switch.rs` | Active measured-time EEVDF accounting, kernel selection and wakeup infrastructure | `sched-core` holds accounting separately from executor state. Event-driven selection and shared deadline rearming remain [#187] work. |
 | `crates/ring`, `crates/iobench`, `crates/blkqueue` (A/B), `recipes/tests/ferric-ring-test`, `tools/ferric-trace` | Ring client, fio-style histograms, paired A/B, ring tests, trace tooling | Reused unchanged by the benchmarks ([#179], [#185]) and the pilot. |
 
@@ -186,6 +186,12 @@ explicit owner even when a future is dropped. The first host-testable slice of
 handler acknowledgement for cancellation after dispatch, commits one winning
 outcome for completion/cancellation races, and allows exactly one release; see
 [Scheme completion and cancellation ownership](./ferric-scheduler.md#scheme-completion-and-cancellation-ownership).
+The kernel's blocked scheme call path (`UserInner::call_inner` and its reply
+handler in `crates/kernel/src/scheme/user.rs`) wraps each waiting request in
+that state machine through `crates/kernel/src/scheme/completion.rs`'s
+`BlockedCall`, including handler-acknowledged cancellation and single release;
+nonblocking future waiters, ring completion messages and async teardown remain
+[#182] work.
 
 ## Feature catalog and coexistence
 

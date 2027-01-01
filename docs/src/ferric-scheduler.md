@@ -17,9 +17,10 @@ describe. The periodic PIT still schedules the kernel; `kernel.time.one_shot`
 provides continuous clocks and per-CPU one-shot hardware but nothing schedules
 from it, `crates/exec-core` is host-tested without a kernel binding, the
 `crates/sched-core` topology snapshot is prepared in PR [#475] without kernel
-discovery or placement wiring, and its `completion` module host-tests the
-scheme request completion and cancellation ownership state machine without a
-kernel scheme binding. This page claims no runtime, hardware or
+discovery or placement wiring, and its `completion` module is wired into the
+kernel's blocked scheme call path (`crates/kernel/src/scheme/completion.rs`);
+nonblocking future waiters and ring teardown remain follow-up work. This page
+claims no runtime, hardware or
 benchmark result; the proposed latency profiles below are finalized after the
 baseline characterization of [#179]/[#185], before candidate tuning.
 
@@ -978,9 +979,19 @@ after dispatch, awaiting handler acknowledgement), `Completed`, `Cancelled` and
 
 Host tests cover every transition, both race orders, duplicate actions and an
 acceptance test mirroring #182's exactly-once completion and late-reply
-cleanup. Wiring this state machine into `UserInner::call_inner`, response
-dispatch, future waiters, cancellation messages and teardown remains follow-up
-[#182] work; no kernel scheme path behaviour changes yet.
+cleanup. The kernel binds the state machine to the blocked scheme call path in
+`crates/kernel/src/scheme/completion.rs`: `BlockedCall` wraps a dispatched
+`SchemeRequest` in the waiting-request state. `UserInner::call_inner`
+dispatches the request when it enters the scheme queue and moves it to
+`CancelRequested` on a signal or spurious wake; `UserInner::respond` settles a
+handler reply as `Completed`, or acknowledges `CancelRequested` as `Cancelled`,
+then releases ownership exactly once. A stale wake or late reply on a settled
+or released request returns a typed error instead of re-arming the old owner,
+so a retained or blocked handler keeps ownership until its reply. Host tests in
+`crates/kernel/tests/scheme_completion.rs` cover the blocked-ownership,
+cancellation-with-reply, single-release and stale-wake transitions. Future
+waiters, ring completion and cancellation messages and nonblocking teardown
+remain follow-up [#182] work; legacy blocking caller behaviour is unchanged.
 
 ## Real-time class: partitioned EDF with CBS reservations
 

@@ -55,7 +55,8 @@
 //!
 //! The module is allocation-free, `no_std`, dependency-free and contains no
 //! `unsafe`. It defines the request-scoped ownership protocol for issue
-//! [#182]; wiring it to the kernel's blocking scheme path, ring futures,
+//! [#182]; the kernel's blocked scheme call path wraps it in
+//! `crates/kernel/src/scheme/completion.rs`, and wiring ring futures,
 //! cancellation messages and teardown remains follow-up work.
 //!
 //! [#182]: https://github.com/rexlunae/ferric-oxide/issues/182
