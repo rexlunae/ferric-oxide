@@ -7,6 +7,12 @@ description = "Per-CPU disk queue routing: which queue pair a disk request runs 
 
 [dependencies]
 
+[dev-dependencies]
+veritest = { git = "https://github.com/rexlunae/veritest.git", rev = "c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }
+
 [features]
 default = []
 ## The table of descriptor openers (`openers`) and the close gate (`order`), which need a

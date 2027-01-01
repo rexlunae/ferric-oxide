@@ -9,3 +9,9 @@ publish = false
 # No dependencies: the file system daemons (userspace/fatd, each its own workspace) build this
 # crate by path through a symlink, as with ferric-blocklayer.
 [dependencies]
+
+[dev-dependencies]
+veritest = { git = "https://github.com/rexlunae/veritest.git", rev = "c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }

@@ -37,6 +37,7 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(verify_contracts, feature(contracts))]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
@@ -76,6 +77,7 @@ pub enum QueuePolicy {
 
 impl QueuePolicy {
     /// The policy numbered `raw` in the [`abi`], or `None` for an unknown number.
+    #[cfg_attr(check_capabilities, cap::forbid_ambient_effects)]
     pub const fn from_raw(raw: u64) -> Option<Self> {
         match raw {
             0 => Some(Self::Adaptive),
@@ -87,6 +89,7 @@ impl QueuePolicy {
 
     /// Where a new request runs, given how many requests are already in flight (on any
     /// queue pair).
+    #[cfg_attr(check_capabilities, cap::forbid_ambient_effects)]
     pub const fn route(self, in_flight: usize) -> Route {
         match self {
             Self::Adaptive if in_flight == 0 => Route::Main,
@@ -103,6 +106,7 @@ impl QueuePolicy {
     /// costs two cross-CPU wake-ups, and the emulated controller serves its queues from one
     /// thread. So [`Adaptive`](Self::Adaptive) and [`MainQueue`](Self::MainQueue) are served
     /// one call at a time, which keeps every request on the receiving thread's pair.
+    #[cfg_attr(check_capabilities, cap::forbid_ambient_effects)]
     pub const fn serves_concurrently(self) -> bool {
         matches!(self, Self::Workers)
     }

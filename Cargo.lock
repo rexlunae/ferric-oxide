@@ -1284,6 +1284,9 @@ version = "0.1.0"
 [[package]]
 name = "ferric-blkqueue"
 version = "0.1.0"
+dependencies = [
+ "veritest",
+]
 
 [[package]]
 name = "ferric-blocklayer"
@@ -1379,6 +1382,9 @@ version = "0.1.0"
 [[package]]
 name = "ferric-fspath"
 version = "0.1.0"
+dependencies = [
+ "veritest",
+]
 
 [[package]]
 name = "ferric-fwcfg"
@@ -1551,6 +1557,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "simple_endian",
+ "veritest",
 ]
 
 [[package]]
@@ -5519,6 +5526,19 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "veritest"
+version = "0.1.0"
+source = "git+https://github.com/rexlunae/veritest.git?rev=c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432#c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432"
+dependencies = [
+ "veritest-macros",
+]
+
+[[package]]
+name = "veritest-macros"
+version = "0.1.0"
+source = "git+https://github.com/rexlunae/veritest.git?rev=c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432#c8fb1233e1567b0e4f6ecfd31279ba0a9a9ac432"
 
 [[package]]
 name = "version_check"
