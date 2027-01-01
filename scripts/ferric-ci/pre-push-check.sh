@@ -45,7 +45,7 @@ cd "$repo_root"
 
 # Same packages as the strict Clippy step in .github/workflows/host-tools.yml.
 packages=(
-    ferric-build ferric-config ferric-harness ferric-abi ferric-fwcfg
+    ferric-build ferric-config ferric-harness ferric-abi ferric-acpi-prt ferric-fwcfg
     ferric-aligned-buffer ferric-boot-time ferric-heap ferric-sched-core
     ferric-exec-core ferric-devicetree ferric-amdvi ferric-cet ferric-codecache
     ferric-hwrand ferric-irq ferric-netq ferric-nospec ferric-proc-creds

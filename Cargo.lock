@@ -1266,6 +1266,10 @@ name = "ferric-abi"
 version = "0.1.0"
 
 [[package]]
+name = "ferric-acpi-prt"
+version = "0.1.0"
+
+[[package]]
 name = "ferric-aligned-buffer"
 version = "0.1.0"
 

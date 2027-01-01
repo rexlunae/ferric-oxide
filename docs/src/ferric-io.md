@@ -139,12 +139,32 @@ implicit line numbering. When the bootloader hands the kernel a device tree,
 node in `/scheme/kernel.dtb`. On an ACPI-only aarch64 boot the bootloader
 provides only an ACPI descriptor (preferring a device tree when one exists), so
 `/scheme/kernel.dtb` is empty, `pcid` has no interrupt map, and devices get no
-legacy INTx route. ACPI `_PRT` routing is not implemented and is tracked in
-issue #283. If a mapping is missing, `pcid` refuses to invent a line number and
-leaves the function without a legacy interrupt line. MSI and MSI-X are not
-implemented on non-x86, so NVMe, xHCI and HDA controllers need the device-tree
-INTx route; with `QEMU_MACHINE=virt,acpi=off` the device-tree path is used
-directly.
+legacy INTx route. ACPI `_PRT` routing is not yet wired into `pcid` and is
+tracked in issue #283. If a mapping is missing, `pcid` refuses to invent a line
+number and leaves the function without a legacy interrupt line. MSI and MSI-X
+are not implemented on non-x86, so NVMe, xHCI and HDA controllers need the
+device-tree INTx route; with `QEMU_MACHINE=virt,acpi=off` the device-tree path
+is used directly.
+
+### ACPI `_PRT` tables
+
+`crates/acpi-prt` (`ferric-acpi-prt`, `no_std` with the default `alloc`
+feature) is the host-testable slice for the ACPI path. It walks a DSDT/SSDT
+AML byte stream (or a complete table with its 36-byte header) to find PCI root
+bridge devices whose `_HID` is `PNP0A03` or `PNP0A08`, reads the secondary bus
+from `_BBN` when present, and decodes each `Name(_PRT, Package(...))` entry.
+A decoded entry keeps the `Address` DWord, the pin (INTA through INTD) and
+either a GSI or a link-device name with its source index.
+`PrtTable::resolve(bus, device, function, pin)` returns that route, matching
+the ACPI wildcard function (`0xFFFF`), and reports typed errors for
+malformed/truncated AML and unmatched queries; malformed input never panics.
+The parser does not evaluate AML methods, so a firmware `_PRT` implemented as a
+`Method` instead of a `Name` package is not decoded.
+
+Wiring `ferric-acpi-prt` into `pcid`'s `interrupt_map` construction on
+ACPI-only boots is a follow-up; issue #283 remains open until then. The crate
+is host-tested by `cargo test -p ferric-acpi-prt` and the host-tools workflow
+checks its lints and documentation.
 
 ## Per-CPU interrupt delivery
 
