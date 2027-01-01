@@ -22,10 +22,13 @@
 //!
 //! Measured execution is charged in the cycles where it actually ran, split at
 //! every deadline boundary the interval crosses, so an execution ending at `d`
-//! stays in the cycle ending at `d`. A `tick` that services boundaries while a
-//! running owner is still unaccounted keeps the pre-service accounting state,
-//! so a later charge spanning those boundaries settles them again in the
-//! cycles where execution ran. The running owner is tracked separately from
+//! stays in the cycle ending at `d`. The crossed periods are settled in closed
+//! form, so the accounting cost does not grow with the span. A `tick` or `wake`
+//! that services boundaries while a running owner is still unaccounted keeps
+//! the pre-service accounting state, so a later charge spanning those
+//! boundaries settles them again in the cycles where execution ran, while the
+//! latest service time preserves replenishment already applied. The running
+//! owner is tracked separately from
 //! eligibility, so execution after a budget-expiry interrupt is still charged
 //! until the task yields, blocks or finishes. Overrun debt is carried as a
 //! deficit and repaid from later cycles before budget is granted again; a
@@ -483,11 +486,75 @@ struct DeferredTick {
     deficit: u64,
     cycle_repaid: u64,
     stats: ReservationStats,
-    /// Tick time whose boundary service must be applied again after replaying
-    /// a charge through the serviced intervals.
+    /// Latest tick or wake time whose boundary service must be applied again
+    /// after replaying a charge through the serviced intervals.
     service_now: u128,
     /// Whether a boundary exactly at `service_now` is serviced inclusively.
     inclusive: bool,
+}
+
+/// Closed-form result of settling `cycles` whole periods after the latest
+/// crossed replenishment.
+#[derive(Clone, Copy, Debug)]
+struct FullCycleSettlement {
+    remaining: u128,
+    deficit: u128,
+    repaid: u128,
+    max_overrun: u128,
+}
+
+// Charges `cycles` complete periods and replenishes after each one, in closed
+// form. `remaining` and `deficit` are the post-replenishment state: either
+// positive remaining budget with no deficit, or no budget with a carried
+// deficit. Whole-period overruns grow the deficit without bound, so the
+// transition is piecewise linear in the period-minus-budget excess.
+fn settle_full_cycles(
+    cycles: u128,
+    remaining: u128,
+    deficit: u128,
+    budget: u128,
+    period: u128,
+) -> FullCycleSettlement {
+    debug_assert!(cycles > 0);
+    debug_assert!(budget <= period);
+    let delta = period - budget;
+    let (remaining, deficit, repaid, max_overrun) = if delta == 0 {
+        if deficit == 0 && remaining > 0 {
+            let repaid = budget - remaining;
+            (remaining, 0, repaid, repaid)
+        } else {
+            (0, deficit, budget, budget)
+        }
+    } else if deficit > 0 {
+        let deficit = deficit.saturating_add(cycles.saturating_mul(delta));
+        (0, deficit, budget, period)
+    } else if remaining == 0 {
+        let deficit = cycles.saturating_mul(delta);
+        (0, deficit, budget, period)
+    } else {
+        let to_zero = remaining.div_ceil(delta);
+        if cycles < to_zero {
+            let overrun = budget
+                .saturating_sub(remaining)
+                .saturating_add(cycles.saturating_mul(delta));
+            (remaining - cycles * delta, 0, overrun, overrun)
+        } else if cycles == to_zero {
+            let overrun = budget
+                .saturating_add(to_zero.saturating_mul(delta))
+                .saturating_sub(remaining);
+            let deficit = to_zero.saturating_mul(delta).saturating_sub(remaining);
+            (0, deficit, budget, overrun)
+        } else {
+            let deficit = cycles.saturating_mul(delta).saturating_sub(remaining);
+            (0, deficit, budget, period)
+        }
+    };
+    FullCycleSettlement {
+        remaining,
+        deficit,
+        repaid,
+        max_overrun,
+    }
 }
 
 impl Reservation {
@@ -609,8 +676,17 @@ impl Reservation {
     /// pending work until replenishment rather than `Active`. If its deadline
     /// passed while blocked, replenishment made it inactive first, so this
     /// starts a new cycle while the unfinished job keeps its original deadline.
+    /// A replenishment serviced by a tick checkpoint is advanced to this wake
+    /// time so a later charge does not undo it.
     pub fn wake(&mut self, now: u128) {
         self.service_deadlines(now, true);
+        if self.running_owner
+            && let Some(deferred) = self.deferred_tick.as_mut()
+            && now >= deferred.service_now
+        {
+            deferred.service_now = now;
+            deferred.inclusive = true;
+        }
         match self.state {
             ReservationState::Inactive => {
                 if self.deadline != 0 && now < self.deadline {
@@ -689,10 +765,12 @@ impl Reservation {
     /// measured interval ending at `now` is split at every cycle deadline it
     /// crosses, each portion is charged to its own cycle, and an execution
     /// ending exactly at `d` stays in the cycle ending at `d` instead of being
-    /// moved into the renewed cycle. A boundary strictly before `now` that the
-    /// interval crosses is replenished after charging the earlier portion, and
-    /// its replenishment is reported as missed because it was serviced past its
-    /// time. Execution beyond the available budget is recorded as overrun and
+    /// moved into the renewed cycle. Crossed whole periods are settled in
+    /// closed form, so accounting does not loop once per period. A boundary
+    /// strictly before `now` that the interval crosses is replenished after
+    /// charging the earlier portion, and its replenishment is reported as
+    /// missed because it was serviced past its time. Execution beyond the
+    /// available budget is recorded as overrun and
     /// added to the deficit repaid from later replenishments. While this
     /// reservation is still the running owner (even after budget exhaustion
     /// turned the state to `Throttled`), subsequent charges are accepted until
@@ -709,49 +787,33 @@ impl Reservation {
         let elapsed_nanos = elapsed.as_nanos();
         let start = now.saturating_sub(elapsed_nanos);
         let replay = self.take_deferred_tick(start);
-        let mut extra = elapsed_nanos.saturating_sub(now);
-        let mut cursor = start;
-        let mut outstanding = elapsed_nanos;
+        let extra = elapsed_nanos.saturating_sub(now);
+        let outstanding = elapsed_nanos;
 
         // Deadlines strictly before the measured interval are healed before
         // charging; execution beginning at or after `d` belongs to the new
         // cycle.
-        if self.deadline != 0 && cursor >= self.deadline {
-            self.service_deadlines(cursor, true);
+        if self.deadline != 0 && start >= self.deadline {
+            self.service_deadlines(start, true);
         }
-        loop {
-            if self.deadline == 0 {
-                // Defensive: without a cycle deadline, charge the remainder to
-                // the current budget.
-                if outstanding > 0 {
-                    self.charge_budget(outstanding);
-                }
-                break;
+        if self.deadline == 0 {
+            // Defensive: without a cycle deadline, charge the remainder to
+            // the current budget.
+            if outstanding > 0 {
+                self.charge_budget(outstanding);
             }
-            let segment_end = now.min(self.deadline);
-            let wall = segment_end.saturating_sub(cursor);
-            let segment = wall.saturating_add(extra);
-            extra = 0;
-            if segment > 0 {
-                self.charge_budget(segment);
-                outstanding = outstanding.saturating_sub(segment);
-                cursor = cursor.saturating_add(wall);
+        } else if self.deadline >= now {
+            // The whole measured interval lies in the current cycle (or ends
+            // exactly at its deadline).
+            if outstanding > 0 {
+                self.charge_budget(outstanding);
             }
-            if cursor >= now || outstanding == 0 {
-                break;
-            }
-            // Execution continues past the cycle deadline: settle that
-            // boundary as a missed replenishment and continue in the new
-            // cycle.
-            let boundary = self.deadline;
-            self.cross_boundary_in_account(boundary, now);
-            if self.deadline <= boundary {
-                break;
-            }
+        } else {
+            self.charge_across_deadlines(now, start, extra);
         }
         if let Some((service_now, inclusive)) = replay {
-            // Re-apply the tick service that was deferred while the charge
-            // interval spanned the boundaries it had already serviced.
+            // Re-apply the latest tick or wake service that was deferred while
+            // the charge interval spanned the boundaries it had serviced.
             self.service_deadlines(service_now, inclusive);
         }
         if self.boundary_deferred && self.deadline != 0 && now >= self.deadline {
@@ -761,6 +823,72 @@ impl Reservation {
         }
         self.sample_job_lateness(now, true);
         Ok(())
+    }
+
+    // Settles a charge whose interval ends at `now` after one or more cycle
+    // deadlines. Every crossed boundary strictly before `now` is applied in
+    // closed form: the first and last partial cycles are charged directly and
+    // the whole periods between them are folded into one arithmetic step, so
+    // accounting is constant time in the number of crossed periods.
+    fn charge_across_deadlines(&mut self, now: u128, start: u128, extra: u128) {
+        let period = u128::from(self.params.period_nanos);
+        let budget = u128::from(self.params.budget_nanos);
+        let first_deadline = self.deadline;
+        let boundaries = ((now - 1) - first_deadline) / period + 1;
+        let last_boundary = first_deadline.saturating_add((boundaries - 1).saturating_mul(period));
+        let first_segment = first_deadline.saturating_sub(start).saturating_add(extra);
+        let final_segment = now.saturating_sub(last_boundary);
+        self.charge_budget(first_segment);
+
+        // All crossed boundaries are strictly before `now`, so each one missed
+        // its deadline, missed its replenishment event and samples the same
+        // job lateness.
+        let boundaries_u64 = u64::try_from(boundaries).unwrap_or(u64::MAX);
+        self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(boundaries_u64);
+        self.stats.missed_replenishments = self
+            .stats
+            .missed_replenishments
+            .saturating_add(boundaries_u64);
+        if self.job_deadline != 0 {
+            self.job_missed = true;
+            let lateness = duration_from_nanos(now.saturating_sub(self.job_deadline));
+            if lateness > self.stats.max_lateness {
+                self.stats.max_lateness = lateness;
+            }
+        }
+        self.add_requested(boundaries);
+
+        let repaid = budget.min(u128::from(self.deficit));
+        let mut remaining = budget - repaid;
+        let mut deficit = u128::from(self.deficit) - repaid;
+        let mut cycle_repaid = repaid;
+        let cycles = boundaries - 1;
+        if cycles > 0 {
+            self.stats.consumed = self
+                .stats
+                .consumed
+                .saturating_add(duration_from_wide_nanos(cycles.saturating_mul(period)));
+            let settled = settle_full_cycles(cycles, remaining, deficit, budget, period);
+            remaining = settled.remaining;
+            deficit = settled.deficit;
+            cycle_repaid = settled.repaid;
+            let overrun = duration_from_nanos(settled.max_overrun);
+            if overrun > self.stats.max_overrun {
+                self.stats.max_overrun = overrun;
+            }
+            self.eligible_since = None;
+        }
+        self.remaining = u64::try_from(remaining).unwrap_or(u64::MAX);
+        self.deficit = u64::try_from(deficit).unwrap_or(u64::MAX);
+        self.cycle_repaid = u64::try_from(cycle_repaid).unwrap_or(u64::MAX);
+        self.boundary_deferred = false;
+        self.deadline = first_deadline.saturating_add(boundaries.saturating_mul(period));
+        self.state = if self.remaining > 0 {
+            ReservationState::Running
+        } else {
+            ReservationState::Throttled
+        };
+        self.charge_budget(final_segment);
     }
 
     // Restores the pre-tick accounting state when a charge interval starts
@@ -958,7 +1086,7 @@ impl Reservation {
         self.stats.requested = self
             .stats
             .requested
-            .saturating_add(duration_from_nanos(total));
+            .saturating_add(duration_from_wide_nanos(total));
     }
 
     // CBS density rule on resume: a preserved or blocked cycle may not keep
@@ -1065,32 +1193,6 @@ impl Reservation {
                 self.deadline = 0;
             }
         }
-    }
-
-    // Services a cycle deadline crossed by an execution interval ending at
-    // `now`, after the portion before the boundary was charged to the old
-    // cycle. The pending job missed the boundary and the replenishment event
-    // was serviced past its time, so both are counted; the new cycle starts
-    // with any carried deficit repaid.
-    fn cross_boundary_in_account(&mut self, boundary: u128, now: u128) {
-        self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(1);
-        self.stats.missed_replenishments = self.stats.missed_replenishments.saturating_add(1);
-        if self.job_deadline != 0 {
-            self.job_missed = true;
-            let lateness = duration_from_nanos(now.saturating_sub(self.job_deadline));
-            if lateness > self.stats.max_lateness {
-                self.stats.max_lateness = lateness;
-            }
-        }
-        self.add_requested(1);
-        self.replenish_budget(1);
-        self.boundary_deferred = false;
-        self.deadline = boundary.saturating_add(u128::from(self.params.period_nanos));
-        self.state = if self.remaining > 0 {
-            ReservationState::Running
-        } else {
-            ReservationState::Throttled
-        };
     }
 
     // Heals every deadline boundary due by `now` in one arithmetic step.
@@ -1578,6 +1680,18 @@ fn nanos_u64(value: Duration) -> Result<u64, ReservationError> {
 
 fn duration_from_nanos(nanos: u128) -> Duration {
     Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+}
+
+// Converts accumulated nanosecond counts without the per-value `u64`
+// nanosecond clamp, saturating only at `Duration::MAX`.
+fn duration_from_wide_nanos(nanos: u128) -> Duration {
+    const NANOS_PER_SECOND: u128 = 1_000_000_000;
+    let seconds = nanos / NANOS_PER_SECOND;
+    if seconds > u128::from(u64::MAX) {
+        Duration::MAX
+    } else {
+        Duration::new(seconds as u64, (nanos % NANOS_PER_SECOND) as u32)
+    }
 }
 
 #[cfg(test)]
@@ -2752,6 +2866,64 @@ mod tests {
         ticked.tick(80);
         assert_eq!(ticked.state(), ReservationState::Active);
         assert_eq!(ticked.remaining(), Duration::from_nanos(2));
+    }
+
+    #[test]
+    fn charge_spanning_half_a_billion_serviced_periods_settles_in_closed_form() {
+        let params = ReservationParams::new(
+            Duration::from_nanos(1),
+            Duration::from_nanos(2),
+            Duration::from_nanos(2),
+        )
+        .unwrap();
+        let mut reservation = Reservation::new(params, ServiceClaim::Firm, profile(0)).unwrap();
+        reservation.wake(0);
+        reservation.dispatch(0).unwrap();
+        let now = 1_000_000_000u128;
+        reservation.tick(now);
+        reservation.account(now, Duration::from_secs(1)).unwrap();
+
+        assert_eq!(reservation.stats().consumed(), Duration::from_secs(1));
+        assert_eq!(reservation.remaining(), Duration::ZERO);
+        assert_eq!(reservation.deadline(), Some(now + 2));
+        assert_eq!(reservation.state(), ReservationState::Throttled);
+        assert_eq!(reservation.stats().deadline_misses(), 500_000_000);
+        assert_eq!(reservation.stats().missed_replenishments(), 499_999_999);
+        assert_eq!(
+            reservation.stats().requested(),
+            Duration::from_nanos(500_000_001)
+        );
+        assert_eq!(
+            reservation.stats().max_lateness(),
+            Duration::from_nanos(999_999_998)
+        );
+        assert_eq!(reservation.stats().max_overrun(), Duration::from_nanos(2));
+        assert_eq!(reservation.deficit, 499_999_999);
+    }
+
+    #[test]
+    fn accounting_after_tick_and_wake_preserves_wake_replenishment() {
+        let mut ticked = reservation(3, 10);
+        ticked.wake(0);
+        ticked.dispatch(0).unwrap();
+        ticked.account(3, Duration::from_nanos(3)).unwrap();
+        ticked.tick(10);
+        ticked.wake(20);
+        ticked.account(20, Duration::from_nanos(17)).unwrap();
+        ticked.finish(20);
+        ticked.wake(21);
+
+        let mut baseline = reservation(3, 10);
+        baseline.wake(0);
+        baseline.dispatch(0).unwrap();
+        baseline.account(3, Duration::from_nanos(3)).unwrap();
+        baseline.wake(20);
+        baseline.account(20, Duration::from_nanos(17)).unwrap();
+        baseline.finish(20);
+        baseline.wake(21);
+
+        assert_eq!(ticked.deadline(), Some(30));
+        assert_eq!(ticked.deadline(), baseline.deadline());
     }
 
     #[test]
