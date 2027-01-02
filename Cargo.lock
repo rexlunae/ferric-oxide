@@ -5529,18 +5529,18 @@ dependencies = [
 
 [[package]]
 name = "veritest"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f4b412a3905faf88bfa250ea4d9bf508e32f406769a5877aee7eeea5b61ba4d"
+checksum = "83f65019e3134199447cd90fcde1b1227200672d0c4fa3e46eeae41e9f9d390d"
 dependencies = [
  "veritest-macros",
 ]
 
 [[package]]
 name = "veritest-macros"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e27917186c91626f61f696e55d607361414f7b324f1a61dcb9d2ef0544ac22d"
+checksum = "8caef87f214fe3dcd9a89ad025678f798dc388a68152b56778f93766875bcfe8"
 
 [[package]]
 name = "version_check"

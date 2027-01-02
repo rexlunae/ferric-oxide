@@ -6,9 +6,10 @@ license = "MIT"
 description = "Per-CPU disk queue routing: which queue pair a disk request runs on, and the call that chooses the policy"
 
 [dependencies]
+veritest = { version = "0.1.1", default-features = false }
 
 [dev-dependencies]
-veritest = "0.1"
+veritest = "0.1.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }

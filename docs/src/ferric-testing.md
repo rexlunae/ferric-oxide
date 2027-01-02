@@ -200,6 +200,20 @@ data OpenSSL encrypted, with reads that start and end inside sectors, wrong
 passphrases, missing or duplicate PVs, PVs of two groups and a device cut short.
 CI checks each feature combination and a bare-metal build.
 
+### Runtime contracts, property tests and model checks (`veritest`)
+
+`ferric-fspath`, `ferric-blkqueue` and `ferric-ring` depend on `veritest`
+(`default-features = false`, zero external dependencies) for `no_std`
+Design-by-Contract attributes (`#[veritest::requires]`,
+`#[veritest::ensures]` with optional `old(...)` snapshots, and
+`#[veritest::invariant]` on `impl` blocks) covering path normalization and
+inode derivation, queue policy routing and command-identifier accounting, and
+ring queue indices and slot reservation. Contract assertions run under
+`cfg(any(test, debug_assertions))` and compile out in release builds. The
+same crates' `tests/veritest_*.rs` integration suites run seeded
+`#[veritest::property]` and `#[veritest::model_check]` checks against those
+APIs during `cargo test`.
+
 ## Kernel helper tests
 
 Kernel algorithms that do not touch hardware have a host test package at

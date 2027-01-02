@@ -889,6 +889,9 @@ version = "0.1.0"
 [[package]]
 name = "ferric-blkqueue"
 version = "0.1.0"
+dependencies = [
+ "veritest",
+]
 
 [[package]]
 name = "ferric-iommu"
@@ -934,6 +937,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "veritest",
 ]
 
 [[package]]
@@ -2805,6 +2809,21 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "veritest"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83f65019e3134199447cd90fcde1b1227200672d0c4fa3e46eeae41e9f9d390d"
+dependencies = [
+ "veritest-macros",
+]
+
+[[package]]
+name = "veritest-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8caef87f214fe3dcd9a89ad025678f798dc388a68152b56778f93766875bcfe8"
 
 [[package]]
 name = "version-compare"

@@ -139,6 +139,7 @@ fn slot_base<E: Entry>(queue: &QueueLayout, index: u64) -> usize {
 }
 
 /// How far `ahead` is ahead of `behind`, if that is within `entries`.
+#[veritest::ensures(|ret| match ret { Some(d) => *d <= entries, None => true })]
 fn distance(ahead: u64, behind: u64, entries: u32) -> Option<u32> {
     ahead
         .checked_sub(behind)
@@ -209,6 +210,7 @@ impl<E: Entry> Producer<E> {
     ///
     /// [`PushError::Full`] when no slot is free, [`PushError::Ring`] when the queue cannot be
     /// used.
+    #[veritest::ensures(|ret| match ret { Ok(()) => self.tail == old(self.tail).wrapping_add(1), Err(_) => self.tail == old(self.tail) })]
     pub fn stage<M: Memory + ?Sized>(&mut self, mem: &M, entry: &E) -> Result<(), PushError> {
         if self.free(mem)? == 0 {
             return Err(PushError::Full);
@@ -226,6 +228,7 @@ impl<E: Entry> Producer<E> {
     /// # Errors
     ///
     /// [`RingError::OutOfBounds`] when the memory has no tail word.
+    #[veritest::ensures(|ret| ret.is_err() || self.published == self.tail)]
     pub fn publish<M: Memory + ?Sized>(&mut self, mem: &M) -> Result<(), RingError> {
         word(mem, self.queue.tail)?.store(self.tail, Ordering::Release);
         self.published = self.tail;
@@ -237,6 +240,7 @@ impl<E: Entry> Producer<E> {
     /// # Errors
     ///
     /// As [`Producer::stage`] and [`Producer::publish`].
+    #[veritest::ensures(|ret| ret.is_err() || (self.tail == old(self.tail).wrapping_add(1) && self.published == self.tail))]
     pub fn push<M: Memory + ?Sized>(&mut self, mem: &M, entry: &E) -> Result<(), PushError> {
         self.stage(mem, entry)?;
         self.publish(mem)?;
@@ -257,6 +261,7 @@ pub struct Reserving<E> {
     reserved: u32,
 }
 
+#[veritest::invariant(self.reserved <= self.producer.queue().entries)]
 impl<E: Entry> Reserving<E> {
     /// An empty `queue` with nothing set aside.
     pub const fn new(queue: QueueLayout) -> Self {
@@ -277,6 +282,7 @@ impl<E: Entry> Reserving<E> {
     /// # Errors
     ///
     /// [`RingError`] when the consumer's head is corrupt or the memory too small.
+    #[veritest::ensures(|ret| match ret { Ok(true) => self.reserved == old(self.reserved) + count, Ok(false) | Err(_) => self.reserved == old(self.reserved) })]
     pub fn try_reserve<M: Memory + ?Sized>(
         &mut self,
         mem: &M,
@@ -291,6 +297,7 @@ impl<E: Entry> Reserving<E> {
     }
 
     /// Gives back `count` slots set aside for work that will not post after all.
+    #[veritest::ensures(self.reserved <= old(self.reserved))]
     pub fn unreserve(&mut self, count: u32) {
         self.reserved = self.reserved.saturating_sub(count);
     }
@@ -302,6 +309,7 @@ impl<E: Entry> Reserving<E> {
     ///
     /// [`PushError::Full`] when fewer slots are set aside than `entries` (nothing is written),
     /// [`PushError::Ring`] when the queue cannot be used.
+    #[veritest::ensures(|ret| match ret { Err(PushError::Full) => self.reserved == old(self.reserved), _ => u32::try_from(entries.len()).is_ok_and(|n| self.reserved + n == old(self.reserved)) })]
     pub fn post<M: Memory + ?Sized>(&mut self, mem: &M, entries: &[E]) -> Result<(), PushError> {
         let count = u32::try_from(entries.len()).map_err(|_| PushError::Full)?;
         if count > self.reserved {
@@ -381,6 +389,7 @@ impl<E: Entry> Consumer<E> {
     /// # Errors
     ///
     /// [`RingError::Overrun`] when fewer are pending, or as [`Consumer::pending`].
+    #[veritest::ensures(|ret| match ret { Ok(()) => self.head == old(self.head).wrapping_add(u64::from(count)), Err(_) => self.head == old(self.head) })]
     pub fn release<M: Memory + ?Sized>(&mut self, mem: &M, count: u32) -> Result<(), RingError> {
         let pending = self.pending(mem)?;
         if count > pending {
@@ -396,6 +405,7 @@ impl<E: Entry> Consumer<E> {
     /// # Errors
     ///
     /// As [`Consumer::pending`].
+    #[veritest::ensures(|ret| match ret { Ok(Some(_)) => self.head == old(self.head).wrapping_add(1), Ok(None) | Err(_) => self.head == old(self.head) })]
     pub fn pop<M: Memory + ?Sized>(&mut self, mem: &M) -> Result<Option<E>, RingError> {
         let entry = self.peek(mem, 0)?;
         if entry.is_some() {
