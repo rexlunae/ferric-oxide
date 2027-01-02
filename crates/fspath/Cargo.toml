@@ -6,12 +6,14 @@ license = "MIT"
 description = "Path normalization and path-derived inode numbers for scheme file system daemons, no_std"
 publish = false
 
-# No dependencies: the file system daemons (userspace/fatd, each its own workspace) build this
-# crate by path through a symlink, as with ferric-blocklayer.
+# Zero transitive dependencies (`veritest` with `default-features = false` provides only the
+# `no_std` contract proc macros): the file system daemons (userspace/fatd, ext4d) build this
+# crate by path through separate workspaces, as with ferric-blocklayer.
 [dependencies]
+veritest = { version = "0.1.1", default-features = false }
 
 [dev-dependencies]
-veritest = "0.1"
+veritest = "0.1.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(check_capabilities)', 'cfg(verify_contracts)'] }

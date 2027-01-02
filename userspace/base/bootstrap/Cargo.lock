@@ -85,6 +85,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "veritest",
 ]
 
 [[package]]
@@ -226,6 +227,7 @@ dependencies = [
  "plain",
  "redox-path",
  "redox_syscall",
+ "simple_endian",
 ]
 
 [[package]]
@@ -423,6 +425,21 @@ name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+
+[[package]]
+name = "veritest"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83f65019e3134199447cd90fcde1b1227200672d0c4fa3e46eeae41e9f9d390d"
+dependencies = [
+ "veritest-macros",
+]
+
+[[package]]
+name = "veritest-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8caef87f214fe3dcd9a89ad025678f798dc388a68152b56778f93766875bcfe8"
 
 [[package]]
 name = "winnow"

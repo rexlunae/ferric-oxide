@@ -34,6 +34,7 @@ pub struct CommandIds {
     in_flight: usize,
 }
 
+#[veritest::invariant(self.in_flight <= u16::MAX as usize)]
 impl CommandIds {
     /// Creates an empty identifier pool for one queue pair.
     pub const fn new() -> Self {
@@ -45,6 +46,7 @@ impl CommandIds {
     }
 
     /// Reserves an unused identifier, or returns `None` at the outstanding-command limit.
+    #[veritest::ensures(|ret| match ret { Some(_) => self.in_flight == old(self.in_flight) + 1, None => self.in_flight == old(self.in_flight) && self.in_flight == u16::MAX as usize })]
     pub fn allocate(&mut self) -> Option<u16> {
         if self.in_flight == u16::MAX as usize {
             return None;
@@ -66,6 +68,7 @@ impl CommandIds {
     ///
     /// A `false` result indicates an unknown or duplicate completion. Submission-ring
     /// consumption and cancellation of a waiting future must not release an identifier.
+    #[veritest::ensures(|ret| if *ret { self.in_flight == old(self.in_flight) - 1 } else { self.in_flight == old(self.in_flight) })]
     pub fn release(&mut self, id: u16) -> bool {
         let word = &mut self.occupied[usize::from(id) / WORD_BITS];
         let bit = 1 << (usize::from(id) % WORD_BITS);

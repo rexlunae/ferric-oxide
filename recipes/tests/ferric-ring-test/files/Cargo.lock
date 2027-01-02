@@ -17,6 +17,7 @@ name = "ferric-ring"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "veritest",
 ]
 
 [[package]]
@@ -62,3 +63,18 @@ checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
+
+[[package]]
+name = "veritest"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83f65019e3134199447cd90fcde1b1227200672d0c4fa3e46eeae41e9f9d390d"
+dependencies = [
+ "veritest-macros",
+]
+
+[[package]]
+name = "veritest-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8caef87f214fe3dcd9a89ad025678f798dc388a68152b56778f93766875bcfe8"

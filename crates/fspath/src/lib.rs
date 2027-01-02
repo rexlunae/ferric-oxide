@@ -38,6 +38,7 @@ pub const ROOT_INO: u64 = 2;
 /// `path` resolved against the directory `start` (both from the root), with `.` and `..`
 /// resolved as text and no empty components. The result starts with `/`; `..` at the root
 /// stays at the root. An absolute `path` ignores `start`.
+#[veritest::ensures(|ret| ret.starts_with('/') && !ret.contains("//") && (ret.as_str() == "/" || !ret.ends_with('/')))]
 pub fn normalize(start: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let full = if path.starts_with('/') {
@@ -63,6 +64,7 @@ pub fn normalize(start: &str, path: &str) -> String {
 /// 64-bit FNV-1a hash of the path with the top bit set, clear of the small numbers file
 /// systems reserve, for the rest. Different paths can collide only as 63-bit hashes do, and
 /// two paths to one file (hard links) get different numbers.
+#[veritest::ensures(|ret| if path == "/" { *ret == ROOT_INO } else { *ret >= (1u64 << 63) })]
 pub fn path_ino(path: &str) -> u64 {
     if path == "/" {
         return ROOT_INO;
