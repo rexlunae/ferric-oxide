@@ -60,9 +60,15 @@ host and for `x86_64-unknown-redox`.
 ### Local pre-push gate
 
 `scripts/ferric-ci/pre-push-check.sh` runs the fast host gate locally:
-`cargo fmt --all --check`, strict Clippy and Rustdoc for the Ferric
+`cargo fmt --all --check`, the kernel helper format check
+(`cargo fmt --manifest-path crates/kernel/tests/Cargo.toml -p ferric-kernel-tests --check`),
+strict Clippy and Rustdoc for the Ferric
 tools/libraries packages in `host-tools.yml`, and their `cargo test --locked`
-runs. It stops at the first failure and prints a per-step PASS/FAIL summary.
+runs. The kernel helper format step mirrors the "Kernel helper format" step in
+`kernel-lints.yml`; it is separate from the root check because
+`crates/kernel/rustfmt.toml` sets `style_edition = 2015`, which root
+`cargo fmt --all` does not apply to the kernel tree. It stops at the first
+failure and prints a per-step PASS/FAIL summary.
 Use it before pushing host-workspace changes. `--full` adds
 `cargo test --locked --workspace`; use that when the change touches shared
 crates or the workspace as a whole. Neither mode builds an image or boots QEMU.
