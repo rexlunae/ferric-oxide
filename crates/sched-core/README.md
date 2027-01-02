@@ -116,6 +116,25 @@ with `AlreadyHeld`), and restricts CBS replenishment (`replenish`) strictly to
 the reservation's registered `OwnerId`. The module is host-tested and not yet
 wired into the kernel scheduler, async workers or scheme IPC.
 
+Building on `reservation` and `propagation` behind the same `alloc` feature,
+the `inherit` module implements the next host-testable slice of issue
+[#190](https://github.com/rexlunae/ferric-oxide/issues/190):
+`InheritanceRegistry` tracks explicit serving-thread principals keyed by
+`OwnerId` with pinned `LogicalCpuId` and pre-donation `AmbientContext`,
+mediates move-only `DonationToken` donations on `WaitTarget::Lock` and
+`WaitTarget::SchemeQueue` targets with configurable bounds
+(`InheritanceLimits`, capped by `MAX_DONATION_DEPTH`, `MAX_DONORS_PER_OWNER`
+and `MAX_ACTIVE_DONATIONS`), resolves competing donors deterministically by
+`(eligibility_tier, absolute_deadline, relative_deadline, reservation_id)`
+without demoting a higher-urgency ambient reservation (falling back to the next
+eligible donor on throttling), rejects cross-CPU operations, cycles and
+concurrent fan-out fail-closed with typed `InheritanceError` values, charges
+execution through `ReservationHandle::account` only for the single unblocked
+terminal owner, and restores every donation exactly once on `Released`,
+`Cancelled`, `TimedOut` or `OwnerDied` (including bulk `release_target` and
+`owner_died` cleanup). The module is host-tested and not yet wired into the
+kernel scheduler, async workers, locks or scheme IPC.
+
 The kernel still owns runnable selection, affinity, locks, direct handoffs and
 architecture switching. Its wake-up lists remain lock-protected per-CPU state,
 and the kernel performs IPI delivery and run-queue admission; `wakeup` holds the
@@ -175,6 +194,17 @@ eviction), same-owner vs. different-owner nested calls, fail-closed rejection of
 same-CPU and cross-CPU concurrent acquires without double-charging, overrun
 deficit repayment and owner-only replenishment, plus red-green regressions for
 late-reply double-settlement and concurrent fan-out double-charging. The
+`inherit` tests cover single donation and ambient restoration, explicit
+serving-thread boosting on scheme queues without boosting unrelated workers,
+bottom-up and top-down nested donation chains with cycle and depth-limit
+rejection, deterministic multi-donor resolution across all four eligibility
+tiers and throttle fallback, ambient non-demotion, cancellation, timeout,
+bulk per-target release, mid-chain and waiter `owner_died` cleanup, fail-closed
+cross-CPU and concurrent fan-out rejection, configured and default depth/donor/
+active caps, admission revocation/change checks and bounded history eviction,
+plus red-green regressions verifying that double-restore never corrupts an
+owner's ambient context and a cancelled waiter never leaks its donation onto
+direct or transitive serving owners. The
 competing-task model selects independently of the kernel: it does not validate
 `select_next_context`, queue-key maintenance, direct physical handoffs or native
 fairness. Kernel priority writes still need wiring to the reweight event under

@@ -1245,8 +1245,61 @@ wiring:
 **Limits:** this module models the authority, hop-accounting, nesting,
 exclusivity and settlement invariants on the host only. Kernel wiring for RT
 async executor lanes, scheme request donation, serving-thread selection,
-priority/bandwidth-inheritance lock protocols, user-scheme ABI changes and
-in-guest latency validation remain follow-up [#190] work.
+user-scheme ABI changes and in-guest latency validation remain follow-up
+[#190] work.
+
+### Host-testable priority and bandwidth inheritance model
+
+The next host-testable [#190] slice lives in `ferric_sched_core::inherit`
+(behind the crate's `alloc` feature, alongside `reservation` and `propagation`,
+reusing `OwnerId`, `AmbientContext`, `CpuAdmissions` and `ReservationHandle`).
+It models priority and bandwidth inheritance for RT-accessed locks and scheme
+request queues on the host without touching kernel locks or scheme paths:
+
+- **Explicit serving-owner registry.** `InheritanceRegistry` registers each
+  serving thread by `OwnerId` with its pinned `LogicalCpuId` and pre-donation
+  `AmbientContext` (`BestEffort` or an admitted `Reservation(ReservationId)`).
+  Every `donate` call names the exact `serving_owner: OwnerId` and `WaitTarget`
+  (`WaitTarget::Lock` or `WaitTarget::SchemeQueue`), boosting only the actual
+  serving thread rather than an unrelated worker pool.
+- **Bounded transitive donation and deterministic multi-donor resolution.**
+  Transitive wait chains (`A -> B -> C`) propagate reservations up to the
+  configured `InheritanceLimits` (`1..=MAX_DONATION_DEPTH` hops and
+  `1..=MAX_DONORS_PER_OWNER` direct concurrent donors per owner, with a hard
+  cap of `MAX_ACTIVE_DONATIONS` simultaneous edges) while rejecting
+  self-donations and wait-for cycles (`CycleDetected`). Multiple competing
+  donors (plus the serving owner's own ambient reservation, if any) resolve
+  deterministically by the strict total key
+  `(eligibility_tier, absolute_deadline, relative_deadline, reservation_id)`:
+  eligible (`Active`/`Running` with budget) beats blocked-with-budget, which
+  beats `Throttled`, which beats `Inactive`; within a tier, earliest absolute
+  replenishment deadline wins, then shorter relative deadline `D`, then lowest
+  `ReservationId`. A lower-urgency waiter never demotes a higher-urgency
+  ambient reservation, and throttling falls back to the next eligible donor.
+- **Exactly-once restoration without leaks.** `restore` (consuming a move-only,
+  non-`Clone` `DonationToken` by reference), `release_target` (releasing all
+  waiters for one lock or scheme queue without touching other targets held by
+  the same server) and `owner_died` (tearing down every incoming and outgoing
+  donation involving a deceased owner) restore each donation exactly once for
+  `Released`, `Cancelled`, `TimedOut` or `OwnerDied`, returning every surviving
+  owner to its next donor or pre-donation `AmbientContext`. Restored donations
+  are recorded in a bounded cache (`MAX_RESTORED_HISTORY`) plus monotonic
+  `DonationId` bounds so double-restores permanently return
+  `InheritanceError::AlreadyRestored` without corrupting owner state.
+- **Fail-closed concurrency and single-charge accounting.** Each reservation
+  has at most one registered ambient owner and is pinned to one CPU; each owner
+  has at most one outgoing wait edge, and blocked owners cannot charge
+  execution (`OwnerBlocked`). Cross-CPU operations return
+  `CrossCpuNotAllowed`, concurrent fan-out donations return
+  `WaiterAlreadyBlocked`, and `charge_owner` debits the single winning
+  reservation once through `ReservationHandle::account` without double-charging
+  across transitive hops.
+
+**Limits:** this module models the serving-owner registry, bounded transitive
+donation, deterministic multi-donor resolution, fail-closed concurrency and
+exactly-once restoration invariants on the host only. Wiring it into kernel
+locks, scheme queues, context switching, user-scheme ABIs and in-guest
+priority-inversion benchmarks remains follow-up [#190] work.
 
 ## Topology, NUMA and capacity model
 
