@@ -2506,151 +2506,140 @@ impl Grant {
                 )
                 .map_err(|_| Error::new(ENOMEM));
             }
-            // Declared after `guard`, so every return drops (and flushes) it before `guard`
-            // releases the source address space's lock, as `Flusher::flush` requires. It holds
-            // the source remaps until then: the old translations and old CoW frames they leave
-            // must be shot down and released on the error paths too. `correct_inner` may release
-            // the lock and does take `guard` with it on failure, so the queue is flushed before
-            // each call and is empty if one fails.
-            let mut src_flusher = Flusher::with_cpu_set(&src.addr_space_lock.used_by);
-            // On failure, the error and how many pages were mapped before it.
-            let result: core::result::Result<(), (usize, Error)> = 'pages: {
-                for (mapped, dst_page) in span.pages().enumerate() {
-                    let src_page = src.src_base.next_by(dst_page.offset_from(span.base));
+            use super::borrow_fmap::{borrow_shared_pages, BorrowFmapOps, SharedRef};
 
-                    // TODO: Error code for "scheme responded with unmapped page"?
-                    let (frame, page_flags) =
-                        match guard.table.utable.translate(src_page.start_address()) {
-                            Some((phys, page_flags)) => (Frame::containing(phys), page_flags),
-                            // TODO: ensure the correct context is hardblocked, if necessary
-                            None => {
-                                src_flusher.flush();
-                                let Ok((frame, _, new_guard)) = correct_inner(
-                                    src.addr_space_lock,
-                                    guard,
-                                    src_page,
-                                    AccessMode::Read,
-                                    0,
-                                ) else {
-                                    break 'pages Err((mapped, Error::new(EIO)));
-                                };
-                                let page_flags = new_guard
-                                    .table
-                                    .utable
-                                    .translate(src_page.start_address())
-                                    .expect("correct_inner mapped the page")
-                                    .1;
-                                guard = new_guard;
-                                (frame, page_flags)
-                            }
-                        };
+            struct SharedBorrowOps<'a, 'b, 'c> {
+                // Declared before `guard`, so every exit drops (and flushes) `src_flusher`
+                // before `guard` releases the source address space's lock, as `Flusher::flush`
+                // requires. `correct_inner` may release the lock and consumes `guard` on failure,
+                // so `borrow_shared_pages` flushes `src_flusher` before each fault-in.
+                src_flusher: Flusher<'a>,
+                guard: Option<RwLockWriteGuard<'a, L5, AddrSpace>>,
+                src_lock: &'a Arc<AddrSpaceWrapper>,
+                src_base: Page,
+                dst_base: Page,
+                new_flags: PageFlags<RmmA>,
+                dst_flusher: &'b mut Flusher<'c>,
+            }
 
-                    let frame = if let Some(page_info) = get_page_info(frame) {
-                        match page_info.add_ref(RefKind::Shared) {
-                            Ok(()) => frame,
-                            Err(AddRefError::CowToShared) => {
-                                let Ok(CowResult {
-                                    new_frame: new_cow_frame,
-                                    old_frame,
-                                }) = cow(frame, page_info, RefKind::Shared)
-                                else {
-                                    break 'pages Err((mapped, Error::new(ENOMEM)));
-                                };
+            impl BorrowFmapOps<RmmA, TheFrameAllocator> for SharedBorrowOps<'_, '_, '_> {
+                fn src_mapper(&mut self) -> &mut PageMapper {
+                    &mut self
+                        .guard
+                        .as_mut()
+                        .expect("source address space lock held")
+                        .table
+                        .utable
+                }
 
-                                // SAFETY: `guard` holds the source address space's lock, so no
-                                // other thread can change its tables. Remapping the page to the
-                                // private copy leaves the old translation cached;
-                                // `flush.ignore()` is sound because the remap and the old frame
-                                // are queued on `src_flusher`, so the old frame is freed only
-                                // after every CPU using the source address space, this one
-                                // included, has dropped the old translation.
-                                let old_flags = unsafe {
-                                    let (old_flags, _, flush) = guard
-                                        .table
-                                        .utable
-                                        .remap_with_full(src_page.start_address(), |_, flags| {
-                                            Some((new_cow_frame.base(), flags))
-                                        })
-                                        .expect("page did exist");
-                                    flush.ignore();
-                                    old_flags
-                                };
-                                src_flusher.queue(
-                                    Some(src_page),
-                                    frame,
-                                    None,
-                                    TlbShootdownActions::change_of_flags(old_flags, new_flags),
-                                );
-                                if let Some(old_frame) = old_frame {
-                                    src_flusher.queue(
-                                        Some(src_page),
-                                        old_frame,
-                                        None,
-                                        TlbShootdownActions::FREE,
-                                    );
-                                }
+                fn fault_in_src(
+                    &mut self,
+                    index: usize,
+                ) -> core::result::Result<PhysicalAddress, ()> {
+                    let src_page = self.src_base.next_by(index);
+                    let guard = self.guard.take().expect("source address space lock held");
+                    let Ok((frame, _, new_guard)) =
+                        correct_inner(self.src_lock, guard, src_page, AccessMode::Read, 0)
+                    else {
+                        return Err(());
+                    };
+                    self.guard = Some(new_guard);
+                    Ok(frame.base())
+                }
 
-                                // TODO: there used to be an additional remove_ref here, was that
-                                // correct?
-
-                                new_cow_frame
-                            }
-                            Err(AddRefError::SharedToCow) => unreachable!(),
-                            Err(AddRefError::RcOverflow) => {
-                                break 'pages Err((mapped, Error::new(ENOMEM)));
+                fn acquire_shared_ref(&mut self, phys: PhysicalAddress) -> SharedRef {
+                    let frame = Frame::containing(phys);
+                    let Some(page_info) = get_page_info(frame) else {
+                        return SharedRef::Reused(frame.base());
+                    };
+                    match page_info.add_ref(RefKind::Shared) {
+                        Ok(()) => SharedRef::Reused(frame.base()),
+                        Err(AddRefError::CowToShared) => {
+                            let Ok(CowResult {
+                                new_frame,
+                                old_frame,
+                            }) = cow(frame, page_info, RefKind::Shared)
+                            else {
+                                return SharedRef::OutOfMemory;
+                            };
+                            SharedRef::CowRemapped {
+                                new_frame: new_frame.base(),
+                                old_frame: old_frame.map(Frame::base),
                             }
                         }
-                    } else {
-                        frame
-                    };
-
-                    let dst_flags = new_flags
-                        // FIXME make sure this stays in sync with the MemoryType flags
-                        .uncacheable(page_flags.has_flag(RmmA::ENTRY_FLAG_UNCACHEABLE))
-                        .device_memory(page_flags.has_flag(RmmA::ENTRY_FLAG_DEVICE_MEMORY))
-                        .write_combining(page_flags.has_flag(RmmA::ENTRY_FLAG_WRITE_COMBINING));
-                    // SAFETY: the caller holds the destination's lock and the span is free; the
-                    // tables this unlinks on failure go to `flusher`, which frees them only
-                    // after its shootdown. The new mapping needs no local flush: `flusher`
-                    // covers it as NEW_MAPPING.
-                    let dst_mapped = unsafe {
-                        mapper
-                            .map_phys_or_unlink(
-                                dst_page.start_address(),
-                                frame.base(),
-                                dst_flags,
-                                &mut queue_undone_borrow(flusher),
-                            )
-                            .map(|flush| flush.ignore())
-                    };
-                    if dst_mapped.is_none() {
-                        // Release the reference taken for this page above.
-                        flusher.queue(Some(dst_page), frame, None, TlbShootdownActions::FREE);
-                        break 'pages Err((mapped, Error::new(ENOMEM)));
+                        Err(AddRefError::SharedToCow) => unreachable!(),
+                        Err(AddRefError::RcOverflow) => SharedRef::OutOfMemory,
                     }
-                    flusher.queue(
-                        Some(dst_page),
-                        frame,
+                }
+
+                fn queue_src_remap(
+                    &mut self,
+                    index: usize,
+                    old_mapped: PhysicalAddress,
+                    old_flags: PageFlags<RmmA>,
+                ) {
+                    self.src_flusher.queue(
+                        Some(self.src_base.next_by(index)),
+                        Frame::containing(old_mapped),
+                        None,
+                        TlbShootdownActions::change_of_flags(old_flags, self.new_flags),
+                    );
+                }
+
+                fn queue_src_free(&mut self, index: usize, old_frame: PhysicalAddress) {
+                    self.src_flusher.queue(
+                        Some(self.src_base.next_by(index)),
+                        Frame::containing(old_frame),
+                        None,
+                        TlbShootdownActions::FREE,
+                    );
+                }
+
+                fn flush_src(&mut self) {
+                    self.src_flusher.flush();
+                }
+
+                fn queue_dst_new_mapping(&mut self, index: usize, phys: PhysicalAddress) {
+                    self.dst_flusher.queue(
+                        Some(self.dst_base.next_by(index)),
+                        Frame::containing(phys),
                         None,
                         TlbShootdownActions::NEW_MAPPING,
                     );
                 }
-                Ok(())
-            };
-            if let Err((mapped, err)) = result {
-                // No grant will own the pages mapped so far: unmap them and release the
-                // reference each one took, after the destination's shootdown.
-                // SAFETY: as for the mappings above.
-                unsafe {
-                    mapper.unmap_span_deferring_tables(
-                        span.base.start_address(),
-                        mapped,
-                        &mut queue_undone_borrow(flusher),
-                    )
-                };
-                return Err(err);
+
+                fn queue_dst_free(&mut self, index: usize, phys: PhysicalAddress) {
+                    self.dst_flusher.queue(
+                        Some(self.dst_base.next_by(index)),
+                        Frame::containing(phys),
+                        None,
+                        TlbShootdownActions::FREE,
+                    );
+                }
+
+                fn queue_dst_unmapped(&mut self, unmapped: Unmapped) {
+                    queue_undone_borrow(self.dst_flusher)(unmapped);
+                }
             }
-            drop(src_flusher);
+
+            let mut ops = SharedBorrowOps {
+                src_flusher: Flusher::with_cpu_set(&src.addr_space_lock.used_by),
+                guard: Some(guard),
+                src_lock: src.addr_space_lock,
+                src_base: src.src_base,
+                dst_base: span.base,
+                new_flags,
+                dst_flusher: flusher,
+            };
+            borrow_shared_pages(
+                src.src_base.start_address(),
+                span.base.start_address(),
+                span.count,
+                new_flags,
+                mapper,
+                &mut ops,
+            )?;
+            drop(ops);
         }
 
         let lease = Some(Arc::new(FmapLease::new(

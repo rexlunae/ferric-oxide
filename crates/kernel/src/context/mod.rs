@@ -85,6 +85,10 @@ pub(crate) mod fault_access;
 /// File struct - defines a scheme and a file number
 pub mod file;
 
+/// Shared-mode `Grant::borrow_fmap` page borrowing and source shootdown ordering,
+/// shared with host regression tests.
+pub(crate) mod borrow_fmap;
+
 /// Lazy file-mapping reply/park protocol, shared with host regression tests.
 pub(crate) mod fmap_reply;
 

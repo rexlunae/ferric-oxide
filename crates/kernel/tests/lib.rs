@@ -25,6 +25,10 @@ mod x86_serial;
 
 #[path = "../src/arch/x86_shared/device/apic_id.rs"]
 mod apic_id;
+#[path = "../src/context/borrow_fmap.rs"]
+mod borrow_fmap;
+#[cfg(test)]
+mod borrow_fmap_shootdown;
 #[path = "../src/scheme/chown.rs"]
 mod chown;
 #[path = "../src/cpu_set.rs"]
