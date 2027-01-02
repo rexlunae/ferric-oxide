@@ -142,9 +142,18 @@
 //! assert_eq!(receipt.accounting().total(), Duration::from_micros(120));
 //! ```
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+// Monotonic per-instance tracker identity shared across all PropagationTracker
+// instances. Exhaustion is permanent so live or stale handles can never collide.
+static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::reservation::{
     CpuAdmissions, ReservationError, ReservationId, ReservationParams, ReservationProfile,
@@ -186,12 +195,15 @@ impl OwnerId {
 /// Callers cannot construct this type directly; it is minted only when
 /// [`PropagationTracker`] accepts an admitted reservation acquisition.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct PropagationRequestId(u64);
+pub struct PropagationRequestId {
+    tracker_id: NonZeroU64,
+    id: u64,
+}
 
 impl PropagationRequestId {
     /// Returns the numeric request identifier.
     pub const fn get(self) -> u64 {
-        self.0
+        self.id
     }
 }
 
@@ -376,6 +388,7 @@ impl HopAccounting {
 /// ```
 #[derive(Debug, Eq, PartialEq)]
 pub struct ReservationContext {
+    tracker_id: NonZeroU64,
     request_id: PropagationRequestId,
     reservation: ReservationId,
     owner: OwnerId,
@@ -446,8 +459,11 @@ impl ReservationContext {
 /// ```
 #[derive(Debug, Eq, PartialEq)]
 pub struct ReplyToken {
+    tracker_id: NonZeroU64,
     request_id: PropagationRequestId,
     reservation: ReservationId,
+    owner: OwnerId,
+    pinned_cpu: LogicalCpuId,
     hop: PropagationHop,
 }
 
@@ -818,7 +834,6 @@ struct HopCharge {
     cpu: LogicalCpuId,
     now: u128,
     elapsed: Duration,
-    allow_zero_without_running: bool,
 }
 
 /// Host-testable coordinator for authorized reservation propagation and accounting.
@@ -829,9 +844,11 @@ struct HopCharge {
 /// serial same-owner nesting rules and exactly-once settlement invariants.
 #[derive(Debug)]
 pub struct PropagationTracker {
+    tracker_id: Option<NonZeroU64>,
     reservations: BTreeMap<ReservationId, RegisteredReservation>,
     active_requests: BTreeMap<PropagationRequestId, ActiveRequest>,
     settled_history: BTreeMap<PropagationRequestId, SettledRecord>,
+    settled_order: VecDeque<PropagationRequestId>,
     next_request_id: u64,
 }
 
@@ -845,9 +862,11 @@ impl PropagationTracker {
     /// Creates an empty propagation tracker.
     pub const fn new() -> Self {
         Self {
+            tracker_id: None,
             reservations: BTreeMap::new(),
             active_requests: BTreeMap::new(),
             settled_history: BTreeMap::new(),
+            settled_order: VecDeque::new(),
             next_request_id: 1,
         }
     }
@@ -998,6 +1017,7 @@ impl PropagationTracker {
             },
         );
         Ok(ReservationContext {
+            tracker_id: request_id.tracker_id,
             request_id,
             reservation,
             owner,
@@ -1084,6 +1104,7 @@ impl PropagationTracker {
             },
         );
         Ok(ReservationContext {
+            tracker_id: request_id.tracker_id,
             request_id,
             reservation,
             owner,
@@ -1136,6 +1157,10 @@ impl PropagationTracker {
 
     /// Charges measured execution at the request's current hop to its owning reservation.
     ///
+    /// A zero-duration charge validates the request, CPU pinning and admission,
+    /// then returns without accounting, bumping `charge_count` or triggering
+    /// CBS deadline replenishment.
+    ///
     /// # Errors
     ///
     /// Returns a typed [`PropagationError`] if the request is unknown, settled,
@@ -1161,7 +1186,6 @@ impl PropagationTracker {
                 cpu,
                 now,
                 elapsed,
-                allow_zero_without_running: false,
             },
         )
     }
@@ -1178,8 +1202,11 @@ impl PropagationTracker {
     ) -> Result<ReplyToken, PropagationError> {
         let active = self.active_top_request(ctx, false)?;
         Ok(ReplyToken {
+            tracker_id: ctx.tracker_id,
             request_id: active.request_id,
             reservation: active.reservation,
+            owner: active.owner,
+            pinned_cpu: active.profile.cpu(),
             hop: active.hops.current(),
         })
     }
@@ -1210,7 +1237,6 @@ impl PropagationTracker {
                 cpu,
                 now,
                 elapsed,
-                allow_zero_without_running: true,
             },
         )?;
         self.settle_active(request_id, SettlementReason::Completed)
@@ -1239,7 +1265,6 @@ impl PropagationTracker {
                 cpu,
                 now,
                 elapsed,
-                allow_zero_without_running: true,
             },
         )?;
         self.settle_active(request_id, SettlementReason::Completed)
@@ -1310,6 +1335,8 @@ impl PropagationTracker {
         request: Option<&ReservationContext>,
     ) -> Option<ReservationId> {
         if let Some(ctx) = request
+            && self.owns_tracker_id(ctx.tracker_id)
+            && ctx.request_id.tracker_id == ctx.tracker_id
             && let Some(active) = self.active_requests.get(&ctx.request_id)
             && active.matches_context(ctx)
         {
@@ -1327,6 +1354,9 @@ impl PropagationTracker {
         &self,
         request: PropagationRequestId,
     ) -> Result<PropagationHop, PropagationError> {
+        if !self.owns_tracker_id(request.tracker_id) {
+            return Err(PropagationError::UnknownRequest(request));
+        }
         if let Some(active) = self.active_requests.get(&request) {
             Ok(active.hops.current())
         } else {
@@ -1336,11 +1366,14 @@ impl PropagationTracker {
 
     /// Returns the lifecycle state of `request`, if known to this tracker.
     pub fn request_lifecycle(&self, request: PropagationRequestId) -> Option<RequestLifecycle> {
+        if !self.owns_tracker_id(request.tracker_id) {
+            return None;
+        }
         if self.active_requests.contains_key(&request) {
             Some(RequestLifecycle::Active)
         } else if let Some(record) = self.settled_history.get(&request) {
             Some(RequestLifecycle::Settled(Some(record.receipt.reason)))
-        } else if request.0 > 0 && request.0 < self.next_request_id {
+        } else if request.id > 0 && request.id < self.next_request_id {
             Some(RequestLifecycle::Settled(None))
         } else {
             None
@@ -1349,6 +1382,9 @@ impl PropagationTracker {
 
     /// Returns direct per-hop accounting recorded on `request`, if active or recently settled.
     pub fn request_accounting(&self, request: PropagationRequestId) -> Option<HopAccounting> {
+        if !self.owns_tracker_id(request.tracker_id) {
+            return None;
+        }
         if let Some(active) = self.active_requests.get(&request) {
             Some(active.accounting)
         } else {
@@ -1360,6 +1396,9 @@ impl PropagationTracker {
 
     /// Returns combined direct and settled-nested per-hop accounting for `request`.
     pub fn request_total_accounting(&self, request: PropagationRequestId) -> Option<HopAccounting> {
+        if !self.owns_tracker_id(request.tracker_id) {
+            return None;
+        }
         if let Some(active) = self.active_requests.get(&request) {
             Some(active.accounting.combined_with(active.nested_accounting))
         } else {
@@ -1376,12 +1415,32 @@ impl PropagationTracker {
             .map(|entry| entry.cumulative_accounting)
     }
 
+    fn ensure_tracker_id(&mut self) -> Result<NonZeroU64, PropagationError> {
+        if let Some(id) = self.tracker_id {
+            return Ok(id);
+        }
+        let raw = NEXT_TRACKER_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| PropagationError::RequestIdExhausted)?;
+        let id = NonZeroU64::new(raw).ok_or(PropagationError::RequestIdExhausted)?;
+        self.tracker_id = Some(id);
+        Ok(id)
+    }
+
+    fn owns_tracker_id(&self, tracker_id: NonZeroU64) -> bool {
+        self.tracker_id == Some(tracker_id)
+    }
+
     fn allocate_request_id(&mut self) -> Result<PropagationRequestId, PropagationError> {
         let id = self.next_request_id;
-        self.next_request_id = id
+        let next = id
             .checked_add(1)
             .ok_or(PropagationError::RequestIdExhausted)?;
-        Ok(PropagationRequestId(id))
+        let tracker_id = self.ensure_tracker_id()?;
+        self.next_request_id = next;
+        Ok(PropagationRequestId { tracker_id, id })
     }
 
     fn verify_admission(
@@ -1415,6 +1474,9 @@ impl PropagationTracker {
         request: PropagationRequestId,
         as_late_reply: bool,
     ) -> PropagationError {
+        if !self.owns_tracker_id(request.tracker_id) {
+            return PropagationError::UnknownRequest(request);
+        }
         if let Some(record) = self.settled_history.get(&request) {
             if as_late_reply {
                 PropagationError::LateReply {
@@ -1427,7 +1489,7 @@ impl PropagationTracker {
                     settled_by: Some(record.receipt.reason),
                 }
             }
-        } else if request.0 > 0 && request.0 < self.next_request_id {
+        } else if request.id > 0 && request.id < self.next_request_id {
             if as_late_reply {
                 PropagationError::LateReply {
                     request,
@@ -1449,6 +1511,9 @@ impl PropagationTracker {
         ctx: &ReservationContext,
         as_late_reply: bool,
     ) -> PropagationError {
+        if !self.owns_tracker_id(ctx.tracker_id) || ctx.request_id.tracker_id != ctx.tracker_id {
+            return PropagationError::UnknownRequest(ctx.request_id);
+        }
         if let Some(record) = self.settled_history.get(&ctx.request_id) {
             if record.receipt.reservation != ctx.reservation || record.receipt.owner != ctx.owner {
                 return PropagationError::UnknownRequest(ctx.request_id);
@@ -1470,8 +1535,15 @@ impl PropagationTracker {
     }
 
     fn classify_inactive_reply_token(&self, token: &ReplyToken) -> PropagationError {
+        if !self.owns_tracker_id(token.tracker_id)
+            || token.request_id.tracker_id != token.tracker_id
+        {
+            return PropagationError::UnknownRequest(token.request_id);
+        }
         if let Some(record) = self.settled_history.get(&token.request_id) {
-            if record.receipt.reservation != token.reservation {
+            if record.receipt.reservation != token.reservation
+                || record.receipt.owner != token.owner
+            {
                 return PropagationError::UnknownRequest(token.request_id);
             }
             PropagationError::LateReply {
@@ -1488,6 +1560,9 @@ impl PropagationTracker {
         ctx: &ReservationContext,
         as_late_reply: bool,
     ) -> Result<&ActiveRequest, PropagationError> {
+        if !self.owns_tracker_id(ctx.tracker_id) || ctx.request_id.tracker_id != ctx.tracker_id {
+            return Err(PropagationError::UnknownRequest(ctx.request_id));
+        }
         let active = self
             .active_requests
             .get(&ctx.request_id)
@@ -1513,11 +1588,19 @@ impl PropagationTracker {
         &self,
         token: &ReplyToken,
     ) -> Result<&ActiveRequest, PropagationError> {
+        if !self.owns_tracker_id(token.tracker_id)
+            || token.request_id.tracker_id != token.tracker_id
+        {
+            return Err(PropagationError::UnknownRequest(token.request_id));
+        }
         let active = self
             .active_requests
             .get(&token.request_id)
             .ok_or_else(|| self.classify_inactive_reply_token(token))?;
-        if active.reservation != token.reservation {
+        if active.reservation != token.reservation
+            || active.owner != token.owner
+            || active.profile.cpu() != token.pinned_cpu
+        {
             return Err(PropagationError::UnknownRequest(token.request_id));
         }
         let top = self
@@ -1559,7 +1642,7 @@ impl PropagationTracker {
             });
         }
         Self::verify_admission(admissions, reservation, profile, params, service_claim)?;
-        if !charge.allow_zero_without_running || !charge.elapsed.is_zero() {
+        if !charge.elapsed.is_zero() {
             let mut handle = admissions
                 .get_mut(reservation)
                 .ok_or(PropagationError::NotAdmitted(reservation))?;
@@ -1609,8 +1692,13 @@ impl PropagationTracker {
         }
         self.settled_history
             .insert(request_id, SettledRecord { receipt });
+        self.settled_order.push_back(request_id);
         while self.settled_history.len() > MAX_SETTLED_HISTORY {
-            self.settled_history.pop_first();
+            if let Some(oldest_settled) = self.settled_order.pop_front() {
+                self.settled_history.remove(&oldest_settled);
+            } else {
+                break;
+            }
         }
         Ok(receipt)
     }
@@ -2951,6 +3039,392 @@ mod tests {
         assert_eq!(
             tracker_b.settle(&ctx_a, SettlementReason::Completed),
             Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+    }
+
+    #[test]
+    fn foreign_cpu_reply_token_and_same_config_context_are_rejected_as_unknown_request() {
+        // Per-CPU trackers on CPU 0 and CPU 1 independently admit ReservationId(1)
+        // and both mint local request number 1. CPU 0's ReplyToken must not match
+        // CPU 1's active request, charge CPU 1's owner, or settle it.
+        let cpu0 = cpu(0);
+        let cpu1 = cpu(1);
+        let r1 = res_id(1);
+        let o_cpu0 = owner(10);
+        let o_cpu1 = owner(20);
+        let (admissions0, mut tracker0) = setup_running_reservation(0, r1, 200, 1_000, o_cpu0);
+        let (mut admissions1, mut tracker1) = setup_running_reservation(1, r1, 200, 1_000, o_cpu1);
+
+        let ctx0 = tracker0.acquire(&admissions0, r1, o_cpu0, cpu0).unwrap();
+        tracker0.enter_hop(&ctx0, PropagationHop::Scheme).unwrap();
+        let token0 = tracker0.issue_reply_token(&ctx0).unwrap();
+
+        let ctx1 = tracker1.acquire(&admissions1, r1, o_cpu1, cpu1).unwrap();
+        tracker1.enter_hop(&ctx1, PropagationHop::Scheme).unwrap();
+        assert_eq!(ctx0.request_id().get(), 1);
+        assert_eq!(ctx1.request_id().get(), 1);
+        assert_ne!(ctx0.request_id(), ctx1.request_id());
+
+        assert_eq!(
+            tracker1.deliver_reply(
+                &mut admissions1,
+                &token0,
+                cpu1,
+                50_000,
+                Duration::from_micros(50),
+            ),
+            Err(PropagationError::UnknownRequest(token0.request_id()))
+        );
+        assert_eq!(
+            admissions1.get(r1).unwrap().stats().consumed(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            admissions1.get(r1).unwrap().remaining(),
+            Duration::from_micros(200)
+        );
+        assert_eq!(tracker1.active_holder(r1), Some(ctx1.request_id()));
+        assert_eq!(
+            tracker1.current_hop(ctx0.request_id()),
+            Err(PropagationError::UnknownRequest(ctx0.request_id()))
+        );
+        assert_eq!(tracker1.request_lifecycle(ctx0.request_id()), None);
+        assert_eq!(tracker1.request_accounting(ctx0.request_id()), None);
+        assert_eq!(tracker1.request_total_accounting(ctx0.request_id()), None);
+
+        // Two trackers with identical CPU, reservation ID, owner, params and profile
+        // must also reject each other's ReservationContext and ReplyToken.
+        let (admissions_a, mut tracker_a) = setup_running_reservation(0, r1, 200, 1_000, o_cpu0);
+        let (mut admissions_b, mut tracker_b) =
+            setup_running_reservation(0, r1, 200, 1_000, o_cpu0);
+        let ctx_a = tracker_a.acquire(&admissions_a, r1, o_cpu0, cpu0).unwrap();
+        let token_a = tracker_a.issue_reply_token(&ctx_a).unwrap();
+        let ctx_b = tracker_b.acquire(&admissions_b, r1, o_cpu0, cpu0).unwrap();
+
+        assert_eq!(
+            tracker_b.charge(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            ),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.enter_hop(&ctx_a, PropagationHop::Scheme),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.issue_reply_token(&ctx_a),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.acquire_nested(
+                &admissions_b,
+                &ctx_a,
+                r1,
+                o_cpu0,
+                cpu0,
+                PropagationHop::Scheme,
+            ),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.complete_reply(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            ),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.deliver_reply(
+                &mut admissions_b,
+                &token_a,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            ),
+            Err(PropagationError::UnknownRequest(token_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.settle(&ctx_a, SettlementReason::Cancelled),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.effective_reservation(AmbientContext::BestEffort, Some(&ctx_a)),
+            None
+        );
+        assert_eq!(
+            admissions_b.get(r1).unwrap().stats().consumed(),
+            Duration::ZERO
+        );
+        assert_eq!(tracker_b.active_holder(r1), Some(ctx_b.request_id()));
+
+        // A freshly constructed empty tracker also rejects foreign handles.
+        let mut tracker_empty = PropagationTracker::new();
+        assert_eq!(
+            tracker_empty.settle(&ctx_a, SettlementReason::Completed),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_empty.deliver_reply(
+                &mut admissions_b,
+                &token_a,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            ),
+            Err(PropagationError::UnknownRequest(token_a.request_id()))
+        );
+        assert_eq!(tracker_empty.request_lifecycle(ctx_a.request_id()), None);
+    }
+
+    #[test]
+    fn foreign_handles_return_unknown_request_after_target_tracker_evicts_history() {
+        let cpu0 = cpu(0);
+        let r1 = res_id(1);
+        let o1 = owner(10);
+        let (admissions_a, mut tracker_a) = setup_running_reservation(0, r1, 200, 1_000, o1);
+        let (mut admissions_b, mut tracker_b) = setup_running_reservation(0, r1, 200, 1_000, o1);
+
+        let ctx_a = tracker_a.acquire(&admissions_a, r1, o1, cpu0).unwrap();
+        let token_a = tracker_a.issue_reply_token(&ctx_a).unwrap();
+
+        // Advance tracker_b past MAX_SETTLED_HISTORY so its local request id 1 is evicted.
+        for _ in 0..=(MAX_SETTLED_HISTORY + 1) {
+            let ctx = tracker_b.acquire(&admissions_b, r1, o1, cpu0).unwrap();
+            tracker_b.settle(&ctx, SettlementReason::Completed).unwrap();
+        }
+
+        // Foreign handles from tracker_a must still return UnknownRequest, never
+        // AlreadySettled or LateReply, even though local id 1 was evicted on tracker_b.
+        assert_eq!(
+            tracker_b.settle(&ctx_a, SettlementReason::Completed),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.charge(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                10_000,
+                Duration::from_micros(5),
+            ),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.complete_reply(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                10_000,
+                Duration::from_micros(5),
+            ),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.deliver_reply(
+                &mut admissions_b,
+                &token_a,
+                cpu0,
+                10_000,
+                Duration::from_micros(5),
+            ),
+            Err(PropagationError::UnknownRequest(token_a.request_id()))
+        );
+        assert_eq!(
+            tracker_b.current_hop(ctx_a.request_id()),
+            Err(PropagationError::UnknownRequest(ctx_a.request_id()))
+        );
+        assert_eq!(tracker_b.request_lifecycle(ctx_a.request_id()), None);
+        assert_eq!(tracker_b.request_accounting(ctx_a.request_id()), None);
+        assert_eq!(tracker_b.request_total_accounting(ctx_a.request_id()), None);
+    }
+
+    #[test]
+    fn zero_duration_charge_does_not_replenish_throttled_reservation_or_bump_charge_count() {
+        let cpu0 = cpu(0);
+        let cpu1 = cpu(1);
+        let r1 = res_id(1);
+        let o1 = owner(10);
+        let (mut admissions, mut tracker) = setup_running_reservation(0, r1, 200, 1_000, o1);
+
+        let ctx = tracker.acquire(&admissions, r1, o1, cpu0).unwrap();
+        tracker.enter_hop(&ctx, PropagationHop::Scheme).unwrap();
+        tracker
+            .charge(
+                &mut admissions,
+                &ctx,
+                cpu0,
+                200_000,
+                Duration::from_micros(200),
+            )
+            .unwrap();
+        assert_eq!(
+            admissions.get(r1).unwrap().state(),
+            crate::ReservationState::Throttled
+        );
+        assert_eq!(admissions.get(r1).unwrap().remaining(), Duration::ZERO);
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(1_000_000));
+        assert_eq!(
+            tracker
+                .request_accounting(ctx.request_id())
+                .unwrap()
+                .charge_count(),
+            1
+        );
+
+        // Zero-duration charges at or past the replenishment deadline must not
+        // bypass owner-only replenishment or inflate charge_count.
+        tracker
+            .charge(&mut admissions, &ctx, cpu0, 1_000_000, Duration::ZERO)
+            .unwrap();
+        tracker
+            .charge(&mut admissions, &ctx, cpu0, 2_000_000, Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            admissions.get(r1).unwrap().state(),
+            crate::ReservationState::Throttled
+        );
+        assert_eq!(admissions.get(r1).unwrap().remaining(), Duration::ZERO);
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(1_000_000));
+        assert_eq!(
+            admissions.get(r1).unwrap().stats().consumed(),
+            Duration::from_micros(200)
+        );
+        assert_eq!(
+            tracker
+                .request_accounting(ctx.request_id())
+                .unwrap()
+                .charge_count(),
+            1
+        );
+        assert_eq!(
+            tracker.reservation_accounting(r1).unwrap().charge_count(),
+            1
+        );
+
+        // Zero-duration charge still validates CPU pinning.
+        assert_eq!(
+            tracker.charge(&mut admissions, &ctx, cpu1, 1_000_000, Duration::ZERO),
+            Err(PropagationError::CrossCpuNotAllowed {
+                reservation: r1,
+                pinned_cpu: cpu0,
+                requested_cpu: cpu1,
+            })
+        );
+
+        // Only the registered owner can replenish at the deadline.
+        tracker
+            .replenish(&mut admissions, r1, o1, 1_000_000)
+            .unwrap();
+        assert_eq!(
+            admissions.get(r1).unwrap().remaining(),
+            Duration::from_micros(200)
+        );
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(2_000_000));
+    }
+
+    #[test]
+    fn settled_history_evicts_by_settlement_order_preserving_long_lived_parent() {
+        let cpu0 = cpu(0);
+        let r1 = res_id(1);
+        let o1 = owner(77);
+        let (mut admissions, mut tracker) = setup_running_reservation(0, r1, 1_000, 10_000, o1);
+
+        let parent = tracker.acquire(&admissions, r1, o1, cpu0).unwrap();
+        assert_eq!(parent.request_id().get(), 1);
+        tracker
+            .charge(
+                &mut admissions,
+                &parent,
+                cpu0,
+                40_000,
+                Duration::from_micros(40),
+            )
+            .unwrap();
+        let parent_reply = tracker.issue_reply_token(&parent).unwrap();
+
+        // Settle more than MAX_SETTLED_HISTORY nested children while parent stays active.
+        let nested_count = MAX_SETTLED_HISTORY + 5;
+        let mut first_child_id = None;
+        let mut last_child_id = None;
+        for i in 0..nested_count {
+            let child = tracker
+                .acquire_nested(&admissions, &parent, r1, o1, cpu0, PropagationHop::Scheme)
+                .unwrap();
+            let now = 40_000 + u128::try_from(i + 1).unwrap() * 1_000;
+            tracker
+                .charge(&mut admissions, &child, cpu0, now, Duration::from_micros(1))
+                .unwrap();
+            tracker.settle(&child, SettlementReason::Completed).unwrap();
+            if first_child_id.is_none() {
+                first_child_id = Some(child.request_id());
+            }
+            last_child_id = Some(child.request_id());
+        }
+        let first_child_id = first_child_id.unwrap();
+        let last_child_id = last_child_id.unwrap();
+
+        // Settling the long-lived parent (id=1) now must keep its receipt, accounting
+        // and SettlementReason instead of immediately evicting id=1.
+        let parent_receipt = tracker.settle(&parent, SettlementReason::TimedOut).unwrap();
+        assert_eq!(parent_receipt.reason(), SettlementReason::TimedOut);
+        assert_eq!(
+            parent_receipt.accounting().caller(),
+            Duration::from_micros(40)
+        );
+        assert_eq!(
+            parent_receipt.nested_accounting().scheme(),
+            Duration::from_micros(u64::try_from(nested_count).unwrap())
+        );
+        assert_eq!(
+            tracker.request_lifecycle(parent.request_id()),
+            Some(RequestLifecycle::Settled(Some(SettlementReason::TimedOut)))
+        );
+        assert_eq!(
+            tracker.request_accounting(parent.request_id()),
+            Some(parent_receipt.accounting())
+        );
+        assert_eq!(
+            tracker.request_total_accounting(parent.request_id()),
+            Some(parent_receipt.total_accounting())
+        );
+        assert_eq!(
+            tracker.settle(&parent, SettlementReason::Completed),
+            Err(PropagationError::AlreadySettled {
+                request: parent.request_id(),
+                settled_by: Some(SettlementReason::TimedOut),
+            })
+        );
+        assert_eq!(
+            tracker.deliver_reply(
+                &mut admissions,
+                &parent_reply,
+                cpu0,
+                500_000,
+                Duration::from_micros(10),
+            ),
+            Err(PropagationError::LateReply {
+                request: parent.request_id(),
+                settled_by: Some(SettlementReason::TimedOut),
+            })
+        );
+
+        // The earliest-settled child was evicted by settlement order, while the
+        // most recently settled child remains retained.
+        assert_eq!(
+            tracker.request_lifecycle(first_child_id),
+            Some(RequestLifecycle::Settled(None))
+        );
+        assert_eq!(tracker.request_accounting(first_child_id), None);
+        assert_eq!(
+            tracker.request_lifecycle(last_child_id),
+            Some(RequestLifecycle::Settled(Some(SettlementReason::Completed)))
         );
     }
 }
