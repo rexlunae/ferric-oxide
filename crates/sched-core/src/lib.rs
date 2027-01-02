@@ -27,6 +27,17 @@
 //! and derives steal domains by NUMA node and shared last-level cache. It is
 //! host-tested and kernel wiring remains follow-up work.
 //!
+//! The same `alloc` feature also enables the `reservation` module, a
+//! host-testable partitioned EDF constant bandwidth server (CBS) reservation
+//! state machine (`Reservation`) and per-CPU admission table (`CpuAdmissions`).
+//! It validates `0 < Q <= D = P` budgets and `Soft`/`Firm`/`Hard` service
+//! claims, applies CBS density checks on idle and blocked resume, settles
+//! measured execution in the cycles where it ran, carries overrun deficits into
+//! later replenishments, enforces the exact per-CPU `sum(Q/P) <= 0.80` ceiling
+//! and selects the eligible reservation with the earliest absolute deadline. It
+//! is host-tested; kernel pinning, timers, locks and capability control remain
+//! follow-up work.
+//!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.

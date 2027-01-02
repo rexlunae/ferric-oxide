@@ -1108,8 +1108,9 @@ A reservation carries:
   kept separately from the server replenishment deadline, so replenishment
   does not erase a late job's lateness and a delayed replenishment event
   reports dispatch delay from the reservation's continuous eligibility start
-  (or the first due boundary for a throttled reservation), not from the last
-  skipped boundary.
+  (or the first due boundary with positive remaining budget after deficit
+  repayment for a throttled reservation), not from an earlier still-throttled
+  boundary or the last skipped boundary.
 
 ### Admission and limits
 
