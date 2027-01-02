@@ -161,6 +161,14 @@ pub unsafe extern "C" fn switch_finish_hook() {
             }
         }
         crate::percpu::switch_arch_hook();
+        // Ferric Oxide (`kernel.time.tickless_idle`): both context guards and
+        // the address-space guard have been released with interrupts off, so
+        // program the CPU-owned one-shot timer for the incoming context now.
+        #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+        {
+            let mut token = CleanLockToken::new();
+            crate::context::tickless_kernel::on_switch_finish(&mut token);
+        }
     }
 }
 
@@ -282,15 +290,6 @@ fn switch_inner(
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
     );
     drop(current_context_lock_ref);
-    // Ferric Oxide (`kernel.time.tickless_idle`): leaving the idle context for
-    // a busy one clears its cached tick suppression and arms the preemption
-    // one-shot before the incoming context runs, so `tick` cannot keep skipping
-    // the busy CPU after a timer-expiry or work-stealing dispatch. The
-    // timestamp was sampled before the switch took its context guards.
-    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
-    if was_idle {
-        crate::context::tickless_kernel::on_idle_exit(schedule_time);
-    }
 
     let switch_time = schedule_time;
 

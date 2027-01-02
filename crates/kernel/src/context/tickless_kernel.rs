@@ -18,6 +18,8 @@
 //! the selected deadline), while the PIT still delivers time-scheme events and
 //! schedules CPUs without a one-shot backend.
 
+use core::cell::RefCell;
+
 use ferric_sched_core::{ClockEvent, ClockSource};
 use ferric_timed::Nanos;
 
@@ -25,10 +27,7 @@ use crate::{
     arch,
     context::{
         self,
-        tickless::{
-            BusyPreemption, DeadlineSources, TicklessState, TimerPlan, busy_preemption,
-            include_due_armed, preempt_deadline, project_deadline,
-        },
+        tickless::{busy_preemption, BusyPreemption, RawDeadlines, TicklessState, TimerPlan},
         timeout, ScheduleReason,
     },
     cpu_set::LogicalCpuId,
@@ -39,38 +38,50 @@ use crate::{
 
 /// The kernel's continuous monotonic clock as a `ferric_sched_core` clock source.
 ///
-/// The adapter samples the clock once with its existing lock token and keeps
-/// that snapshot for the whole plan application, so no synthetic token is used.
-struct KernelClock {
-    now: u64,
+/// Samples the live monotonic clock on each read through the caller's token
+/// (with no ordered locks held), so planning and hardware programming never
+/// reuse a timestamp captured before queue collection.
+struct KernelClock<'a, 't> {
+    token: &'a RefCell<&'t mut CleanLockToken>,
 }
 
-impl ClockSource for KernelClock {
+impl ClockSource for KernelClock<'_, '_> {
     fn now(&self) -> u64 {
-        self.now
+        let mut token = self.token.borrow_mut();
+        u64::try_from(time::monotonic(*token)).unwrap_or(u64::MAX)
     }
 }
 
 /// This CPU's one-shot local APIC timer as a `ferric_sched_core` clock event.
-struct KernelClockEvent {
-    now: Nanos,
+struct KernelClockEvent<'a, 't> {
+    token: &'a RefCell<&'t mut CleanLockToken>,
     fired: bool,
 }
 
-impl KernelClockEvent {
-    const fn new(now: Nanos) -> Self {
-        Self { now, fired: false }
+impl<'a, 't> KernelClockEvent<'a, 't> {
+    const fn new(token: &'a RefCell<&'t mut CleanLockToken>) -> Self {
+        Self {
+            token,
+            fired: false,
+        }
     }
 }
 
-impl ClockEvent for KernelClockEvent {
+impl ClockEvent for KernelClockEvent<'_, '_> {
     fn arm_absolute(&mut self, deadline: u64) {
+        // Sample the live monotonic clock immediately before programming so
+        // the due check and relative TSC interval cannot use a stale snapshot
+        // from before queue collection.
+        let now = {
+            let mut token = self.token.borrow_mut();
+            u64::try_from(time::monotonic(*token)).unwrap_or(u64::MAX)
+        };
         // `ArmResult::Unsupported` leaves the event disarmed; `arm_fired` stays
         // false and `apply` keeps the periodic tick enabled. A deadline that
         // expired during the rearm returns `Fired` with nothing armed, which
         // `arm_fired` exposes so `apply` serves it immediately.
         self.fired = matches!(
-            arch::timer::arm_next(self.now, Nanos::new(deadline)),
+            arch::timer::arm_next(Nanos::new(now), Nanos::new(deadline)),
             arch::timer::ArmResult::Fired
         );
     }
@@ -96,13 +107,12 @@ fn current_is_idle(percpu: &PercpuBlock) -> bool {
         .is_some_and(|idle| context::is_current(&idle))
 }
 
-fn collect_sources(
+fn collect_raw_deadlines(
     percpu: &PercpuBlock,
     idle: bool,
     token: &mut CleanLockToken,
-    now: u64,
     event_fired: bool,
-) -> DeadlineSources {
+) -> RawDeadlines {
     let runqueue = {
         let run_queue = percpu.switch_internals.run_queue.lock();
         run_queue.timers.first().map(|(wake, _)| *wake)
@@ -112,9 +122,9 @@ fn collect_sources(
     } else {
         None
     };
-    DeadlineSources {
-        runqueue: runqueue.map(|deadline| project_deadline(now, deadline)),
-        timer: timer.map(|deadline| project_deadline(now, deadline)),
+    RawDeadlines {
+        runqueue,
+        timer,
         idle,
         one_shot_available: arch::timer::backend().is_some(),
         event_fired,
@@ -158,13 +168,17 @@ pub(crate) fn refresh(token: &mut CleanLockToken, event_fired: bool) -> Option<T
     }
     let idle = current_is_idle(percpu);
     let event_fired = event_fired || arch::timer::fired();
-    let now = u64::try_from(time::monotonic(token)).unwrap_or(u64::MAX);
-    let sources = collect_sources(percpu, idle, token, now, event_fired);
-    let armed = arch::timer::armed_deadline().map(Nanos::get);
-    let sources = include_due_armed(now, armed, idle, event_fired, sources);
-    let clock = KernelClock { now };
-    let mut event = KernelClockEvent::new(Nanos::new(now));
-    let plan = state.apply(&clock, &mut event, sources)?;
+    let token = RefCell::new(token);
+    let clock = KernelClock { token: &token };
+    let mut event = KernelClockEvent::new(&token);
+    let plan = state.refresh(
+        || {
+            let mut token = token.borrow_mut();
+            collect_raw_deadlines(percpu, idle, *token, event_fired)
+        },
+        &clock,
+        &mut event,
+    )?;
     update_state(percpu, state);
     Some(plan)
 }
@@ -193,26 +207,39 @@ pub(crate) fn on_wake() {
     clear_tick_suppression(TicklessState::on_wake);
 }
 
-/// Ends idle tick suppression and arms the busy preemption one-shot when this
-/// CPU leaves its idle context for a busy one.
+/// Programs this CPU's one-shot timer on the incoming context at switch
+/// completion, after all context and address-space locks have been released.
 ///
-/// `now` is a monotonic timestamp sampled before the switch took its context
-/// guards, so rearming does not read the clock (or acquire its fallback lock)
-/// under them. A switch off the idle context need not come from a wake (a due
-/// run-queue deadline serviced by `before_halt`, or work stolen from another
-/// CPU), so the cached idle suppression must not survive the handoff and make
-/// `switch::tick` skip the busy CPU's tick and re-arm.
-pub(crate) fn on_idle_exit(now: u128) {
+/// Called from `context::switch::switch_finish_hook` with interrupts disabled
+/// and a clean lock token. Handles both busy-to-busy preemption handoffs
+/// (without leaving rearming on the outgoing thread's stack) and idle-to-busy
+/// exits (clearing cached suppression and arming from a post-collection clock
+/// reading).
+pub(crate) fn on_switch_finish(token: &mut CleanLockToken) {
     let percpu = PercpuBlock::current();
     let mut state = percpu.one_shot.tickless.get();
-    state.on_idle_exit();
-    update_state(percpu, state);
-    if !state.is_enabled() || !state.is_active() {
+    if !state.is_enabled() {
         return;
     }
-    let now = u64::try_from(now).unwrap_or(u64::MAX);
-    let deadline = preempt_deadline(now);
-    let _ = arch::timer::arm_next(Nanos::new(now), Nanos::new(deadline));
+    let idle = current_is_idle(percpu);
+    let event_fired = arch::timer::fired();
+    let token = RefCell::new(token);
+    let clock = KernelClock { token: &token };
+    let mut event = KernelClockEvent::new(&token);
+    if state
+        .on_switch_finish(
+            || {
+                let mut token = token.borrow_mut();
+                collect_raw_deadlines(percpu, idle, *token, event_fired)
+            },
+            &clock,
+            &mut event,
+        )
+        .is_some()
+    {
+        update_state(percpu, state);
+        arch::timer::take_fired();
+    }
 }
 
 fn clear_tick_suppression(update: impl FnOnce(&mut TicklessState)) {
@@ -247,11 +274,11 @@ pub(crate) fn on_timer_fire() {
     if !enabled() || !active() || !arch::timer::fired() {
         return;
     }
-    // Keep the fired flag set until the refresh below consumes it: if
-    // `preempt_with_signals` switches away, the other context's refresh must
-    // see that the armed event already fired (its monotonic clock may still
-    // read slightly before the recorded deadline) instead of leaving the
-    // stale deadline covering the next event.
+    // Keep the fired flag set until either the switch-completion hook on the
+    // incoming context or the refresh below (when this context continues)
+    // consumes it, so the next refresh sees that the armed event already
+    // fired even if the monotonic clock still reads slightly before the
+    // recorded deadline.
     // SAFETY: the timer interrupt handler runs with interrupts disabled on
     // this CPU and holds no ordered lock when it enters the scheduling path.
     let mut token = unsafe { CleanLockToken::new() };
@@ -298,6 +325,7 @@ pub(crate) fn on_tick(token: &mut CleanLockToken) {
         timeout::trigger(token);
         preempt_with_signals(token);
         let _ = refresh(token, false);
+        arch::timer::take_fired();
     }
 }
 
@@ -310,6 +338,7 @@ pub(crate) fn before_halt(token: &mut CleanLockToken) -> bool {
     };
     if plan.fire_now {
         timeout::trigger(token);
+        arch::timer::take_fired();
         return true;
     }
     false
