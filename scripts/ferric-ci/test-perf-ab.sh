@@ -87,5 +87,29 @@ if env -u GITHUB_STEP_SUMMARY PERF_AB=report "$dir/check-iobench-log.sh" none "$
     failures=$((failures + 1))
 fi
 
+# randread-4k-qd1 after full 15-round confirmation (ab_tolerance=175): enforced by default and
+# under PERF_AB=enforce, reported only under PERF_AB=report, and passing cleanly when ab=pass.
+sed -E '/iobench-randread-4k-qd1 ab_/s/ab_tolerance=[0-9]+ ab_rounds=[0-9]+ ab=pass/ab_tolerance=175 ab_rounds=15 ab=fail/' \
+    "$work/iobench-pass.log" > "$work/iobench-qd1-fail.log"
+expect 1 "check-iobench-log.sh" "$work/iobench-qd1-fail.log"
+expect 1 "check-iobench-log.sh" "$work/iobench-qd1-fail.log" enforce
+expect 0 "check-iobench-log.sh" "$work/iobench-qd1-fail.log" report
+
+sed -E '/iobench-randread-4k-qd1 ab_/s/ab_tolerance=[0-9]+ ab_rounds=[0-9]+ ab=pass/ab_tolerance=175 ab_rounds=15 ab=pass/' \
+    "$work/iobench-pass.log" > "$work/iobench-qd1-confirm-pass.log"
+expect 0 "check-iobench-log.sh" "$work/iobench-qd1-confirm-pass.log"
+
+# Disk per-policy lines and ab=(pass|fail) remain mandatory even in report mode.
+sed '/iobench-randread-4k-qd1 ab_/s/ab=pass/ab=none/' "$work/iobench-pass.log" > "$work/iobench-ab-none.log"
+if env -u GITHUB_STEP_SUMMARY PERF_AB=report "$dir/check-iobench-log.sh" none "$work/iobench-ab-none.log" > "$work/out" 2>&1; then
+    echo "FAIL: report mode must still reject ab=none on disk jobs"
+    failures=$((failures + 1))
+fi
+sed '/iobench-randread-4k-qd1 policy=adaptive /d' "$work/iobench-pass.log" > "$work/iobench-missing-policy.log"
+if env -u GITHUB_STEP_SUMMARY PERF_AB=report "$dir/check-iobench-log.sh" none "$work/iobench-missing-policy.log" > "$work/out" 2>&1; then
+    echo "FAIL: report mode must still reject missing per-policy FERRIC_BENCH lines"
+    failures=$((failures + 1))
+fi
+
 [ "$failures" = 0 ] || { echo "test-perf-ab: $failures failed"; exit 1; }
 echo "test-perf-ab: OK"

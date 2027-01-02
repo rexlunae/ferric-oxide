@@ -10,11 +10,14 @@
 # Every default job must print a line per queue policy (main: the one-queue path; adaptive:
 # the per-CPU default; workers) and an A/B line. drivers.nvme_percore is on in every CI image,
 # so the A/B must have run (ab=pass or ab=fail, not ab=none), and the per-CPU default must
-# reach the single queue's IOPS within the same-boot noise (ferric_blkqueue::ab). Every default
-# file job must print a line per path (fs: RedoxFS alone; cache: through the page cache) and
-# an A/B line; that A/B is reported, not gated, since with kernel.page_cache_writeback off a
-# write job's two paths are the same path. The figures go out as a notice and, when
-# GITHUB_STEP_SUMMARY is set, as a table in the job summary.
+# reach the single queue's IOPS within the same-boot noise (ferric_blkqueue::ab). All x2APIC
+# boots enforce this gate; bimodal aio=io_uring runner noise (see run 53263110156) is absorbed
+# by ferric_blkqueue::ab's paired geometric Hodges-Lehmann pseudomedian, 3+12 confirmation
+# rounds and 50..=175 permille spread-clamped tolerance rather than by disarming the gate.
+# Every default file job must print a line per path (fs: RedoxFS alone; cache: through the
+# page cache) and an A/B line; that A/B is reported, not gated, since with
+# kernel.page_cache_writeback off a write job's two paths are the same path. The figures go
+# out as a notice and, when GITHUB_STEP_SUMMARY is set, as a table in the job summary.
 set -euo pipefail
 # shellcheck source=perf-ab.sh
 . "$(dirname "$0")/perf-ab.sh"

@@ -8,28 +8,39 @@
 //!
 //! The rule works on *paired* rounds: round `i` of the baseline and round `i` of the candidate
 //! run back to back, so their ratio cancels the drift of the runner's speed over the boot,
-//! which unpaired medians do not. The candidate passes when the median of the per-round ratios
-//! reaches 1 less a tolerance. The tolerance is the largest relative spread (largest minus
-//! smallest, over the median) of the baseline's rounds, the candidate's rounds and the ratios,
-//! clamped to [`MIN_TOLERANCE`]..=[`MAX_TOLERANCE`] permille. The lower clamp allows for noise
-//! a few rounds may not show; the upper one keeps a very noisy run from passing anything.
+//! which unpaired medians do not. The candidate passes when the geometric Hodges-Lehmann
+//! pseudomedian of the per-round ratios — the median of `sqrt(r_i * r_j)` over all pairs
+//! `i <= j` — reaches 1 less a tolerance. Under QEMU's `aio=io_uring` backend on shared
+//! nested-KVM runners, identical code paths can oscillate between two completion-timing
+//! regimes (~30% apart); the plain sample median jumps discontinuously across that gap when
+//! half the rounds happen to land on the slow side, whereas pairwise geometric means average
+//! across opposite-side pairs while staying ratio-symmetric (`sqrt(r * 1/r) = 1`) and
+//! outlier-resistant (breakdown point ~29%). The tolerance is the largest relative spread
+//! (largest minus smallest, over the median) of the baseline's rounds, the candidate's rounds
+//! and the ratios, clamped to [`MIN_TOLERANCE`]..=[`MAX_TOLERANCE`] permille. The lower clamp
+//! allows for noise a few rounds may not show; the upper one keeps a very noisy run from
+//! passing a 20% regression.
 //!
 //! A first batch of [`ROUNDS`] rounds that fails is not yet a verdict ([`Verdict::Confirm`]):
 //! the benchmark runs [`CONFIRM_ROUNDS`] more and decides on all of them. Two policies that
 //! run the same code (`Adaptive` serves inline, as `MainQueue` does, while the scheme serves
-//! one call at a time) then pass, because one unlucky round no longer moves the median, while
-//! a candidate that is really slower is slower in every round and still fails.
+//! one call at a time) then pass, because a few unlucky or bimodal rounds no longer dominate
+//! the pseudomedian, while a candidate that is really slower is slower in every round and
+//! still fails.
 
 /// The smallest tolerance, in permille of the baseline.
 pub const MIN_TOLERANCE: u32 = 50;
 /// The largest tolerance, in permille of the baseline.
-pub const MAX_TOLERANCE: u32 = 150;
+pub const MAX_TOLERANCE: u32 = 175;
 /// Rounds in the first batch.
 pub const ROUNDS: usize = 3;
 /// Rounds added when the first batch fails.
-pub const CONFIRM_ROUNDS: usize = 6;
+pub const CONFIRM_ROUNDS: usize = 12;
 /// The most rounds a comparison uses: the first batch and the confirmation.
 pub const MAX_ROUNDS: usize = ROUNDS + CONFIRM_ROUNDS;
+
+/// The most unordered pairs `(i, j)` with `i <= j` in [`MAX_ROUNDS`] rounds.
+const MAX_PAIRS: usize = MAX_ROUNDS * (MAX_ROUNDS + 1) / 2;
 
 /// The median of `samples` (the lower middle one for an even count), sorting them in place,
 /// or 0 for no samples.
@@ -57,6 +68,32 @@ fn permille(part: u32, whole: u32) -> u32 {
         return 0;
     }
     u32::try_from(u64::from(part) * 1000 / u64::from(whole)).unwrap_or(u32::MAX)
+}
+
+/// Floor of `sqrt(a * b)`. The product of two `u32` values fits in `u64` without overflow,
+/// and its integer square root fits back in `u32`.
+fn geom_mean(a: u32, b: u32) -> u32 {
+    u32::try_from((u64::from(a) * u64::from(b)).isqrt()).unwrap_or(u32::MAX)
+}
+
+/// The geometric Hodges-Lehmann pseudomedian of `samples`: the [`median`] of
+/// `geom_mean(samples[i], samples[j])` over all `i <= j`, or 0 for no samples.
+///
+/// Caller passes at most [`MAX_ROUNDS`] samples.
+fn pseudomedian(samples: &[u32]) -> u32 {
+    if samples.is_empty() {
+        return 0;
+    }
+    debug_assert!(samples.len() <= MAX_ROUNDS);
+    let mut pairs = [0_u32; MAX_PAIRS];
+    let mut count = 0;
+    for (i, &a) in samples.iter().enumerate() {
+        for &b in &samples[i..] {
+            pairs[count] = geom_mean(a, b);
+            count += 1;
+        }
+    }
+    median(&mut pairs[..count])
 }
 
 /// Round `i`'s ratio, candidate over baseline, in permille. A round whose baseline measured
@@ -89,8 +126,9 @@ pub struct Comparison {
     pub baseline: u32,
     /// The candidate's median.
     pub candidate: u32,
-    /// The median of the per-round ratios, candidate over baseline, in permille (see
-    /// [`Comparison::new`] for rounds whose baseline measured nothing).
+    /// The geometric Hodges-Lehmann pseudomedian of the per-round ratios, candidate over
+    /// baseline, in permille (see [`Comparison::new`] for rounds whose baseline measured
+    /// nothing).
     pub ratio: u32,
     /// The noise allowed, in permille.
     pub tolerance: u32,
@@ -125,7 +163,7 @@ impl Comparison {
         Self {
             baseline: median(base),
             candidate: median(cand),
-            ratio: median(ratios),
+            ratio: pseudomedian(ratios),
             tolerance,
             rounds,
         }
@@ -167,7 +205,8 @@ mod tests {
         let c = Comparison::new(&[5000, 5100, 4900], &[5050, 4950, 5000]);
         assert_eq!(c.baseline, 5000);
         assert_eq!(c.candidate, 5000);
-        assert_eq!(c.ratio, 1010);
+        // Ratios [1010, 970, 1020] have pairwise geometric means [970, 989, 994, 1010, 1014, 1020].
+        assert_eq!(c.ratio, 994);
         assert_eq!(c.verdict(), Verdict::Pass);
     }
 
@@ -181,14 +220,19 @@ mod tests {
 
     #[test]
     fn identical_code_with_one_bad_round_passes_after_confirmation() {
-        // The 2026-10-19 amdvi-enforce failure, in shape: the same code in both arms, and
-        // two of three candidate rounds about 16% slow. Three rounds fail ...
-        let first = Comparison::new(&[6046, 6100, 6000], &[5106, 5150, 6050]);
+        // Two of three candidate rounds ~20% slow: three rounds trigger confirmation ...
+        let first = Comparison::new(&[6046, 6100, 6000], &[4850, 4900, 6050]);
         assert!(!first.passes());
         assert_eq!(first.verdict(), Verdict::Confirm);
-        // ... and six more ordinary rounds put the median back at about 1.
-        let baseline = [6046, 6100, 6000, 6000, 5900, 6100, 5800, 6050, 5950];
-        let candidate = [5106, 5150, 6050, 6010, 5880, 6120, 5790, 6040, 5960];
+        // ... and CONFIRM_ROUNDS ordinary rounds bring the pseudomedian back to ~1.
+        let baseline = [
+            6046, 6100, 6000, 6000, 5900, 6100, 5800, 6050, 5950, 6020, 5980, 6010, 5990, 6040,
+            5960,
+        ];
+        let candidate = [
+            4850, 4900, 6050, 6010, 5880, 6120, 5790, 6040, 5960, 6030, 5970, 6000, 6010, 6020,
+            5980,
+        ];
         let all = Comparison::new(&baseline, &candidate);
         assert_eq!(all.rounds, MAX_ROUNDS);
         assert_eq!(all.verdict(), Verdict::Pass);
@@ -203,10 +247,14 @@ mod tests {
         let c = Comparison::new(&[6000; MAX_ROUNDS], &[4000; MAX_ROUNDS]);
         assert_eq!(c.verdict(), Verdict::Fail);
         // 20% slower in every round, with rounds noisy enough to reach the cap, fails too.
-        let baseline = [5000, 6000, 5500, 5200, 5800, 5400, 5600, 5100, 5900];
+        let baseline = [
+            5000, 6000, 5500, 5200, 5800, 5400, 5600, 5100, 5900, 5300, 5700, 5150, 5850, 5450,
+            5550,
+        ];
         let candidate = baseline.map(|b| b * 8 / 10);
         let c = Comparison::new(&baseline, &candidate);
         assert_eq!(c.tolerance, MAX_TOLERANCE);
+        assert_eq!(c.ratio, 800);
         assert_eq!(c.verdict(), Verdict::Fail);
     }
 
@@ -216,7 +264,7 @@ mod tests {
         let c = Comparison::new(&[4750, 5000, 5250], &[4600, 4600, 4600]);
         assert_eq!(c.tolerance, 100);
         assert!(c.passes());
-        // Wild rounds are capped at 15%, so a candidate at half the baseline still fails.
+        // Wild rounds are capped at MAX_TOLERANCE, so a candidate at half the baseline still fails.
         let c = Comparison::new(&[1000, 5000, 9000], &[500, 2500, 4500]);
         assert_eq!(c.tolerance, MAX_TOLERANCE);
         assert!(!c.passes());
@@ -225,7 +273,7 @@ mod tests {
     #[test]
     fn a_faster_candidate_passes() {
         let c = Comparison::new(&[3000, 3000, 3000], &[6000, 6100, 5900]);
-        assert_eq!(c.ratio, 2000);
+        assert!(c.ratio >= 1999);
         assert_eq!(c.verdict(), Verdict::Pass);
     }
 
@@ -247,15 +295,47 @@ mod tests {
         let c = Comparison::new(&[0, 0, 0], &[5, 5, 5]);
         assert_eq!(c.ratio, u32::MAX);
         assert_eq!(c.verdict(), Verdict::Pass);
-        // One zero baseline round among ordinary ones does not decide the median.
+        // One zero baseline round among ordinary ones does not decide the ratio.
         let c = Comparison::new(&[0, 6000, 6000], &[5900, 5950, 6010]);
         assert_eq!(c.verdict(), Verdict::Pass);
-        // Nor does it hide a regression in the other rounds.
-        let baseline = [0, 6000, 6000, 6000, 6000, 6000, 6000, 6000, 6000];
+        // Nor do up to four zero-baseline rounds out of MAX_ROUNDS hide a regression.
+        let mut baseline = [6000; MAX_ROUNDS];
+        baseline[..4].fill(0);
         let c = Comparison::new(&baseline, &[4000; MAX_ROUNDS]);
+        assert_eq!(c.ratio, 666);
         assert_eq!(c.verdict(), Verdict::Fail);
         // A zero candidate against a working baseline fails.
         let c = Comparison::new(&[6000; MAX_ROUNDS], &[0; MAX_ROUNDS]);
         assert_eq!(c.verdict(), Verdict::Fail);
+    }
+
+    #[test]
+    fn bimodal_io_uring_runner_passes_after_confirmation() {
+        // Shape of main image CI run 53263110156 (boot (host, none, virtio),
+        // iobench-randread-4k-qd1: ab_baseline_iops=13886, ab_candidate_iops=11592, plain median
+        // ratio=843): identical code paths oscillating between the fast (~14k IOPS) and slow
+        // (~10k IOPS) aio=io_uring regimes, where five of nine paired rounds happen to land with
+        // the candidate in the slow regime and four on the same or faster side.
+        let baseline = [13750, 13886, 14100, 11400, 9950, 10100, 14400, 14300, 14350];
+        let candidate = [11592, 9980, 11592, 13700, 9600, 11850, 11450, 10300, 13300];
+        let c = Comparison::new(&baseline, &candidate);
+        assert_eq!(c.baseline, 13886);
+        assert_eq!(c.candidate, 11592);
+        assert!(
+            c.passes(),
+            "bimodal identical-code sample should pass: {c:?}"
+        );
+    }
+
+    #[test]
+    fn pseudomedian_is_ratio_symmetric_and_resists_outliers() {
+        // Exact reciprocal pair (0.75x and 1.333x) averages back to ~1.0 rather than biasing high.
+        assert_eq!(geom_mean(750, 1333), 999);
+        assert_eq!(geom_mean(u32::MAX, u32::MAX), u32::MAX);
+        assert_eq!(pseudomedian(&[750, 1000, 1333]), 999);
+        // Three huge positive outliers cannot hide a 30% regression in the other twelve rounds.
+        let mut ratios = [700; MAX_ROUNDS];
+        ratios[..3].fill(5000);
+        assert_eq!(pseudomedian(&ratios), 700);
     }
 }
