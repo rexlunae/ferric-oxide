@@ -79,6 +79,8 @@ mod task;
 pub mod exec;
 #[cfg(all(test, feature = "alloc"))]
 mod exec_tests;
+#[cfg(feature = "placement")]
+pub mod worker_placement;
 
 pub use clock::{Clock, FakeClock};
 pub use task::{Step, TaskCtx, TaskId};
@@ -87,4 +89,9 @@ pub use task::{Step, TaskCtx, TaskId};
 pub use exec::{
     AdmissionError, CancelError, Config, ConfigError, Executor, JoinOutcome, Notify, PollOutcome,
     Stats, TaskState, TransitionError, WakeState, Waker, WakerVTable,
+};
+#[cfg(feature = "placement")]
+pub use worker_placement::{
+    NumaPlacementSummary, NumaPolicy, PlacementError, PlacementSummary, WorkerAssignment,
+    WorkerCount, WorkerPlacementPlan, WorkerPlacementPolicy, plan_workers,
 };

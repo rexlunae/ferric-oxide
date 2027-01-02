@@ -124,6 +124,7 @@ jobs:
           cargo test --locked --workspace
           cargo test --locked -p ferric-sched-core --features alloc
           cargo test --locked -p ferric-timed --features alloc
+          cargo test --locked -p ferric-exec-core --features placement
           cargo test --locked --manifest-path recipes/tests/ferric-ring-test/files/Cargo.toml
           cargo test --locked --manifest-path recipes/tests/ferric-aslr-test/files/Cargo.toml
           cargo test --locked --manifest-path recipes/tests/ferric-blkgrant-test/files/Cargo.toml
@@ -133,6 +134,7 @@ jobs:
           cargo miri test --locked -p ferric-heap -p ferric-exec-core -p ferric-devicetree
           cargo miri test --locked -p ferric-sched-core --features alloc
           cargo miri test --locked -p ferric-timed --features alloc
+          cargo miri test --locked -p ferric-exec-core --features placement --lib
       - name: Scheduler run-queue feature checks
         run: |
           cargo clippy --locked --no-deps --all-targets -p ferric-sched-core --features alloc -- -D warnings
@@ -141,6 +143,10 @@ jobs:
         run: |
           cargo clippy --locked --no-deps --all-targets -p ferric-timed --features alloc -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-timed --features alloc
+      - name: Executor placement feature checks
+        run: |
+          cargo clippy --locked --no-deps --all-targets -p ferric-exec-core --features placement -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core --features placement
       - name: Port-I/O authorization test checks
         run: |
           rustup target add x86_64-unknown-redox

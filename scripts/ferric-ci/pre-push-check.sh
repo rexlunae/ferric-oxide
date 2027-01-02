@@ -111,6 +111,9 @@ run_step "cargo fmt (kernel helper, crates/kernel/rustfmt.toml)" \
 run_step "cargo clippy (strict, Ferric tools/libraries)" \
     cargo clippy --locked --no-deps --all-targets "${package_args[@]}" -- -D warnings
 
+run_step "cargo clippy (strict, ferric-exec-core placement)" \
+    cargo clippy --locked --no-deps --all-targets -p ferric-exec-core --features placement -- -D warnings
+
 run_step "cargo doc (strict, Ferric tools/libraries)" \
     env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps "${package_args[@]}" -p ferric-iommu
 
@@ -120,8 +123,14 @@ run_step "cargo doc (strict, all-features: ferric-iommu, ferric-trace)" \
 run_step "cargo doc (strict, all-features: fox-core)" \
     env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features -p fox-core
 
+run_step "cargo doc (strict, ferric-exec-core placement)" \
+    env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core --features placement
+
 run_step "cargo test (Ferric tools/libraries)" \
     cargo test --locked "${package_args[@]}"
+
+run_step "cargo test (ferric-exec-core placement)" \
+    cargo test --locked -p ferric-exec-core --features placement
 
 if [ "$full" -eq 1 ]; then
     run_step "cargo test --locked --workspace" \

@@ -1367,6 +1367,9 @@ dependencies = [
 [[package]]
 name = "ferric-exec-core"
 version = "0.1.0"
+dependencies = [
+ "ferric-sched-core",
+]
 
 [[package]]
 name = "ferric-exfat"

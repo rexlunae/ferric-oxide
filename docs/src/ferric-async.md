@@ -193,6 +193,42 @@ and timer registration remain #181/#187 work; this PR does not install them.
   may precede it. A budget that must hold regardless of a poll's length is
   a [#188]/[#190] deliverable, not an executor check between polls.
 
+### Worker-pool placement
+
+With the default-off `placement` Cargo feature of `crates/exec-core` (which
+enables `alloc` and `ferric-sched-core`'s `alloc` feature),
+`ferric_exec_core::worker_placement` provides a host-tested, deterministic
+worker-pool planner (`plan_workers`, `WorkerPlacementPolicy`,
+`WorkerPlacementPlan`, `WorkerAssignment`, `PlacementSummary`,
+`PlacementError`) over a validated `ferric_sched_core::topology::TopologySnapshot`.
+
+- **Boundary with `sched-core` placement.** `ferric_sched_core::topology` owns
+  the validated machine snapshot (`TopologySnapshot`, `CpuTopology`,
+  `CacheTopology`, `NumaDomain`, core classes, SMT sibling sets and NUMA
+  distances) and `ferric_sched_core::placement` decides *per-task* CPU affinity
+  and steal domains. `exec-core::worker_placement` decides *worker-pool
+  composition* — how many pinned workers to create and which logical CPU each
+  worker is pinned to — reusing `sched-core`'s topology and per-task
+  `PlacementPolicy` scorer instead of reimplementing topology parsing or
+  per-task scoring.
+- **Rules and invariants.** The planner sizes the pool from the requested
+  `WorkerCount` (`Auto`, `Exact`, or `UpTo`) and eligible online CPUs, never
+  exceeding online CPUs unless oversubscription is explicitly allowed. It
+  honours optional hard CPU affinity, required or preferred home NUMA domains
+  (falling back to remote domains in ascending NUMA distance order, then
+  ascending `NumaNodeId`), minimum core-class capacity, and optional per-CPU
+  worker caps, returning typed
+  `PlacementError` values when constraints or caps cannot be satisfied. Within
+  each NUMA tier it spreads workers across distinct physical cores before
+  using SMT siblings (under `SmtPolicy::AvoidSiblings`), delegates capacity
+  and shared-cache tie-breaking to `sched-core::placement::PlacementPolicy`,
+  and produces deterministic assignments without `HashMap` iteration-order
+  dependence.
+- **Scope.** The planner chooses static pinned homes for a snapshot epoch and
+  preserves non-`Send` worker ownership (no task migration or work stealing).
+  It is host-tested on synthetic topologies; kernel worker startup and hardware
+  topology discovery remain open on [#181] and [#191].
+
 ## Request-scoped ownership
 
 Each future's request carries its own identity and resources: caller pid /

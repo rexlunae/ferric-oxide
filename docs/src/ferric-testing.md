@@ -1346,6 +1346,20 @@ checks. Host CI includes it with strict Clippy/Rustdoc. The crate is not linked
 into the kernel yet; these tests do not exercise actual interrupts, scheduler
 wait registration or timer hardware.
 
+With the default-off `placement` feature enabled,
+`cargo test --locked -p ferric-exec-core --features placement` adds the
+`worker_placement` unit tests and doctest (pool sizing, oversubscription and
+per-CPU caps, SMT physical-core spreading, hybrid core capacities, NUMA home
+locality and ascending distance/`NumaNodeId` fallback, shared-cache spreading,
+shuffled-input determinism and typed constraint errors).
+`cargo miri test --locked -p ferric-exec-core --features placement --lib` checks
+the placement planner under Miri. Host CI runs those tests alongside strict
+Clippy (`cargo clippy --locked --no-deps --all-targets -p ferric-exec-core
+--features placement -- -D warnings`) and warning-free Rustdoc
+(`RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core
+--features placement`); `scripts/ferric-ci/pre-push-check.sh` mirrors the
+placement Clippy, Rustdoc and test checks locally.
+
 ### Measured scheduler accounting
 
 `cargo test --locked -p ferric-sched-core` covers allocation-free real elapsed

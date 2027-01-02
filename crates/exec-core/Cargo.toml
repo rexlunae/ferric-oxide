@@ -6,6 +6,7 @@ license = "MIT"
 description = "Host-testable no_std executor core for kernel async work"
 
 [dependencies]
+ferric-sched-core = { path = "../sched-core", default-features = false, optional = true }
 
 [features]
 default = ["alloc"]
@@ -13,6 +14,10 @@ default = ["alloc"]
 # need neither allocations nor locks. Turning this off leaves the clock, task ids
 # and task-step types; constructing an executor requires alloc.
 alloc = []
+# Capacity- and NUMA-aware worker-pool placement (`worker_placement`), reusing
+# `ferric-sched-core`'s validated topology and per-task placement model.
+# Default-off so the standalone executor core retains zero dependencies.
+placement = ["alloc", "dep:ferric-sched-core", "ferric-sched-core?/alloc"]
 
 [[example]]
 name = "microbench"
