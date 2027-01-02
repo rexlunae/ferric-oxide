@@ -626,11 +626,16 @@ impl Reservation {
         Duration::from_nanos(self.remaining)
     }
 
-    /// Returns the absolute deadline `d` while a cycle is active.
+    /// Returns the absolute replenishment deadline `d` while a cycle is active.
     ///
-    /// While `Active` or `Running`, a one-shot replenishment event belongs at
-    /// `d`; while `Throttled`, the budget-expiry event remains armed at `d`
-    /// even when this is the only runnable entity. Returns `None` when
+    /// This hook only exposes the cycle replenishment deadline `d`; it does
+    /// not expose or enforce running-budget expiry. While `Active` or
+    /// `Running`, a one-shot replenishment event belongs at `d`; while
+    /// `Throttled`, the replenishment event remains armed at `d` even when
+    /// this is the only runnable entity. To enforce running-budget expiry,
+    /// callers must arm a separate budget-expiry timer using
+    /// [`Self::remaining`] and charge measured execution with
+    /// [`Self::account`] before handling the event. Returns `None` when
     /// `Inactive`; a finished cycle may still preserve its budget and deadline
     /// internally for a wake before `d`, but no timer event is armed.
     pub const fn deadline(&self) -> Option<u128> {
@@ -1019,16 +1024,21 @@ impl Reservation {
 
     /// Services deadline replenishment through `now`.
     ///
-    /// This is the single one-shot event hook for the reservation. Missed
-    /// replenishments are counted and healed to the last boundary at or before
-    /// `now` rather than queued; the next deadline is the first boundary after
-    /// `now`. While the reservation is `Running`, a boundary exactly at `now`
-    /// stays pending until a charge or completion ending at that boundary is
-    /// settled against the old cycle, so replenishment does not discard unused
-    /// budget before that execution is accounted. Boundaries serviced while a
-    /// running owner is still unaccounted keep the pre-service accounting
-    /// checkpoint so a later charge spanning them is settled in the cycles
-    /// where the execution ran.
+    /// This is the one-shot replenishment hook for the reservation: it only
+    /// services cycle replenishment deadlines at `d` and does not enforce
+    /// running-budget expiry. Calling `tick()` before `d` while `Running`
+    /// leaves the reservation running without deducting budget; callers must
+    /// arm running-budget expiry separately using [`Self::remaining`] and
+    /// charge measured execution with [`Self::account`] before handling the
+    /// event. Missed replenishments are counted and healed to the last
+    /// boundary at or before `now` rather than queued; the next deadline is
+    /// the first boundary after `now`. While the reservation is `Running`, a
+    /// boundary exactly at `now` stays pending until a charge or completion
+    /// ending at that boundary is settled against the old cycle, so
+    /// replenishment does not discard unused budget before that execution is
+    /// accounted. Boundaries serviced while a running owner is still
+    /// unaccounted keep the pre-service accounting checkpoint so a later
+    /// charge spanning them is settled in the cycles where the execution ran.
     pub fn tick(&mut self, now: u128) {
         let deadline_before = self.deadline;
         let running_boundary = self.state == ReservationState::Running
