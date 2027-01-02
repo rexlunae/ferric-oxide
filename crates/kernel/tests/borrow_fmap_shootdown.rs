@@ -28,7 +28,7 @@ use rmm::{
 use syscall::error::{Error, EIO, ENOMEM};
 
 use crate::{
-    borrow_fmap::{borrow_shared_pages, BorrowFmapOps, SharedRef},
+    borrow_fmap::{borrow_shared_pages, consume_flusher_dirty, BorrowFmapOps, SharedRef},
     cpu_set::{LogicalCpuId, LogicalCpuSet},
     tlb::{TlbAcks, TlbInvalidation, TlbMailbox},
 };
@@ -404,6 +404,10 @@ impl ShootdownSystem {
     fn handled(&self, cpu: usize) -> usize {
         self.cpus[cpu].shootdowns_handled.load(Ordering::SeqCst)
     }
+
+    fn remote_full_flushes(&self, cpu: usize) -> usize {
+        self.cpus[cpu].full_flushes.load(Ordering::SeqCst)
+    }
 }
 
 /// Mirrors the `tlb_stats::flush_batch` counters incremented by `Flusher::flush`.
@@ -450,7 +454,6 @@ struct HostFlusher {
     entries: Vec<FlusherEntry>,
     dirty: bool,
     invalidation: TlbInvalidation,
-    stats: FlusherStats,
 }
 
 impl HostFlusher {
@@ -468,7 +471,6 @@ impl HostFlusher {
             entries: Vec::new(),
             dirty: false,
             invalidation: TlbInvalidation::new(),
-            stats: FlusherStats::default(),
         }
     }
 
@@ -480,13 +482,14 @@ impl HostFlusher {
         &mut self,
         page_num: usize,
         frames: &mut FrameTable,
+        stats: &mut FlusherStats,
         events: &mut Vec<Event>,
         src_lock_held: bool,
     ) {
-        self.dirty = true;
         if self.entries.len() == 32 {
-            self.flush(frames, events, src_lock_held);
+            self.flush(frames, stats, events, src_lock_held);
         }
+        self.dirty = true;
         self.entries.push(FlusherEntry::Other);
         self.invalidation.add(page_num, 1);
     }
@@ -496,22 +499,28 @@ impl HostFlusher {
         page_num: usize,
         frame: PhysicalAddress,
         frames: &mut FrameTable,
+        stats: &mut FlusherStats,
         events: &mut Vec<Event>,
         src_lock_held: bool,
     ) {
-        self.dirty = true;
         if self.entries.len() == 32 {
-            self.flush(frames, events, src_lock_held);
+            self.flush(frames, stats, events, src_lock_held);
         }
+        self.dirty = true;
         self.entries.push(FlusherEntry::Free(frame));
         self.invalidation.add(page_num, 1);
     }
 
-    fn flush(&mut self, frames: &mut FrameTable, events: &mut Vec<Event>, src_lock_held: bool) {
+    fn flush(
+        &mut self,
+        frames: &mut FrameTable,
+        stats: &mut FlusherStats,
+        events: &mut Vec<Event>,
+        src_lock_held: bool,
+    ) {
         let entries = core::mem::take(&mut self.entries);
         let mut invalidation = core::mem::take(&mut self.invalidation);
-        let was_dirty = core::mem::replace(&mut self.dirty, false);
-        if entries.is_empty() && !was_dirty {
+        if !consume_flusher_dirty(entries.is_empty(), &mut self.dirty) {
             return;
         }
         assert!(
@@ -542,8 +551,8 @@ impl HostFlusher {
 
         if self.active_cpus.contains(self.current_cpu) {
             invalidation.invalidate(
-                |page| self.stats.local_pages.push(page),
-                || self.stats.local_full_flushes += 1,
+                |page| stats.local_pages.push(page),
+                || stats.local_full_flushes += 1,
             );
         }
 
@@ -561,12 +570,12 @@ impl HostFlusher {
         }
 
         let queued_entries = entries.len();
-        self.stats.flush_batches += 1;
-        self.stats.flush_batch_pages += queued_entries as u64;
+        stats.flush_batches += 1;
+        stats.flush_batch_pages += queued_entries as u64;
         if targets > 0 {
-            self.stats.shootdowns += 1;
-            self.stats.shootdown_targets += u64::from(targets);
-            self.stats.shootdown_pages += queued_entries as u64;
+            stats.shootdowns += 1;
+            stats.shootdown_targets += u64::from(targets);
+            stats.shootdown_pages += queued_entries as u64;
         }
         events.push(Event::SrcShootdownCompleted {
             targets,
@@ -596,23 +605,39 @@ enum FaultInPlan {
 }
 
 struct HostBorrowOps<'a> {
-    src_mapper: PageMapper<TestArch, TestAlloc>,
+    src_mapper: &'a mut PageMapper<TestArch, TestAlloc>,
     src_base: VirtualAddress,
     src_lock_held: bool,
     src_flusher: HostFlusher,
     frames: &'a mut FrameTable,
+    stats: &'a mut FlusherStats,
     force_in_place_upgrade: bool,
     fault_in_plans: BTreeMap<usize, FaultInPlan>,
     dst_new_mappings: Vec<(usize, usize)>,
     dst_freed: Vec<(usize, usize)>,
     dst_unmapped: Vec<Unmapped>,
-    events: Vec<Event>,
+    events: &'a mut Vec<Event>,
+}
+
+impl Drop for HostBorrowOps<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        // Mirrors `SharedBorrowOps` dropping `src_flusher` (`Flusher::drop` -> `Flusher::flush`)
+        // before `guard` releases the source address space's lock. On a failed `fault_in_src`
+        // (`EIO`), `src_lock_held` is already `false`, so `Flusher::drop` must be a no-op without
+        // issuing a shootdown.
+        self.src_flusher
+            .flush(self.frames, self.stats, self.events, self.src_lock_held);
+        self.src_lock_held = false;
+    }
 }
 
 impl BorrowFmapOps<TestArch, TestAlloc> for HostBorrowOps<'_> {
     fn src_mapper(&mut self) -> &mut PageMapper<TestArch, TestAlloc> {
         assert!(self.src_lock_held, "source lock must be held");
-        &mut self.src_mapper
+        self.src_mapper
     }
 
     fn fault_in_src(&mut self, index: usize) -> Result<PhysicalAddress, ()> {
@@ -663,8 +688,13 @@ impl BorrowFmapOps<TestArch, TestAlloc> for HostBorrowOps<'_> {
     ) {
         let page_num = self.src_base.add(index * PAGE).data() / PAGE;
         self.events.push(Event::SrcRemapQueued(page_num));
-        self.src_flusher
-            .queue_remap(page_num, self.frames, &mut self.events, self.src_lock_held);
+        self.src_flusher.queue_remap(
+            page_num,
+            self.frames,
+            self.stats,
+            self.events,
+            self.src_lock_held,
+        );
     }
 
     fn queue_src_free(&mut self, index: usize, old_frame: PhysicalAddress) {
@@ -675,14 +705,19 @@ impl BorrowFmapOps<TestArch, TestAlloc> for HostBorrowOps<'_> {
             page_num,
             old_frame,
             self.frames,
-            &mut self.events,
+            self.stats,
+            self.events,
             self.src_lock_held,
         );
     }
 
     fn flush_src(&mut self) {
+        assert!(
+            self.src_lock_held,
+            "borrow_shared_pages must not call flush_src after fault_in_src released the source lock"
+        );
         self.src_flusher
-            .flush(self.frames, &mut self.events, self.src_lock_held);
+            .flush(self.frames, self.stats, self.events, self.src_lock_held);
     }
 
     fn queue_dst_new_mapping(&mut self, index: usize, phys: PhysicalAddress) {
@@ -762,37 +797,45 @@ fn cow_to_shared_remap_shoots_down_source_cpus_and_drops_old_frame_refcount() {
     map_src_page(&mut src_mapper, 0, old_frame, user_ro());
 
     let system = ShootdownSystem::new();
-    let mut ops = HostBorrowOps {
-        src_mapper,
-        src_base: VirtualAddress::new(SRC_VIRT),
-        src_lock_held: true,
-        src_flusher: HostFlusher::new(
-            active_two_cpus(),
-            LogicalCpuId::new(SRC_CPU as u32),
-            Arc::clone(&system),
-            WaitPolicy::ServeInline,
-        ),
-        frames: &mut frames,
-        force_in_place_upgrade: false,
-        fault_in_plans: BTreeMap::new(),
-        dst_new_mappings: Vec::new(),
-        dst_freed: Vec::new(),
-        dst_unmapped: Vec::new(),
-        events: Vec::new(),
-    };
+    let mut stats = FlusherStats::default();
+    let mut events = Vec::new();
+    {
+        let mut ops = HostBorrowOps {
+            src_mapper: &mut src_mapper,
+            src_base: VirtualAddress::new(SRC_VIRT),
+            src_lock_held: true,
+            src_flusher: HostFlusher::new(
+                active_two_cpus(),
+                LogicalCpuId::new(SRC_CPU as u32),
+                Arc::clone(&system),
+                WaitPolicy::ServeInline,
+            ),
+            frames: &mut frames,
+            stats: &mut stats,
+            force_in_place_upgrade: false,
+            fault_in_plans: BTreeMap::new(),
+            dst_new_mappings: Vec::new(),
+            dst_freed: Vec::new(),
+            dst_unmapped: Vec::new(),
+            events: &mut events,
+        };
 
-    borrow_shared_pages(
-        VirtualAddress::new(SRC_VIRT),
-        VirtualAddress::new(DST_VIRT),
-        1,
-        user_rw(),
-        &mut dst_mapper,
-        &mut ops,
-    )
-    .expect("shared borrow succeeds");
+        borrow_shared_pages(
+            VirtualAddress::new(SRC_VIRT),
+            VirtualAddress::new(DST_VIRT),
+            1,
+            user_rw(),
+            &mut dst_mapper,
+            &mut ops,
+        )
+        .expect("shared borrow succeeds");
+        assert!(!ops.src_flusher.is_pending());
+        // Dropping `ops` mirrors `Grant::borrow_fmap`'s `drop(ops)` (`Flusher::drop` -> `flush()`),
+        // which must be a no-op and must not trigger a second full (`set_all`) shootdown.
+        drop(ops);
+    }
 
-    let (src_phys, src_flags) = ops
-        .src_mapper
+    let (src_phys, src_flags) = src_mapper
         .translate(VirtualAddress::new(SRC_VIRT))
         .expect("source page stays mapped");
     let (dst_phys, dst_flags) = dst_mapper
@@ -811,36 +854,35 @@ fn cow_to_shared_remap_shoots_down_source_cpus_and_drops_old_frame_refcount() {
         "CoW copy preserves page contents"
     );
 
-    // (a) Source shootdown was requested, accounted, and delivered to both local and remote CPUs.
+    // (a) Source shootdown was requested, accounted, and delivered ONCE to both local and remote
+    // CPUs, with no second full (`set_all`) shootdown from `Flusher::drop`.
     // Both the remap entry and the deferred FREE entry queue `src_page_num`, and
     // `TlbInvalidation::add` coalesces contiguous runs rather than deduplicating identical pages.
     let src_page_num = SRC_VIRT / PAGE;
-    assert_eq!(ops.src_flusher.stats.flush_batches, 1);
-    assert_eq!(ops.src_flusher.stats.shootdowns, 1);
-    assert_eq!(ops.src_flusher.stats.shootdown_targets, 1);
-    assert_eq!(ops.src_flusher.stats.shootdown_pages, 2);
-    assert_eq!(
-        ops.src_flusher.stats.local_pages,
-        [src_page_num, src_page_num]
-    );
+    assert_eq!(stats.flush_batches, 1);
+    assert_eq!(stats.shootdowns, 1);
+    assert_eq!(stats.shootdown_targets, 1);
+    assert_eq!(stats.shootdown_pages, 2);
+    assert_eq!(stats.local_full_flushes, 0);
+    assert_eq!(stats.local_pages, [src_page_num, src_page_num]);
     assert_eq!(
         system.remote_pages(REMOTE_CPU),
         [src_page_num, src_page_num]
     );
     assert_eq!(system.handled(REMOTE_CPU), 1);
-    assert!(!ops.src_flusher.is_pending());
+    assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
 
     // (b) Old frame's refcount dropped from Cow(2) to One, and new frame is Shared(2).
-    assert_eq!(ops.frames.refcount(old_frame), Some(RefCount::One));
+    assert_eq!(frames.refcount(old_frame), Some(RefCount::One));
     assert!(
-        ops.frames.freed.is_empty(),
+        frames.freed.is_empty(),
         "other CoW holder still owns one reference"
     );
-    assert_eq!(ops.frames.refcount(src_phys), Some(RefCount::Shared(2)));
+    assert_eq!(frames.refcount(src_phys), Some(RefCount::Shared(2)));
 
     // Strict ordering: shootdown completed before old frame's refcount was dropped.
     assert_eq!(
-        ops.events,
+        events,
         [
             Event::SrcRemapQueued(src_page_num),
             Event::SrcFreeQueued(src_page_num, old_frame.data()),
@@ -897,35 +939,49 @@ fn old_frame_is_released_only_after_remote_cpu_acknowledges_shootdown() {
         remote_rc.store(RefCount::One.to_raw(), Ordering::Release);
         remote_saw_flag.store(true, Ordering::Release);
         assert!(remote_system.serve(REMOTE_CPU));
+        // Keep serving until `drop(ops)` finishes so a buggy drop-time flush fails assertions
+        // cleanly instead of deadlocking.
+        while !remote_done.load(Ordering::Acquire) {
+            if !remote_system.serve(REMOTE_CPU) {
+                std::thread::yield_now();
+            }
+        }
     });
 
-    let mut ops = HostBorrowOps {
-        src_mapper,
-        src_base: VirtualAddress::new(SRC_VIRT),
-        src_lock_held: true,
-        src_flusher: HostFlusher::new(
-            active_two_cpus(),
-            LogicalCpuId::new(SRC_CPU as u32),
-            Arc::clone(&system),
-            WaitPolicy::WaitForThreads,
-        ),
-        frames: &mut frames,
-        force_in_place_upgrade: false,
-        fault_in_plans: BTreeMap::new(),
-        dst_new_mappings: Vec::new(),
-        dst_freed: Vec::new(),
-        dst_unmapped: Vec::new(),
-        events: Vec::new(),
-    };
+    let mut stats = FlusherStats::default();
+    let mut events = Vec::new();
+    let res = {
+        let mut ops = HostBorrowOps {
+            src_mapper: &mut src_mapper,
+            src_base: VirtualAddress::new(SRC_VIRT),
+            src_lock_held: true,
+            src_flusher: HostFlusher::new(
+                active_two_cpus(),
+                LogicalCpuId::new(SRC_CPU as u32),
+                Arc::clone(&system),
+                WaitPolicy::WaitForThreads,
+            ),
+            frames: &mut frames,
+            stats: &mut stats,
+            force_in_place_upgrade: false,
+            fault_in_plans: BTreeMap::new(),
+            dst_new_mappings: Vec::new(),
+            dst_freed: Vec::new(),
+            dst_unmapped: Vec::new(),
+            events: &mut events,
+        };
 
-    let res = borrow_shared_pages(
-        VirtualAddress::new(SRC_VIRT),
-        VirtualAddress::new(DST_VIRT),
-        1,
-        user_rw(),
-        &mut dst_mapper,
-        &mut ops,
-    );
+        let res = borrow_shared_pages(
+            VirtualAddress::new(SRC_VIRT),
+            VirtualAddress::new(DST_VIRT),
+            1,
+            user_rw(),
+            &mut dst_mapper,
+            &mut ops,
+        );
+        drop(ops);
+        res
+    };
     borrow_finished.store(true, Ordering::Release);
     remote_thread.join().unwrap();
     res.expect("shared borrow succeeds");
@@ -936,14 +992,14 @@ fn old_frame_is_released_only_after_remote_cpu_acknowledges_shootdown() {
         [SRC_VIRT / PAGE, SRC_VIRT / PAGE]
     );
     assert_eq!(system.handled(REMOTE_CPU), 1);
-    assert_eq!(ops.src_flusher.stats.shootdowns, 1);
+    assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
+    assert_eq!(stats.flush_batches, 1);
+    assert_eq!(stats.shootdowns, 1);
+    assert_eq!(stats.local_full_flushes, 0);
     // Final reference dropped after the shootdown, so the old frame was deallocated.
-    assert_eq!(ops.frames.refcount(old_frame), None);
-    assert_eq!(ops.frames.freed, [old_frame.data()]);
-    assert_eq!(
-        ops.events.last(),
-        Some(&Event::OldFrameFreed(old_frame.data()))
-    );
+    assert_eq!(frames.refcount(old_frame), None);
+    assert_eq!(frames.freed, [old_frame.data()]);
+    assert_eq!(events.last(), Some(&Event::OldFrameFreed(old_frame.data())));
 }
 
 /// Already-shared, exclusively-owned (`RefCount::One`), and untracked device pages do not trigger
@@ -973,42 +1029,50 @@ fn non_cow_and_device_pages_need_no_source_shootdown_and_preserve_memory_types()
     );
 
     let system = ShootdownSystem::new();
-    let mut ops = HostBorrowOps {
-        src_mapper,
-        src_base: VirtualAddress::new(SRC_VIRT),
-        src_lock_held: true,
-        src_flusher: HostFlusher::new(
-            active_two_cpus(),
-            LogicalCpuId::new(SRC_CPU as u32),
-            Arc::clone(&system),
-            WaitPolicy::ServeInline,
-        ),
-        frames: &mut frames,
-        force_in_place_upgrade: false,
-        fault_in_plans: BTreeMap::new(),
-        dst_new_mappings: Vec::new(),
-        dst_freed: Vec::new(),
-        dst_unmapped: Vec::new(),
-        events: Vec::new(),
-    };
+    let mut stats = FlusherStats::default();
+    let mut events = Vec::new();
+    {
+        let mut ops = HostBorrowOps {
+            src_mapper: &mut src_mapper,
+            src_base: VirtualAddress::new(SRC_VIRT),
+            src_lock_held: true,
+            src_flusher: HostFlusher::new(
+                active_two_cpus(),
+                LogicalCpuId::new(SRC_CPU as u32),
+                Arc::clone(&system),
+                WaitPolicy::ServeInline,
+            ),
+            frames: &mut frames,
+            stats: &mut stats,
+            force_in_place_upgrade: false,
+            fault_in_plans: BTreeMap::new(),
+            dst_new_mappings: Vec::new(),
+            dst_freed: Vec::new(),
+            dst_unmapped: Vec::new(),
+            events: &mut events,
+        };
 
-    borrow_shared_pages(
-        VirtualAddress::new(SRC_VIRT),
-        VirtualAddress::new(DST_VIRT),
-        3,
-        user_rw(),
-        &mut dst_mapper,
-        &mut ops,
-    )
-    .expect("borrowing non-CoW and device pages succeeds");
+        borrow_shared_pages(
+            VirtualAddress::new(SRC_VIRT),
+            VirtualAddress::new(DST_VIRT),
+            3,
+            user_rw(),
+            &mut dst_mapper,
+            &mut ops,
+        )
+        .expect("borrowing non-CoW and device pages succeeds");
+        drop(ops);
+    }
 
-    assert_eq!(ops.src_flusher.stats.flush_batches, 0);
-    assert_eq!(ops.src_flusher.stats.shootdowns, 0);
+    assert_eq!(stats.flush_batches, 0);
+    assert_eq!(stats.shootdowns, 0);
+    assert_eq!(stats.local_full_flushes, 0);
     assert_eq!(system.handled(REMOTE_CPU), 0);
-    assert!(ops.events.is_empty());
+    assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
+    assert!(events.is_empty());
 
-    assert_eq!(ops.frames.refcount(one_frame), Some(RefCount::Shared(2)));
-    assert_eq!(ops.frames.refcount(shared_frame), Some(RefCount::Shared(3)));
+    assert_eq!(frames.refcount(one_frame), Some(RefCount::Shared(2)));
+    assert_eq!(frames.refcount(shared_frame), Some(RefCount::Shared(3)));
 
     let (dev_phys, dev_flags) = dst_mapper
         .translate(VirtualAddress::new(DST_VIRT + 2 * PAGE))
@@ -1032,43 +1096,53 @@ fn in_place_cow_upgrade_still_shoots_down_source_without_freeing_frame() {
     map_src_page(&mut src_mapper, 0, frame, user_ro());
 
     let system = ShootdownSystem::new();
-    let mut ops = HostBorrowOps {
-        src_mapper,
-        src_base: VirtualAddress::new(SRC_VIRT),
-        src_lock_held: true,
-        src_flusher: HostFlusher::new(
-            active_two_cpus(),
-            LogicalCpuId::new(SRC_CPU as u32),
-            Arc::clone(&system),
-            WaitPolicy::ServeInline,
-        ),
-        frames: &mut frames,
-        force_in_place_upgrade: true,
-        fault_in_plans: BTreeMap::new(),
-        dst_new_mappings: Vec::new(),
-        dst_freed: Vec::new(),
-        dst_unmapped: Vec::new(),
-        events: Vec::new(),
-    };
+    let mut stats = FlusherStats::default();
+    let mut events = Vec::new();
+    {
+        let mut ops = HostBorrowOps {
+            src_mapper: &mut src_mapper,
+            src_base: VirtualAddress::new(SRC_VIRT),
+            src_lock_held: true,
+            src_flusher: HostFlusher::new(
+                active_two_cpus(),
+                LogicalCpuId::new(SRC_CPU as u32),
+                Arc::clone(&system),
+                WaitPolicy::ServeInline,
+            ),
+            frames: &mut frames,
+            stats: &mut stats,
+            force_in_place_upgrade: true,
+            fault_in_plans: BTreeMap::new(),
+            dst_new_mappings: Vec::new(),
+            dst_freed: Vec::new(),
+            dst_unmapped: Vec::new(),
+            events: &mut events,
+        };
 
-    borrow_shared_pages(
-        VirtualAddress::new(SRC_VIRT),
-        VirtualAddress::new(DST_VIRT),
-        1,
-        user_rw(),
-        &mut dst_mapper,
-        &mut ops,
-    )
-    .expect("in-place upgrade succeeds");
+        borrow_shared_pages(
+            VirtualAddress::new(SRC_VIRT),
+            VirtualAddress::new(DST_VIRT),
+            1,
+            user_rw(),
+            &mut dst_mapper,
+            &mut ops,
+        )
+        .expect("in-place upgrade succeeds");
+        drop(ops);
+    }
 
     let src_page_num = SRC_VIRT / PAGE;
-    assert_eq!(ops.src_flusher.stats.shootdowns, 1);
-    assert_eq!(ops.src_flusher.stats.shootdown_pages, 1);
+    assert_eq!(stats.flush_batches, 1);
+    assert_eq!(stats.shootdowns, 1);
+    assert_eq!(stats.shootdown_pages, 1);
+    assert_eq!(stats.local_full_flushes, 0);
+    assert_eq!(system.handled(REMOTE_CPU), 1);
+    assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
     assert_eq!(system.remote_pages(REMOTE_CPU), [src_page_num]);
-    assert_eq!(ops.frames.refcount(frame), Some(RefCount::Shared(2)));
-    assert!(ops.frames.freed.is_empty());
+    assert_eq!(frames.refcount(frame), Some(RefCount::Shared(2)));
+    assert!(frames.freed.is_empty());
     assert_eq!(
-        ops.events,
+        events,
         [
             Event::SrcRemapQueued(src_page_num),
             Event::SrcShootdownCompleted {
@@ -1099,55 +1173,66 @@ fn mid_span_oom_rolls_back_destination_and_still_flushes_prior_source_cow_remaps
         map_src_page(&mut src_mapper, 1, old1, user_ro());
 
         let system = ShootdownSystem::new();
-        let mut ops = HostBorrowOps {
-            src_mapper,
-            src_base: VirtualAddress::new(SRC_VIRT),
-            src_lock_held: true,
-            src_flusher: HostFlusher::new(
-                active_two_cpus(),
-                LogicalCpuId::new(SRC_CPU as u32),
-                Arc::clone(&system),
-                WaitPolicy::ServeInline,
-            ),
-            frames: &mut frames,
-            force_in_place_upgrade: false,
-            fault_in_plans: BTreeMap::new(),
-            dst_new_mappings: Vec::new(),
-            dst_freed: Vec::new(),
-            dst_unmapped: Vec::new(),
-            events: Vec::new(),
-        };
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
+        let dst_unmapped = {
+            let mut ops = HostBorrowOps {
+                src_mapper: &mut src_mapper,
+                src_base: VirtualAddress::new(SRC_VIRT),
+                src_lock_held: true,
+                src_flusher: HostFlusher::new(
+                    active_two_cpus(),
+                    LogicalCpuId::new(SRC_CPU as u32),
+                    Arc::clone(&system),
+                    WaitPolicy::ServeInline,
+                ),
+                frames: &mut frames,
+                stats: &mut stats,
+                force_in_place_upgrade: false,
+                fault_in_plans: BTreeMap::new(),
+                dst_new_mappings: Vec::new(),
+                dst_freed: Vec::new(),
+                dst_unmapped: Vec::new(),
+                events: &mut events,
+            };
 
-        let err = borrow_shared_pages(
-            VirtualAddress::new(SRC_VIRT),
-            VirtualAddress::new(DST_VIRT),
-            2,
-            user_rw(),
-            &mut dst_mapper,
-            &mut ops,
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::new(ENOMEM));
+            let err = borrow_shared_pages(
+                VirtualAddress::new(SRC_VIRT),
+                VirtualAddress::new(DST_VIRT),
+                2,
+                user_rw(),
+                &mut dst_mapper,
+                &mut ops,
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::new(ENOMEM));
+            let dst_unmapped = core::mem::take(&mut ops.dst_unmapped);
+            drop(ops);
+            dst_unmapped
+        };
 
         // Destination page 0 was rolled back and queued for unmap/free.
         assert!(dst_mapper
             .translate(VirtualAddress::new(DST_VIRT))
             .is_none());
-        let (new0, _) = ops
-            .src_mapper
+        let (new0, _) = src_mapper
             .translate(VirtualAddress::new(SRC_VIRT))
             .expect("source page 0 stays remapped to its copy");
         assert_ne!(new0, old0);
-        assert!(ops.dst_unmapped.contains(&Unmapped::Page(new0)));
+        assert!(dst_unmapped.contains(&Unmapped::Page(new0)));
 
-        // Source shootdown still ran for page 0, and old0's refcount dropped!
-        assert_eq!(ops.src_flusher.stats.shootdowns, 1);
+        // Source shootdown still ran ONCE for page 0, and old0's refcount dropped!
+        assert_eq!(stats.flush_batches, 1);
+        assert_eq!(stats.shootdowns, 1);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 1);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
         assert_eq!(
             system.remote_pages(REMOTE_CPU),
             [SRC_VIRT / PAGE, SRC_VIRT / PAGE]
         );
-        assert_eq!(ops.frames.refcount(old0), Some(RefCount::One));
-        assert_eq!(ops.frames.refcount(old1), Some(RefCount::Cow(2)));
+        assert_eq!(frames.refcount(old0), Some(RefCount::One));
+        assert_eq!(frames.refcount(old1), Some(RefCount::Cow(2)));
     }
 
     // Case 2: destination page-table exhaustion on page 1 (crossing a 2 MiB boundary).
@@ -1162,48 +1247,60 @@ fn mid_span_oom_rolls_back_destination_and_still_flushes_prior_source_cow_remaps
         map_src_page(&mut src_mapper, 1, old1, user_ro());
 
         let system = ShootdownSystem::new();
-        let mut ops = HostBorrowOps {
-            src_mapper,
-            src_base: VirtualAddress::new(SRC_VIRT),
-            src_lock_held: true,
-            src_flusher: HostFlusher::new(
-                active_two_cpus(),
-                LogicalCpuId::new(SRC_CPU as u32),
-                Arc::clone(&system),
-                WaitPolicy::ServeInline,
-            ),
-            frames: &mut frames,
-            force_in_place_upgrade: false,
-            fault_in_plans: BTreeMap::new(),
-            dst_new_mappings: Vec::new(),
-            dst_freed: Vec::new(),
-            dst_unmapped: Vec::new(),
-            events: Vec::new(),
-        };
-
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
         let dst_boundary = VirtualAddress::new(0x1FF000);
-        let err = borrow_shared_pages(
-            VirtualAddress::new(SRC_VIRT),
-            dst_boundary,
-            2,
-            user_rw(),
-            &mut dst_mapper,
-            &mut ops,
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::new(ENOMEM));
+        let dst_freed = {
+            let mut ops = HostBorrowOps {
+                src_mapper: &mut src_mapper,
+                src_base: VirtualAddress::new(SRC_VIRT),
+                src_lock_held: true,
+                src_flusher: HostFlusher::new(
+                    active_two_cpus(),
+                    LogicalCpuId::new(SRC_CPU as u32),
+                    Arc::clone(&system),
+                    WaitPolicy::ServeInline,
+                ),
+                frames: &mut frames,
+                stats: &mut stats,
+                force_in_place_upgrade: false,
+                fault_in_plans: BTreeMap::new(),
+                dst_new_mappings: Vec::new(),
+                dst_freed: Vec::new(),
+                dst_unmapped: Vec::new(),
+                events: &mut events,
+            };
+
+            let err = borrow_shared_pages(
+                VirtualAddress::new(SRC_VIRT),
+                dst_boundary,
+                2,
+                user_rw(),
+                &mut dst_mapper,
+                &mut ops,
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::new(ENOMEM));
+            let dst_freed = core::mem::take(&mut ops.dst_freed);
+            drop(ops);
+            dst_freed
+        };
 
         // Destination rolled back page 0 AND queued FREE for page 1's newly acquired frame.
         assert!(dst_mapper.translate(dst_boundary).is_none());
         assert!(dst_mapper.translate(dst_boundary.add(PAGE)).is_none());
-        let (new1, _) = ops
-            .src_mapper
+        let (new1, _) = src_mapper
             .translate(VirtualAddress::new(SRC_VIRT + PAGE))
             .expect("source page 1 was remapped before destination OOM");
-        assert_eq!(ops.dst_freed, [(1, new1.data())]);
+        assert_eq!(dst_freed, [(1, new1.data())]);
 
-        // Both source remaps (page 0 and page 1) were shot down and both old frames dropped refs.
-        assert_eq!(ops.src_flusher.stats.shootdowns, 1);
+        // Both source remaps (page 0 and page 1) were shot down in ONE pass and both old frames
+        // dropped refs.
+        assert_eq!(stats.flush_batches, 1);
+        assert_eq!(stats.shootdowns, 1);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 1);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
         assert_eq!(
             system.remote_pages(REMOTE_CPU),
             [
@@ -1213,8 +1310,8 @@ fn mid_span_oom_rolls_back_destination_and_still_flushes_prior_source_cow_remaps
                 SRC_VIRT / PAGE + 1
             ]
         );
-        assert_eq!(ops.frames.refcount(old0), Some(RefCount::One));
-        assert_eq!(ops.frames.refcount(old1), Some(RefCount::One));
+        assert_eq!(frames.refcount(old0), Some(RefCount::One));
+        assert_eq!(frames.refcount(old1), Some(RefCount::One));
     }
 }
 
@@ -1244,37 +1341,48 @@ fn missing_source_page_flushes_prior_cow_remaps_before_fault_in() {
         );
 
         let system = ShootdownSystem::new();
-        let mut ops = HostBorrowOps {
-            src_mapper,
-            src_base: VirtualAddress::new(SRC_VIRT),
-            src_lock_held: true,
-            src_flusher: HostFlusher::new(
-                active_two_cpus(),
-                LogicalCpuId::new(SRC_CPU as u32),
-                Arc::clone(&system),
-                WaitPolicy::ServeInline,
-            ),
-            frames: &mut frames,
-            force_in_place_upgrade: false,
-            fault_in_plans,
-            dst_new_mappings: Vec::new(),
-            dst_freed: Vec::new(),
-            dst_unmapped: Vec::new(),
-            events: Vec::new(),
-        };
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
+        {
+            let mut ops = HostBorrowOps {
+                src_mapper: &mut src_mapper,
+                src_base: VirtualAddress::new(SRC_VIRT),
+                src_lock_held: true,
+                src_flusher: HostFlusher::new(
+                    active_two_cpus(),
+                    LogicalCpuId::new(SRC_CPU as u32),
+                    Arc::clone(&system),
+                    WaitPolicy::ServeInline,
+                ),
+                frames: &mut frames,
+                stats: &mut stats,
+                force_in_place_upgrade: false,
+                fault_in_plans,
+                dst_new_mappings: Vec::new(),
+                dst_freed: Vec::new(),
+                dst_unmapped: Vec::new(),
+                events: &mut events,
+            };
 
-        borrow_shared_pages(
-            VirtualAddress::new(SRC_VIRT),
-            VirtualAddress::new(DST_VIRT),
-            2,
-            user_rw(),
-            &mut dst_mapper,
-            &mut ops,
-        )
-        .expect("borrow succeeds after fault-in");
+            borrow_shared_pages(
+                VirtualAddress::new(SRC_VIRT),
+                VirtualAddress::new(DST_VIRT),
+                2,
+                user_rw(),
+                &mut dst_mapper,
+                &mut ops,
+            )
+            .expect("borrow succeeds after fault-in");
+            drop(ops);
+        }
 
-        // Two separate shootdowns: one before fault_in(1) for page 0, and one at the end for page 1.
-        assert_eq!(ops.src_flusher.stats.shootdowns, 2);
+        // Two separate targeted shootdowns: one before fault_in(1) for page 0, and one at the end
+        // for page 1; no third full (`set_all`) shootdown on `drop(ops)`.
+        assert_eq!(stats.flush_batches, 2);
+        assert_eq!(stats.shootdowns, 2);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 2);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
         assert_eq!(
             system.remote_pages(REMOTE_CPU),
             [
@@ -1284,16 +1392,14 @@ fn missing_source_page_flushes_prior_cow_remaps_before_fault_in() {
                 SRC_VIRT / PAGE + 1
             ]
         );
-        assert_eq!(ops.frames.refcount(old0), Some(RefCount::One));
-        assert_eq!(ops.frames.refcount(old1), Some(RefCount::One));
+        assert_eq!(frames.refcount(old0), Some(RefCount::One));
+        assert_eq!(frames.refcount(old1), Some(RefCount::One));
 
-        let first_shootdown = ops
-            .events
+        let first_shootdown = events
             .iter()
             .position(|e| matches!(e, Event::SrcShootdownCompleted { .. }))
             .expect("first shootdown recorded");
-        let fault_in_pos = ops
-            .events
+        let fault_in_pos = events
             .iter()
             .position(|e| *e == Event::FaultIn(1))
             .expect("fault_in recorded");
@@ -1304,7 +1410,8 @@ fn missing_source_page_flushes_prior_cow_remaps_before_fault_in() {
     }
 
     // Case 2: fault-in fails (`EIO`) and consumes the source lock; page 0 was already flushed
-    // before the lock was lost, and the trailing flush_src() is a clean no-op.
+    // while the lock was held, `borrow_shared_pages` does not call `flush_src` after lock loss,
+    // and `drop(ops)` (`Flusher::drop`) is a clean no-op with no unlocked `set_all` shootdown.
     {
         reset_memory();
         let (mut src_mapper, mut dst_mapper) = create_mappers(DST_TABLE_FRAMES);
@@ -1316,47 +1423,189 @@ fn missing_source_page_flushes_prior_cow_remaps_before_fault_in() {
         fault_in_plans.insert(1, FaultInPlan::Fail);
 
         let system = ShootdownSystem::new();
-        let mut ops = HostBorrowOps {
-            src_mapper,
-            src_base: VirtualAddress::new(SRC_VIRT),
-            src_lock_held: true,
-            src_flusher: HostFlusher::new(
-                active_two_cpus(),
-                LogicalCpuId::new(SRC_CPU as u32),
-                Arc::clone(&system),
-                WaitPolicy::ServeInline,
-            ),
-            frames: &mut frames,
-            force_in_place_upgrade: false,
-            fault_in_plans,
-            dst_new_mappings: Vec::new(),
-            dst_freed: Vec::new(),
-            dst_unmapped: Vec::new(),
-            events: Vec::new(),
-        };
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
+        {
+            let mut ops = HostBorrowOps {
+                src_mapper: &mut src_mapper,
+                src_base: VirtualAddress::new(SRC_VIRT),
+                src_lock_held: true,
+                src_flusher: HostFlusher::new(
+                    active_two_cpus(),
+                    LogicalCpuId::new(SRC_CPU as u32),
+                    Arc::clone(&system),
+                    WaitPolicy::ServeInline,
+                ),
+                frames: &mut frames,
+                stats: &mut stats,
+                force_in_place_upgrade: false,
+                fault_in_plans,
+                dst_new_mappings: Vec::new(),
+                dst_freed: Vec::new(),
+                dst_unmapped: Vec::new(),
+                events: &mut events,
+            };
 
-        let err = borrow_shared_pages(
-            VirtualAddress::new(SRC_VIRT),
-            VirtualAddress::new(DST_VIRT),
-            2,
-            user_rw(),
-            &mut dst_mapper,
-            &mut ops,
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::new(EIO));
-        assert!(
-            !ops.src_lock_held,
-            "failed fault-in consumed the source lock"
-        );
-        assert_eq!(ops.src_flusher.stats.shootdowns, 1);
+            let err = borrow_shared_pages(
+                VirtualAddress::new(SRC_VIRT),
+                VirtualAddress::new(DST_VIRT),
+                2,
+                user_rw(),
+                &mut dst_mapper,
+                &mut ops,
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::new(EIO));
+            assert!(
+                !ops.src_lock_held,
+                "failed fault-in consumed the source lock"
+            );
+            drop(ops);
+        }
+
+        assert_eq!(stats.flush_batches, 1);
+        assert_eq!(stats.shootdowns, 1);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 1);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
         assert_eq!(
             system.remote_pages(REMOTE_CPU),
             [SRC_VIRT / PAGE, SRC_VIRT / PAGE]
         );
-        assert_eq!(ops.frames.refcount(old0), Some(RefCount::One));
+        assert_eq!(frames.refcount(old0), Some(RefCount::One));
         assert!(dst_mapper
             .translate(VirtualAddress::new(DST_VIRT))
             .is_none());
+
+        let shootdown_positions: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| matches!(e, Event::SrcShootdownCompleted { .. }).then_some(i))
+            .collect();
+        let fault_in_pos = events
+            .iter()
+            .position(|e| *e == Event::FaultIn(1))
+            .expect("fault_in recorded");
+        assert_eq!(shootdown_positions.len(), 1);
+        assert!(
+            shootdown_positions[0] < fault_in_pos,
+            "source shootdown must complete before fault_in(1) releases the source lock"
+        );
+    }
+}
+
+/// Regression for PR #521 review finding: flushing a non-empty source batch before `fault_in_src`
+/// (followed by a non-CoW page that queues nothing further) or before `drop(ops)` (`Flusher::drop`)
+/// must leave the flusher clean so neither the trailing `flush_src()` nor `Flusher::drop` issues
+/// a redundant full (`set_all`) shootdown, and flushing after a 32-entry queue overflow plus drop
+/// after releasing the source lock is likewise idempotent.
+#[test]
+fn flusher_flush_is_idempotent_across_mid_loop_fault_in_overflow_and_drop() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_memory();
+
+    // Case 1: page 0 CoW remap -> pre-fault-in flush -> page 1 faults in as already-shared
+    // (no further source remaps) -> trailing flush_src() + drop(ops) must not fire a second
+    // full (`set_all`) shootdown.
+    {
+        let (mut src_mapper, mut dst_mapper) = create_mappers(DST_TABLE_FRAMES);
+        let mut frames = FrameTable::new(DATA_FRAME_COUNT);
+        let old0 = frames.alloc_with_rc(RefCount::Cow(2)).unwrap();
+        let shared1 = frames.alloc_with_rc(RefCount::Shared(2)).unwrap();
+        map_src_page(&mut src_mapper, 0, old0, user_ro());
+
+        let mut fault_in_plans = BTreeMap::new();
+        fault_in_plans.insert(
+            1,
+            FaultInPlan::Map {
+                frame: shared1,
+                flags: user_rw(),
+            },
+        );
+
+        let system = ShootdownSystem::new();
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
+        {
+            let mut ops = HostBorrowOps {
+                src_mapper: &mut src_mapper,
+                src_base: VirtualAddress::new(SRC_VIRT),
+                src_lock_held: true,
+                src_flusher: HostFlusher::new(
+                    active_two_cpus(),
+                    LogicalCpuId::new(SRC_CPU as u32),
+                    Arc::clone(&system),
+                    WaitPolicy::ServeInline,
+                ),
+                frames: &mut frames,
+                stats: &mut stats,
+                force_in_place_upgrade: false,
+                fault_in_plans,
+                dst_new_mappings: Vec::new(),
+                dst_freed: Vec::new(),
+                dst_unmapped: Vec::new(),
+                events: &mut events,
+            };
+
+            borrow_shared_pages(
+                VirtualAddress::new(SRC_VIRT),
+                VirtualAddress::new(DST_VIRT),
+                2,
+                user_rw(),
+                &mut dst_mapper,
+                &mut ops,
+            )
+            .expect("borrow succeeds");
+            drop(ops);
+        }
+
+        assert_eq!(stats.flush_batches, 1);
+        assert_eq!(stats.shootdowns, 1);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 1);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
+        assert_eq!(
+            system.remote_pages(REMOTE_CPU),
+            [SRC_VIRT / PAGE, SRC_VIRT / PAGE]
+        );
+        assert_eq!(frames.refcount(old0), Some(RefCount::One));
+        assert_eq!(frames.refcount(shared1), Some(RefCount::Shared(3)));
+    }
+
+    // Case 2: direct `HostFlusher` overflow (>32 queued entries) followed by explicit flush and
+    // simulated `Flusher::drop` after the source lock is released must run exactly two targeted
+    // batches and zero `set_all` flushes.
+    {
+        let mut frames = FrameTable::new(DATA_FRAME_COUNT);
+        let system = ShootdownSystem::new();
+        let mut stats = FlusherStats::default();
+        let mut events = Vec::new();
+        let mut flusher = HostFlusher::new(
+            active_two_cpus(),
+            LogicalCpuId::new(SRC_CPU as u32),
+            Arc::clone(&system),
+            WaitPolicy::ServeInline,
+        );
+
+        let base_page = SRC_VIRT / PAGE;
+        for i in 0..33 {
+            flusher.queue_remap(base_page + i, &mut frames, &mut stats, &mut events, true);
+        }
+        // Entry 33 triggered the 32-entry capacity flush and left entry 33 queued and dirty.
+        assert_eq!(stats.flush_batches, 1);
+        assert!(flusher.is_pending());
+
+        // Explicit flush drains entry 33 and clears `dirty`.
+        flusher.flush(&mut frames, &mut stats, &mut events, true);
+        assert_eq!(stats.flush_batches, 2);
+        assert!(!flusher.is_pending());
+
+        // Simulated `Flusher::drop` after the source lock is gone must be a complete no-op.
+        flusher.flush(&mut frames, &mut stats, &mut events, false);
+        assert_eq!(stats.flush_batches, 2);
+        assert_eq!(stats.shootdowns, 2);
+        assert_eq!(stats.local_full_flushes, 0);
+        assert_eq!(system.handled(REMOTE_CPU), 2);
+        assert_eq!(system.remote_full_flushes(REMOTE_CPU), 0);
     }
 }

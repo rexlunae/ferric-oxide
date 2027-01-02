@@ -6,7 +6,8 @@
 //! page-table entry to that frame, queues both the source page's TLB invalidation and the old CoW
 //! frame's deferred release on the source address space's flusher, and flushes that flusher while
 //! the source address-space lock is still held: before any mid-loop source fault-in that may drop
-//! the lock, on every error return, and before returning the new grant.
+//! the lock, on every error return where the lock is still held, and before returning the new
+//! grant.
 //!
 //! Keeping this page loop and its shootdown/release ordering free of kernel-only globals lets
 //! `crates/kernel/tests` exercise the production path directly against emulated page tables and
@@ -14,6 +15,18 @@
 
 use rmm::{Arch, FrameAllocator, PageFlags, PageMapper, PhysicalAddress, Unmapped, VirtualAddress};
 use syscall::error::{Error, EIO, ENOMEM};
+
+/// Consumes `dirty` and returns whether a `Flusher::flush` call has work to perform.
+///
+/// Clears `*dirty` unconditionally before checking `queue_empty` so flushing a non-empty batch
+/// leaves the flusher clean. Subsequent flushes with no intervening queued entries (such as
+/// `Flusher::drop` after an explicit `flush_src`, or a pre-fault-in flush followed by `EIO`)
+/// therefore observe an empty queue and a clean `dirty` flag and return without issuing a
+/// redundant `TlbInvalidation::set_all()` shootdown.
+pub(crate) fn consume_flusher_dirty(queue_empty: bool, dirty: &mut bool) -> bool {
+    let was_dirty = core::mem::replace(dirty, false);
+    !queue_empty || was_dirty
+}
 
 /// Result of acquiring a shared reference to a translated source frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +54,7 @@ pub(crate) enum SharedRef {
 /// The caller keeps the source address space's write lock held throughout [`borrow_shared_pages`],
 /// except inside [`Self::fault_in_src`], which may temporarily release it (and consumes it on
 /// failure). [`borrow_shared_pages`] therefore calls [`Self::flush_src`] before every
-/// [`Self::fault_in_src`] and again before returning on both success and error paths.
+/// [`Self::fault_in_src`] and again before returning whenever the source lock is still held.
 pub(crate) trait BorrowFmapOps<A: Arch, SrcF: FrameAllocator> {
     /// Returns the source address space's page mapper (valid while the source lock is held).
     fn src_mapper(&mut self) -> &mut PageMapper<A, SrcF>;
@@ -70,7 +83,9 @@ pub(crate) trait BorrowFmapOps<A: Arch, SrcF: FrameAllocator> {
     fn queue_src_free(&mut self, index: usize, old_frame: PhysicalAddress);
 
     /// Flushes the source address space's flusher: shoots down every queued source translation on
-    /// active CPUs and then releases queued old frames. Must be a no-op when nothing is queued.
+    /// active CPUs and then releases queued old frames. Must be a no-op when nothing is queued,
+    /// and must leave the flusher clean so a subsequent flush (such as `Flusher::drop`) is also a
+    /// no-op.
     fn flush_src(&mut self);
 
     /// Queues `NEW_MAPPING` for destination page `index` on the destination flusher.
@@ -89,8 +104,8 @@ pub(crate) trait BorrowFmapOps<A: Arch, SrcF: FrameAllocator> {
 ///
 /// For each source page held copy-on-write, remaps the source PTE to the new shared frame, queues
 /// the source invalidation and any replaced CoW frame's deferred release on the source flusher,
-/// and flushes the source flusher before any source fault-in and before returning (on both
-/// success and error paths) while the source address-space lock is still held.
+/// and flushes the source flusher while the source address-space lock is still held: before any
+/// source fault-in and before returning on success or on errors that retain the source lock.
 ///
 /// # Errors
 ///
@@ -106,6 +121,7 @@ pub(crate) fn borrow_shared_pages<A: Arch, SrcF: FrameAllocator, DstF: FrameAllo
     dst_mapper: &mut PageMapper<A, DstF>,
     ops: &mut impl BorrowFmapOps<A, SrcF>,
 ) -> Result<(), Error> {
+    let mut src_lock_held = true;
     let result: Result<(), (usize, Error)> = 'pages: {
         for mapped in 0..page_count {
             let offset = mapped.saturating_mul(A::PAGE_SIZE);
@@ -119,6 +135,7 @@ pub(crate) fn borrow_shared_pages<A: Arch, SrcF: FrameAllocator, DstF: FrameAllo
                 None => {
                     ops.flush_src();
                     let Ok(phys) = ops.fault_in_src(mapped) else {
+                        src_lock_held = false;
                         break 'pages Err((mapped, Error::new(EIO)));
                     };
                     let page_flags = ops
@@ -200,7 +217,9 @@ pub(crate) fn borrow_shared_pages<A: Arch, SrcF: FrameAllocator, DstF: FrameAllo
                 ops.queue_dst_unmapped(unmapped);
             });
         }
-        ops.flush_src();
+        if src_lock_held {
+            ops.flush_src();
+        }
         return Err(err);
     }
     ops.flush_src();

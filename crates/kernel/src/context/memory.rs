@@ -4462,8 +4462,7 @@ impl<'a> Flusher<'a> {
         let pages = core::mem::take(&mut self.state.pagequeue);
         let mut invalidation = core::mem::take(&mut self.state.invalidation);
 
-        #[expect(clippy::bool_comparison)]
-        if pages.is_empty() && core::mem::replace(&mut self.state.dirty, false) == false {
+        if !super::borrow_fmap::consume_flusher_dirty(pages.is_empty(), &mut self.state.dirty) {
             return;
         }
         if invalidation.is_empty() {
@@ -4575,11 +4574,10 @@ impl GenericFlusher for Flusher<'_> {
         } else {
             PageQueueEntry::Other { actions }
         };
-        self.state.dirty = true;
-
         if self.state.pagequeue.is_full() {
             self.flush();
         }
+        self.state.dirty = true;
         self.state.pagequeue.push(entry);
 
         // RISC-V: `sfence.vma` with an address orders only the leaf PTEs for it, and an unmap
