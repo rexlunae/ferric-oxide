@@ -1039,43 +1039,77 @@ A reservation carries:
               |  RUNNING   |--- budget overrun: charge whole interval, throttle
               +------------+
                  |
-                 +-- work done and queue empty --> INACTIVE (no budget carried)
+                 +-- work done and queue empty --> INACTIVE (q, d preserved until d)
 ```
 
-- **Wake/reset.** When the reservation becomes active from inactive (work
-  arrives with no backlog) it starts a fresh cycle: remaining budget `q = Q`
-  and absolute deadline `d = release_time + D` (with `D = P` initially). A
-  wake that finds the reservation already active with backlog does not reset Q
-  or move d earlier; it joins the current cycle. This prevents wake/reset
-  loops from minting budget.
+- **Wake/reset.** When the reservation has no unexpired cycle, becoming active
+  from inactive (work arrives at or after `d` with no backlog) starts a fresh
+  cycle: remaining budget `q = Q` and absolute deadline `d = release_time + D`
+  (with `D = P` initially). A wake before `d` after the queue emptied resumes
+  the preserved cycle with its remaining `q` and `d`, provided the preserved
+  budget does not exceed the reservation density; when
+  `q * P > Q * (d - now)` the cycle resets to `q = Q` and `d = now + P`, so a
+  mostly-unused old cycle cannot run at a density above its reservation and
+  delay another admitted reservation; any deficit repaid by the discarded
+  cycle stays owed and the fresh cycle repays it again. The same density check applies when a
+  blocked reservation resumes before `d`, so back-to-back jobs in one period
+  share the same budget cap and cannot exceed Q per period P. A wake that
+  finds the reservation already active with backlog does not reset Q or move d
+  earlier; it joins the current cycle. This prevents wake/reset loops from
+  minting budget.
 - **Replenish.** At absolute deadline d the reservation's budget is restored
-  to Q and the next deadline is `d + P`, without carrying over unused budget
-  (unused-budget reclaim is deferred). If work is pending it stays/becomes
-  eligible; if none is pending it becomes inactive so a later wake starts a
-  fresh cycle. Only one replenishment is pending at a time initially; missed
-  replenishments are reported and healed at admission/accounting rather than
-  queued forever.
+  to Q, less any carried overrun deficit, and the next deadline is `d + P`,
+  without carrying over unused budget (unused-budget reclaim is deferred). If
+  work is pending it stays/becomes eligible with positive budget; if none is
+  pending it becomes inactive so a later wake starts a fresh cycle. A cycle
+  that finished before `d` is suspended inactive with its remaining `q` and
+  `d` preserved until `d`, then expires. Only one replenishment is pending at
+  a time initially; missed replenishments are reported and healed at
+  admission/accounting rather than queued forever.
 - **Throttle.** When q reaches zero with work remaining, the reservation is
   removed from the eligible set and a one-shot budget-expiry event is armed at
   d even if it is the only runnable entity. It cannot run again until
-  replenishment. A single long nonpreemptible poll may overrun Q by at most the
-  measured blocking term; the scheduler charges the whole elapsed interval to
-  the reservation and throttles afterwards. Budget arithmetic uses checked/
-  saturating types; invalid or overflowing Q/D/P is rejected at admission.
+  replenishment. The running owner is tracked separately from eligibility, so
+  a single long nonpreemptible poll or a delayed switch-out after the
+  budget-expiry interrupt is still charged and recorded as overrun until the
+  task yields, blocks or finishes. Overrun execution is added to a carried
+  deficit that later replenishments repay before granting budget again, so
+  repeating an overrunning slice cannot keep receiving a full Q each period.
+  Budget arithmetic uses checked/saturating types; invalid or overflowing
+  Q/D/P is rejected at admission.
 - **Yield.** An explicit yield consumes no extra budget, does not reset q and
   does not move d; the reservation requeues for the same deadline. Yielding in
   a loop cannot create budget.
 - **Block/await.** Blocking or waiting on I/O ends the current execution slice
-  but preserves the remaining q and d. Blocked time does not manufacture
-  budget and returning from IPC does not replenish it. Only replenishment at d
-  restores Q; becoming inactive at replenishment lets the next release start a
-  new cycle, so repeated block/wake I/O cannot amplify budget.
+  but preserves the remaining q and d. A block recorded after measured
+  execution exhausted the budget (the reservation is already throttled) is
+  still accepted and clears pending work, so replenishment does not make the
+  blocked reservation runnable until an explicit wake. A block from a running
+  owner is accepted even when a deferred replenishment returned it to `Active`. An early I/O wake
+  before d on such an exhausted cycle marks the reservation `Throttled` with
+  pending work, so it is ineligible and `dispatch` reports `Throttled` until
+  replenishment at d restores Q. Blocked time does not
+  manufacture budget and returning from IPC does not replenish it. The
+  unfinished job keeps its own original deadline while blocked, so a wake
+  after that deadline reports the miss and lateness even though the server
+  became inactive at replenishment. Only replenishment at d restores Q; becoming
+  inactive at replenishment lets the next release start a new cycle, so repeated
+  block/wake I/O cannot amplify budget.
 - **Overrun/missed deadline.** Actual execution is charged through kernel
-  entry/exit, context switches, direct IPC handoffs and async worker steps;
-  overrun beyond Q is recorded and throttled. A completed-or-pending job whose
-  completion passes d is reported as a missed deadline/lateness sample; excess
-  load is refused or throttled rather than silently violating another
-  reservation.
+  entry/exit, context switches, direct IPC handoffs and async worker steps.
+  Measured charges are settled in the cycles where they actually ran, split at
+  every deadline boundary the interval crosses, including boundaries a tick
+  serviced while the running owner was still unaccounted, so an execution ending exactly
+  at d stays in the cycle ending at d and an on-time completion is not reported
+  as a miss. Overrun beyond Q is recorded, added to the carried deficit repaid
+  by later replenishments and throttled; excess load is refused or throttled
+  rather than silently violating another reservation. Deadline misses and
+  maximum lateness are sampled against the unfinished job's original deadline,
+  kept separately from the server replenishment deadline, so replenishment
+  does not erase a late job's lateness and a delayed replenishment event
+  reports dispatch delay from the reservation's continuous eligibility start
+  (or the first due boundary for a throttled reservation), not from the last
+  skipped boundary.
 
 ### Admission and limits
 
@@ -1087,8 +1121,13 @@ A reservation carries:
   share is reserved; best-effort runs whenever no admitted RT reservation is
   eligible and RT throttling cannot consume the reserved share.
 - Reject unsupported constrained deadlines, invalid/overflowing values,
-  duplicate/conflicting ownership and oversubscription with typed errors. Do
-  not copy permissive oversubscription into a guaranteed path.
+  duplicate/conflicting ownership and oversubscription with typed errors. The
+  ceiling comparison is exact with arbitrary-precision integer arithmetic, so
+  ordinary pairwise-coprime periods do not overflow an intermediate
+  denominator. Do not copy permissive oversubscription into a guaranteed path.
+  Admission-table mutation exposes only state-machine events and read
+  accessors, so changing parameters or ownership requires remove and re-admit
+  against the ceiling.
 - Enrollment is privileged/capability-controlled and audited through an
   approved interface (evaluate the existing proc scheme first; no new public ABI
   is assumed). Unprivileged clients cannot create unrestricted RT load.
@@ -1372,7 +1411,9 @@ tests and publish actual results, never this document.
   yield and block semantics, overrun charging, wake/yield abuse, arithmetic
   overflow, admission boundaries, best-effort progress and authority
   conservation/restoration on nested calls, cancellation, exit and server
-  death.
+  death. The CBS reservation state machine, per-CPU `sum(Q/P) <= 0.80`
+  admission and service-claim accounting are host-tested in
+  `crates/sched-core/src/reservation.rs`.
 - **Topology/placement fixtures.** Homogeneous, P/E/multiple-class, SMT on/off,
   shared caches, sparse ids, asymmetric NUMA distances, memory-only nodes,
   socket-with-two-nodes, malformed tables and absent HMAT/CPPC/hybrid leaves;

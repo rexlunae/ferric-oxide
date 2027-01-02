@@ -79,6 +79,8 @@ pub mod completion;
 #[cfg(feature = "alloc")]
 pub mod placement;
 #[cfg(feature = "alloc")]
+pub mod reservation;
+#[cfg(feature = "alloc")]
 pub mod runqueue;
 #[cfg(feature = "alloc")]
 pub mod topology;
@@ -92,6 +94,12 @@ pub use completion::{CompletionError, RequestOutcome, RequestState, SchemeReques
 pub use placement::{
     CpuAffinity, CpuLoad, PlacementDecision, PlacementError, PlacementPolicy, PlacementRequest,
     PlacementScore, PlacementTaskId, SmtPolicy, StealDomain, core_class_capacity,
+};
+#[cfg(feature = "alloc")]
+pub use reservation::{
+    CpuAdmissions, HardClaimSupport, MAX_RESERVATIONS_PER_CPU, Reservation, ReservationError,
+    ReservationHandle, ReservationId, ReservationParams, ReservationProfile, ReservationState,
+    ReservationStats, ServiceClaim,
 };
 #[cfg(feature = "alloc")]
 pub use runqueue::{EntityId, FairEntity, FairRunQueue, ReweightOutcome, RunQueueError};
