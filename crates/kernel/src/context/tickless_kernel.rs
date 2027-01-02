@@ -28,7 +28,8 @@ use crate::{
     context::{
         self,
         tickless::{
-            busy_preemption, BusyPreemption, RawDeadlines, SwitchKind, TicklessState, TimerPlan,
+            busy_preemption, BusyPreemption, RawDeadlines, SwitchKind, TicklessClockEvent,
+            TicklessState, TimerPlan,
         },
         timeout, ScheduleReason,
     },
@@ -67,17 +68,13 @@ impl<'a, 't> KernelClockEvent<'a, 't> {
             fired: false,
         }
     }
-}
 
-impl ClockEvent for KernelClockEvent<'_, '_> {
-    fn arm_absolute(&mut self, deadline: u64) {
-        // Sample the live monotonic clock immediately before programming so
-        // the due check and relative TSC interval cannot use a stale snapshot
-        // from before queue collection.
-        let now = {
-            let mut token = self.token.borrow_mut();
-            u64::try_from(time::monotonic(*token)).unwrap_or(u64::MAX)
-        };
+    fn live_now(&self) -> u64 {
+        let mut token = self.token.borrow_mut();
+        u64::try_from(time::monotonic(*token)).unwrap_or(u64::MAX)
+    }
+
+    fn arm_at(&mut self, now: u64, deadline: u64) {
         // `ArmResult::Unsupported` leaves the event disarmed; `arm_fired` stays
         // false and `apply` keeps the periodic tick enabled. A deadline that
         // expired during the rearm returns `Fired` with nothing armed, which
@@ -86,6 +83,16 @@ impl ClockEvent for KernelClockEvent<'_, '_> {
             arch::timer::arm_next(Nanos::new(now), Nanos::new(deadline)),
             arch::timer::ArmResult::Fired
         );
+    }
+}
+
+impl ClockEvent for KernelClockEvent<'_, '_> {
+    fn arm_absolute(&mut self, deadline: u64) {
+        // Sample the live monotonic clock immediately before programming so
+        // the due check and relative TSC interval cannot use a stale snapshot
+        // from before queue collection.
+        let now = self.live_now();
+        self.arm_at(now, deadline);
     }
 
     fn disarm(&mut self) {
@@ -99,6 +106,22 @@ impl ClockEvent for KernelClockEvent<'_, '_> {
 
     fn arm_fired(&self) -> bool {
         self.fired
+    }
+}
+
+impl TicklessClockEvent for KernelClockEvent<'_, '_> {
+    fn arm_relative(&mut self, _clock: &dyn ClockSource, lead_ns: u64) {
+        // Derive the retry deadline from the same live monotonic sample passed
+        // to `arm_next`, so a vCPU pause or VM-exit between reading the clock
+        // and programming hardware cannot expire a short relative lead.
+        let now = self.live_now();
+        let mut deadline = now.wrapping_add(lead_ns);
+        // `ferric_timed::ArmedDeadline` treats 0 as disarmed; keep a wrapped
+        // non-zero relative lead non-zero so the hardware event stays tracked.
+        if lead_ns > 0 && deadline == 0 {
+            deadline = 1;
+        }
+        self.arm_at(now, deadline);
     }
 }
 
@@ -244,6 +267,9 @@ pub(crate) fn on_switch_finish(token: &mut CleanLockToken, switch_kind: SwitchKi
         .is_some()
     {
         update_state(percpu, state);
+        // Any due busy handoff has already programmed its hardware retry via
+        // single-sample `arm_relative` (which cleared `fired`), so consuming
+        // any prior fired flag cannot drop a pending preemption retry.
         arch::timer::take_fired();
     }
 }
