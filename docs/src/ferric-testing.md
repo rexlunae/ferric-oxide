@@ -241,11 +241,27 @@ cargo test --locked --manifest-path crates/kernel/tests/Cargo.toml --all-feature
 cargo clippy --locked --manifest-path crates/kernel/tests/Cargo.toml \
   --all-targets --all-features --no-deps -- -D warnings
 cargo test --locked --manifest-path crates/kernel/Cargo.toml -p rmm --features std --lib
-cargo miri test --locked -p ferric-aligned-buffer
-cargo miri test --locked --manifest-path crates/kernel/tests/Cargo.toml --all-features
+bash scripts/ferric-ci/miri-check.sh --locked -p ferric-aligned-buffer
+bash scripts/ferric-ci/miri-check.sh --locked --manifest-path crates/kernel/tests/Cargo.toml --all-features
 ```
 
-Miri requires the `miri` component for the declared nightly toolchain. The
+Miri requires the `miri` component for the declared nightly toolchain
+(`rustup component add miri`). Prefer `scripts/ferric-ci/miri-check.sh` over
+plain `cargo miri test` when running from Git worktrees: `cargo miri` writes
+runner JSON files under `<CARGO_TARGET_DIR>/miri/` that embed the originating
+worktree's `current_dir` and manifest paths, so sharing one `CARGO_TARGET_DIR`
+across worktrees causes `cargo miri test` to fail (`No such file or directory`)
+after an earlier worktree is deleted. `scripts/ferric-ci/miri-check.sh`
+defaults `CARGO_TARGET_DIR` to a per-worktree `<worktree>/target/miri`
+directory (also isolating linked worktrees from an inherited shared
+`<main_repo>/target` cache unless overridden with `FERRIC_MIRI_TARGET_DIR`, a
+custom `CARGO_TARGET_DIR`, or `--target-dir`), prints the resolved target
+directory, removes stale Miri runner JSON files inside that target directory
+whose referenced paths no longer exist, and fails with an actionable install
+hint when `cargo miri` is unavailable. Miri is intentionally excluded from
+`scripts/ferric-ci/pre-push-check.sh` because full suites such as
+`ferric-sched-core` take several minutes. `bash scripts/ferric-ci/test-miri-check.sh`
+covers the wrapper's target-dir isolation and stale-runner cleanup. The
 kernel-lints workflow runs these tests, including Miri; the shared buffer also
 receives the host workspace's strict Clippy and Rustdoc checks.
 
@@ -312,7 +328,7 @@ the published `fdt` prerelease. Run its host fixtures and memory checks with:
 cargo test --locked -p ferric-devicetree
 cargo clippy --locked --no-deps --all-targets -p ferric-devicetree -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-devicetree
-cargo miri test --locked -p ferric-devicetree
+bash scripts/ferric-ci/miri-check.sh --locked -p ferric-devicetree
 ```
 
 Tests cover console aliases and parameters, compatible lists, phandles, CPU
@@ -1318,7 +1334,9 @@ rejects missing measurement states, loss accounting or completion markers.
 `cargo test --locked -p ferric-heap` exercises exact layouts/alignment, initialized
 live contents, rejected growth/reinitialization, unaligned and tiny extensions,
 cross-increment coalescing, separated small free holes and synchronized threads.
-`cargo miri test --locked -p ferric-heap` checks the same pointer-ownership paths.
+`bash scripts/ferric-ci/miri-check.sh --locked -p ferric-heap` checks the same
+pointer-ownership paths with a worktree-isolated Miri target directory (avoiding
+stale runner JSONs from a shared `CARGO_TARGET_DIR`).
 Host CI includes the crate's tests, Miri and strict Clippy/Rustdoc.
 
 Run `cargo run --locked --release -p ferric-heap --example fragmentation_bench`
@@ -1341,8 +1359,9 @@ worker sleep/notify publication races, the stale/duplicate-safe waker vtable and
 its hooks, cancellation requests and deferred cleanup, detached cancellation,
 live-only deadlines, stale and invalid ids, and bounded notification storage.
 Paused producers are coordinated by channels, without depending on timing.
-`cargo miri test --locked -p ferric-exec-core --lib` runs the same state/race
-checks. Host CI includes it with strict Clippy/Rustdoc. The crate is not linked
+`bash scripts/ferric-ci/miri-check.sh --locked -p ferric-exec-core --lib` runs
+the same state/race checks without sharing Miri runner state across worktrees.
+Host CI includes it with strict Clippy/Rustdoc. The crate is not linked
 into the kernel yet; these tests do not exercise actual interrupts, scheduler
 wait registration or timer hardware.
 
@@ -1374,9 +1393,11 @@ reweight path under the owning CPU's run-queue lock; the pure decisions in
 `context/reweight.rs` are compiled into the kernel helper suite above, while
 native fairness remains
 [#187](https://github.com/rexlunae/ferric-oxide/issues/187) integration work.
-`cargo miri test --locked -p ferric-sched-core --features alloc` runs the same
-host logic. Host CI runs both the default allocation-free and `alloc`
-configurations with strict Clippy/Rustdoc. For arithmetic cost against the
+`bash scripts/ferric-ci/miri-check.sh --locked -p ferric-sched-core --features alloc`
+runs the same host logic safely from a worktree (prefer the wrapper over raw
+`cargo miri test` when worktrees share `CARGO_TARGET_DIR`, as stale runner
+files from deleted worktrees break subsequent Miri runs). Host CI runs both the
+default allocation-free and `alloc` configurations with strict Clippy/Rustdoc. For arithmetic cost against the
 preceding accounting, run `cargo run --locked --release -p ferric-sched-core
 --example accounting_bench`; it is a host microbenchmark, not a kernel
 speed/latency claim.
@@ -1402,7 +1423,9 @@ arithmetic build separately with `cargo test --locked -p ferric-timed`.
 An integration test instruments the actual global allocator and verifies zero
 calls during due checks, expiry through the last entry, and cancellation with
 nonallocating payloads. A calibration free confirms the instrumentation is active.
-Host CI runs both configurations and Miri with `alloc`, and the queue must pass
+Host CI runs both configurations and Miri with `alloc`
+(`bash scripts/ferric-ci/miri-check.sh --locked -p ferric-timed --features alloc`
+locally from a worktree), and the queue must pass
 Clippy and warning-free Rustdoc with `--all-features`.
 
 For a reproducible queue-only before/after comparison, run:

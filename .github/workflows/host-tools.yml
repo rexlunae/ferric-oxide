@@ -115,6 +115,8 @@ jobs:
         run: bash scripts/ferric-ci/test-check-oneshot-log.sh
       - name: Image runner disk preparation tests
         run: bash scripts/ferric-ci/test-prepare-image-runner.sh
+      - name: Miri runner wrapper tests
+        run: bash scripts/ferric-ci/test-miri-check.sh
       - name: Linux ABI parity cross-test (native Linux)
         run: bash scripts/ferric-ci/test-linux-abi-parity.sh
       - name: Format
