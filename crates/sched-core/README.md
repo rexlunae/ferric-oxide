@@ -98,6 +98,24 @@ module is host-tested, and the kernel's blocked scheme call path binds it in
 `crates/kernel/src/scheme/completion.rs`; future waiters and ring teardown
 remain follow-up work.
 
+Building on `reservation` behind the same `alloc` feature, the `propagation`
+module implements the first host-testable slice of issue
+[#190](https://github.com/rexlunae/ferric-oxide/issues/190): `PropagationTracker`
+mints move-only, unforgeable `ReservationContext` handles solely from admitted
+reservations in `CpuAdmissions` independently of any `AmbientContext`,
+accumulates per-hop execution charges (`HopAccounting`) across
+`Caller -> KernelWorker -> Scheme -> DownstreamDriver` and back into the
+owning reservation, settles each request exactly once for `Completed`,
+`Cancelled`, `TimedOut` and `ServerDied` (rejecting late replies via
+`complete_reply`/`deliver_reply` with typed `PropagationError::LateReply`
+without charging or replenishing), permits serial LIFO same-owner nesting up
+to `MAX_NESTING_DEPTH` while rejecting different-owner nested acquires,
+enforces a fail-closed single-holder exclusive-lease policy (rejecting
+cross-CPU execution with `CrossCpuNotAllowed` and concurrent same-CPU fan-out
+with `AlreadyHeld`), and restricts CBS replenishment (`replenish`) strictly to
+the reservation's registered `OwnerId`. The module is host-tested and not yet
+wired into the kernel scheduler, async workers or scheme IPC.
+
 The kernel still owns runnable selection, affinity, locks, direct handoffs and
 architecture switching. Its wake-up lists remain lock-protected per-CPU state,
 and the kernel performs IPI delivery and run-queue admission; `wakeup` holds the
@@ -108,7 +126,8 @@ local list as the schedule fallback when an IPI was suppressed or not yet
 handled. Kernel priority writes are not wired to the reweight event yet. This
 crate does not suppress periodic interrupts, implement a unified deadline/rearm
 protocol, make the scheduler IRQ-safe, bind async workers or wire reservations
-into the kernel scheduler. Those remain Phase S work.
+into the kernel scheduler, scheme IPC donation or lock priority/bandwidth
+inheritance. Those remain Phase S kernel work.
 
 ```sh
 cargo test --locked -p ferric-sched-core
@@ -147,7 +166,15 @@ parameter validation, CBS budget expiry and replenishment, CBS density checks on
 idle and blocked resume, yield/block/finish semantics, overrun deficit repayment
 (including multi-boundary eligibility timing), deferred exact-boundary ticks,
 unfinished-job deadline tracking, service-claim handling, exact per-CPU
-admission ceilings and EDF selection. The
+admission ceilings and EDF selection. The `propagation` tests cover
+unforgeable admission-backed acquisition, ambient-worker isolation and
+restoration, multi-hop forward/return charge accumulation matching owning
+reservation counters, exactly-once settlement across completion, cancellation,
+timeout and server death, late-reply rejection (including after bounded history
+eviction), same-owner vs. different-owner nested calls, fail-closed rejection of
+same-CPU and cross-CPU concurrent acquires without double-charging, overrun
+deficit repayment and owner-only replenishment, plus red-green regressions for
+late-reply double-settlement and concurrent fan-out double-charging. The
 competing-task model selects independently of the kernel: it does not validate
 `select_next_context`, queue-key maintenance, direct physical handoffs or native
 fairness. Kernel priority writes still need wiring to the reweight event under

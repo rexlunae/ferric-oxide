@@ -1208,6 +1208,46 @@ legacy fallback until implemented with prompt-poll, cancellation and teardown
 ownership. Unsupported paths report their weaker contract rather than letting a
 deadline label imply a guarantee.
 
+### Host-testable propagation model
+
+The first host-testable [#190] slice lives in `ferric_sched_core::propagation`
+(behind the crate's `alloc` feature, alongside `ferric_sched_core::reservation`).
+It provides a `no_std`, safe-Rust accounting and authority model without kernel
+wiring:
+
+- **Unforgeable request context.** `ReservationContext` carries the owning
+  `ReservationId`, registered `OwnerId` and admitted `ReservationProfile`
+  independently of the worker's `AmbientContext`. It has no public constructor
+  and is neither `Clone` nor `Copy`; `PropagationTracker::acquire` and
+  `acquire_nested` mint it only after checking `CpuAdmissions` so unadmitted,
+  revoked or stale admissions are rejected with typed `PropagationError` values.
+- **Multi-hop charge attribution.** `enter_hop`, `return_hop` and `charge`
+  accumulate measured execution in `HopAccounting` across `Caller`,
+  `KernelWorker`, `Scheme` and `DownstreamDriver` hops and attribute every
+  charge directly to the owning admitted CBS `Reservation`.
+- **Exactly-once settlement and late replies.** `settle`, `complete_reply` and
+  `deliver_reply` (via a move-only `ReplyToken`) settle a request exactly once
+  for `Completed`, `Cancelled`, `TimedOut` or `ServerDied`, restoring the
+  ambient worker context without replenishing the reservation. Late replies
+  after settlement return `PropagationError::LateReply` without charging or
+  replenishing, including after bounded settled-history eviction
+  (`MAX_SETTLED_HISTORY`) via monotonic request identifiers.
+- **Serial same-owner nesting and fail-closed concurrency.** Nested calls by
+  the same `(ReservationId, OwnerId)` on the pinned CPU are allowed serially up
+  to `MAX_NESTING_DEPTH` against the same budget; different-owner nested
+  acquires return `NestedOwnerMismatch`. Concurrent consumption is rejected
+  fail-closed: cross-CPU operations return `CrossCpuNotAllowed`, and a second
+  concurrent acquire on the pinned CPU while the reservation is held returns
+  `AlreadyHeld`. Replenishment (`replenish`) delegates to `ReservationHandle::tick`
+  only for the reservation's registered `OwnerId` and rejects non-owners with
+  `NotReservationOwner`.
+
+**Limits:** this module models the authority, hop-accounting, nesting,
+exclusivity and settlement invariants on the host only. Kernel wiring for RT
+async executor lanes, scheme request donation, serving-thread selection,
+priority/bandwidth-inheritance lock protocols, user-scheme ABI changes and
+in-guest latency validation remain follow-up [#190] work.
+
 ## Topology, NUMA and capacity model
 
 The S6 model ([#191]) is the host-tested `topology` module in

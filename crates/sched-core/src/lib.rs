@@ -38,6 +38,15 @@
 //! is host-tested; kernel pinning, timers, locks and capability control remain
 //! follow-up work.
 //!
+//! Building on `reservation` behind the same `alloc` feature, the `propagation`
+//! module models unforgeable request-scoped reservation authority, multi-hop
+//! charge attribution across
+//! `Caller -> KernelWorker -> Scheme -> DownstreamDriver`, exactly-once
+//! settlement with late-reply rejection, serial same-owner nesting, a
+//! fail-closed exclusive-lease policy preventing concurrent consumption, and
+//! owner-only replenishment. It is host-tested; kernel IPC, async-worker and
+//! lock-inheritance wiring remain follow-up work.
+//!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
@@ -90,6 +99,8 @@ pub mod completion;
 #[cfg(feature = "alloc")]
 pub mod placement;
 #[cfg(feature = "alloc")]
+pub mod propagation;
+#[cfg(feature = "alloc")]
 pub mod reservation;
 #[cfg(feature = "alloc")]
 pub mod runqueue;
@@ -105,6 +116,12 @@ pub use completion::{CompletionError, RequestOutcome, RequestState, SchemeReques
 pub use placement::{
     CpuAffinity, CpuLoad, PlacementDecision, PlacementError, PlacementPolicy, PlacementRequest,
     PlacementScore, PlacementTaskId, SmtPolicy, StealDomain, core_class_capacity,
+};
+#[cfg(feature = "alloc")]
+pub use propagation::{
+    AmbientContext, HopAccounting, MAX_HOP_DEPTH, MAX_NESTING_DEPTH, MAX_SETTLED_HISTORY, OwnerId,
+    PropagationError, PropagationHop, PropagationRequestId, PropagationTracker, ReplyToken,
+    RequestLifecycle, ReservationContext, SettlementReason, SettlementReceipt,
 };
 #[cfg(feature = "alloc")]
 pub use reservation::{
