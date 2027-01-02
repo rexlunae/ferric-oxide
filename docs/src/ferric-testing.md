@@ -233,7 +233,24 @@ emulated page-table architecture, checking that the eager physical mapping rolls
 back installed pages and page tables and fails when a page table cannot be
 allocated, while the lazy mapping keeps the pages installed before it.
 `tests/tlb_ack.rs` wires the mailbox and the generation together as `percpu.rs`
-does and races broadcasts against targeted rounds on threads. Run from the root:
+does and races broadcasts against targeted rounds on threads.
+`tests/borrow_fmap_shootdown.rs` drives the shared-mode `Grant::borrow_fmap`
+page loop (`context/borrow_fmap.rs`) against emulated four-level `rmm` page
+tables, atomic frame reference counts and the real `memory/tlb.rs` shootdown
+mailbox across active CPUs: it checks that a CoW-to-shared remap points both
+source and destination at the new shared copy, posts and completes the source
+shootdown before the old CoW frame's reference count drops or the frame is
+deallocated (including across threads while a remote CPU holds off its
+acknowledgement), skips source shootdowns for already-shared, exclusive and
+untracked device pages (while preserving memory-type flags), still shoots down
+in-place CoW upgrades without freeing the frame, flushes earlier source remaps
+before a mid-loop source fault-in (including when `EIO` consumes the source
+lock), and rolls back destination pages while still flushing earlier source
+remaps on mid-span `ENOMEM`. Because a host test cannot observe a hardware
+CPU's stale TLB entry, live IPI delivery or `kernel.tlb_stats` counters,
+verifying actual stale-translation invalidation across CPUs still requires an
+in-guest boot test ([#276](https://github.com/rexlunae/ferric-oxide/issues/276)).
+Run from the root:
 
 ```sh
 cargo test --locked -p ferric-aligned-buffer
