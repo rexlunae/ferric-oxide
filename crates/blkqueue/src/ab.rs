@@ -10,7 +10,8 @@
 //! run back to back, so their ratio cancels the drift of the runner's speed over the boot,
 //! which unpaired medians do not. The candidate passes when the geometric Hodges-Lehmann
 //! pseudomedian of the per-round ratios — the median of `sqrt(r_i * r_j)` over all pairs
-//! `i <= j` — reaches 1 less a tolerance. Under QEMU's `aio=io_uring` backend on shared
+//! `i <= j`, combining the two middle pairs with `sqrt(a * b)` when the pair count is even —
+//! reaches 1 less a tolerance. Under QEMU's `aio=io_uring` backend on shared
 //! nested-KVM runners, identical code paths can oscillate between two completion-timing
 //! regimes (~30% apart); the plain sample median jumps discontinuously across that gap when
 //! half the rounds happen to land on the slow side, whereas pairwise geometric means average
@@ -76,8 +77,16 @@ fn geom_mean(a: u32, b: u32) -> u32 {
     u32::try_from((u64::from(a) * u64::from(b)).isqrt()).unwrap_or(u32::MAX)
 }
 
-/// The geometric Hodges-Lehmann pseudomedian of `samples`: the [`median`] of
+/// The geometric Hodges-Lehmann pseudomedian of `samples`: the median of
 /// `geom_mean(samples[i], samples[j])` over all `i <= j`, or 0 for no samples.
+///
+/// For an even number of pairs `2k` (including both [`ROUNDS`] = 3 -> 6 pairs and
+/// [`MAX_ROUNDS`] = 15 -> 120 pairs), the two middle pairwise means are combined with
+/// [`geom_mean`] rather than taking only the lower one. Using the geometric (log-scale)
+/// midpoint matches the multiplicative Hodges-Lehmann estimator, keeps the ratio symmetric
+/// under swapping baseline and candidate (`ratio(b, c) * ratio(c, b) ≈ 1` up to integer
+/// rounding), and avoids downward bias when split completion-timing regimes straddle the
+/// middle pair.
 ///
 /// Caller passes at most [`MAX_ROUNDS`] samples.
 fn pseudomedian(samples: &[u32]) -> u32 {
@@ -93,7 +102,14 @@ fn pseudomedian(samples: &[u32]) -> u32 {
             count += 1;
         }
     }
-    median(&mut pairs[..count])
+    let pairs = &mut pairs[..count];
+    pairs.sort_unstable();
+    let mid = count / 2;
+    if count.is_multiple_of(2) {
+        geom_mean(pairs[mid - 1], pairs[mid])
+    } else {
+        pairs[mid]
+    }
 }
 
 /// Round `i`'s ratio, candidate over baseline, in permille. A round whose baseline measured
@@ -205,8 +221,9 @@ mod tests {
         let c = Comparison::new(&[5000, 5100, 4900], &[5050, 4950, 5000]);
         assert_eq!(c.baseline, 5000);
         assert_eq!(c.candidate, 5000);
-        // Ratios [1010, 970, 1020] have pairwise geometric means [970, 989, 994, 1010, 1014, 1020].
-        assert_eq!(c.ratio, 994);
+        // Ratios [1010, 970, 1020] have pairwise geometric means [970, 989, 994, 1010, 1014, 1020];
+        // the geometric midpoint of the middle pair (994, 1010) is 1001.
+        assert_eq!(c.ratio, 1001);
         assert_eq!(c.verdict(), Verdict::Pass);
     }
 
@@ -220,8 +237,8 @@ mod tests {
 
     #[test]
     fn identical_code_with_one_bad_round_passes_after_confirmation() {
-        // Two of three candidate rounds ~20% slow: three rounds trigger confirmation ...
-        let first = Comparison::new(&[6046, 6100, 6000], &[4850, 4900, 6050]);
+        // Two of three candidate rounds ~25% slow: three rounds trigger confirmation ...
+        let first = Comparison::new(&[6046, 6100, 6000], &[4500, 4550, 6050]);
         assert!(!first.passes());
         assert_eq!(first.verdict(), Verdict::Confirm);
         // ... and CONFIRM_ROUNDS ordinary rounds bring the pseudomedian back to ~1.
@@ -230,7 +247,7 @@ mod tests {
             5960,
         ];
         let candidate = [
-            4850, 4900, 6050, 6010, 5880, 6120, 5790, 6040, 5960, 6030, 5970, 6000, 6010, 6020,
+            4500, 4550, 6050, 6010, 5880, 6120, 5790, 6040, 5960, 6030, 5970, 6000, 6010, 6020,
             5980,
         ];
         let all = Comparison::new(&baseline, &candidate);
@@ -337,5 +354,91 @@ mod tests {
         let mut ratios = [700; MAX_ROUNDS];
         ratios[..3].fill(5000);
         assert_eq!(pseudomedian(&ratios), 700);
+    }
+
+    #[test]
+    fn pseudomedian_uses_geometric_midpoint_for_even_pair_counts() {
+        // Odd pair counts keep the single middle element: 1 round -> 1 pair, 2 rounds -> 3 pairs.
+        assert_eq!(pseudomedian(&[850]), 850);
+        assert_eq!(pseudomedian(&[400, 900]), 600);
+
+        // 3 rounds -> 6 pairs: [680, 812, 812, 970, 970, 970].
+        // Middle pair is (812, 970); geometric midpoint is floor(sqrt(812 * 970)) = 887,
+        // not the lower element 812.
+        assert_eq!(pseudomedian(&[680, 970, 970]), 887);
+
+        // 4 rounds -> 10 pairs: [400, 400, 400, 632, 632, 800, 800, 1000, 1264, 1600].
+        // Middle pair is (632, 800); geometric midpoint is floor(sqrt(632 * 800)) = 711.
+        assert_eq!(pseudomedian(&[400, 400, 1000, 1600]), 711);
+
+        // 15 rounds (MAX_ROUNDS) -> 120 pairs: 5 at 680, 9 at 970, 1 at 1400.
+        // 60 pairs are <= 812 and 60 are >= 970, so the middle pair is (812, 970) -> 887,
+        // clearing the 825 permille cutoff (1000 - MAX_TOLERANCE) instead of failing at 812.
+        let baseline = [10_000; MAX_ROUNDS];
+        let candidate = [
+            6800, 9700, 9700, 6800, 6800, 6800, 6800, 9700, 9700, 9700, 9700, 9700, 9700, 9700,
+            14_000,
+        ];
+        let first = Comparison::new(&baseline[..ROUNDS], &candidate[..ROUNDS]);
+        assert_eq!(first.ratio, 887);
+        assert_eq!(first.verdict(), Verdict::Pass);
+        let all = Comparison::new(&baseline, &candidate);
+        assert_eq!(all.ratio, 887);
+        assert_eq!(all.verdict(), Verdict::Pass);
+    }
+
+    #[test]
+    fn comparison_ratio_is_swap_symmetric() {
+        // Exact integer ratios in both directions ([500, 1000, 1000] vs [2000, 1000, 1000]):
+        // middle pairs are (707, 1000) -> 840 and (1000, 1414) -> 1189.
+        // Lower-median would give 707 * 1000 = 707_000; arithmetic mean would give 853 * 1207 = 1_029_571.
+        let a = [10_000, 10_000, 10_000];
+        let b = [5000, 10_000, 10_000];
+        let ab = Comparison::new(&a, &b);
+        let ba = Comparison::new(&b, &a);
+        assert_eq!(ab.ratio, 840);
+        assert_eq!(ba.ratio, 1189);
+        let product = u64::from(ab.ratio) * u64::from(ba.ratio);
+        assert!(
+            (998_000..=1_000_000).contains(&product),
+            "expected reciprocal ratios near 1.0, got {} * {} = {}",
+            ab.ratio,
+            ba.ratio,
+            product,
+        );
+
+        // Full MAX_ROUNDS (120 pairs) bimodal split middle pair: (812, 970) -> 887 and
+        // swapped (1030, 1230) -> 1125; product 997_875 vs old 812 * 1030 = 836_360.
+        let base15 = [10_000; MAX_ROUNDS];
+        let cand15 = [
+            6800, 9700, 9700, 6800, 6800, 6800, 6800, 9700, 9700, 9700, 9700, 9700, 9700, 9700,
+            14_000,
+        ];
+        let fwd = Comparison::new(&base15, &cand15);
+        let rev = Comparison::new(&cand15, &base15);
+        assert_eq!(fwd.ratio, 887);
+        assert_eq!(rev.ratio, 1125);
+        let product15 = u64::from(fwd.ratio) * u64::from(rev.ratio);
+        assert!(
+            (995_000..=1_005_000).contains(&product15),
+            "expected 15-round reciprocal ratios near 1.0, got {} * {} = {}",
+            fwd.ratio,
+            rev.ratio,
+            product15,
+        );
+    }
+
+    #[test]
+    fn identical_samples_yield_1000_and_pass() {
+        let samples = [
+            14_000, 9_800, 13_900, 10_100, 14_200, 9_750, 13_850, 10_200, 14_100, 9_900, 13_950,
+            10_050, 14_050, 9_850, 13_800,
+        ];
+        for rounds in 1..=MAX_ROUNDS {
+            let c = Comparison::new(&samples[..rounds], &samples[..rounds]);
+            assert_eq!(c.ratio, 1000, "rounds={rounds}");
+            assert!(c.passes(), "rounds={rounds}");
+            assert_eq!(c.verdict(), Verdict::Pass, "rounds={rounds}");
+        }
     }
 }
