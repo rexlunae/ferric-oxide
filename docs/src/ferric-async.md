@@ -187,6 +187,39 @@ and timer registration remain #181/#187 work; this PR does not install them.
   `Executor::release_waker` before teardown, and task execution and cleanup
   happen on the worker. A handle dropped after teardown would free the channel
   and notifier on the dropping context, so release happens before teardown.
+- **Host-testable CPU-pinned worker binding (`crates/exec-core/src/worker.rs`)**:
+  the host-testable worker-binding slice of [#181] (`no_std`, safe Rust, zero
+  new dependencies) implements `WorkerId`, `CpuId`, `WorkerTaskId`, validated
+  `WorkerConfig` (`worker_count = min(max_workers, online_cpus) >= 1`, with
+  typed `WorkerConfigError` for zero online CPUs, zero `max_workers`, or zero
+  remote queue capacity), and under the default `alloc` feature:
+  - `WorkerPool` with immutable worker-to-CPU pinning and exclusive per-worker
+    task ownership (cross-worker cancel/join/drop-interest fail with
+    `WorkerError::WrongWorker`; no task migration or work stealing).
+  - Allocation-free, drop-free `wake_local` (same-CPU direct wake on
+    preallocated slot wakers) and `wake_remote` (cross-CPU push of `Copy`
+    `RemoteWakeEntry` values into a bounded preallocated `RemoteWakeQueue`,
+    returning typed `WakeError::RemoteQueueFull` backpressure instead of
+    silently losing wakes).
+  - `drain_remote` and `poll_worker` running in worker context to move remote
+    wakes into the worker's ready set and poll its `Executor`, paired with a
+    latched `prepare_sleep` / `enter_sleep` handshake unifying local wakes,
+    timer expiries and remote wakes so no wake can be stranded between the
+    empty-queue check and sleep.
+  - Move-only `IrqWaker` handles checked out in worker context, borrowed for
+    IRQ-context wakes without dropping, handed back via a preallocated return
+    queue, and released via `Executor::release_waker` in worker context
+    strictly before executor and notifier teardown (`TeardownError::OutstandingWakers`
+    blocks teardown while handles remain outside worker context).
+  - `WorkerSim`, a deterministic single-threaded multi-CPU simulation harness
+    modeling fake CPUs, cross-CPU IPIs, local one-shot timers and IRQ wake
+    context without requiring OS threads.
+  - **Remaining kernel binding work ([#181])**: spawning ordinary
+    EEVDF-scheduled kernel worker contexts pinned to online CPUs, wiring
+    hardware cross-CPU wake-up IPIs and the shared one-shot deadline service
+    ([#187]), `features.toml` / `kernel.async` feature gating (default off),
+    worker tracepoints/counters, and on-target 1- and 4-vCPU QEMU validation
+    remain open on [#181].
 - Latency limits: until [#188] enables safe kernel-worker preemption, the
   kernel cannot interrupt an executor's single unbounded poll with a timer;
   a limited cooperative demonstration (bounded polls, documented latency)
