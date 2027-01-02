@@ -29,7 +29,8 @@
 //!    - `0`: eligible (`Active` or `Running` with pending work and `remaining > 0`),
 //!    - `1`: `Active` or `Running` with `remaining > 0` but not currently pending
 //!      (blocked with budget),
-//!    - `2`: `Throttled` (budget exhausted, waiting for replenishment),
+//!    - `2`: budget exhausted (`Throttled`, or `Active`/`Running` with
+//!      `remaining == 0`, waiting for replenishment),
 //!    - `3`: `Inactive` (no active cycle).
 //! 2. **Earliest absolute replenishment deadline `d`** (`u128::MAX` when `Inactive`).
 //! 3. **Shorter relative deadline `D` (period `P`)** on equal absolute deadlines.
@@ -155,7 +156,17 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+// Monotonic per-instance registry identity shared across all
+// InheritanceRegistry instances. Exhaustion is permanent so live or stale
+// tokens can never collide across registries.
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::propagation::{AmbientContext, OwnerId};
 use crate::reservation::{
@@ -279,13 +290,16 @@ impl WaitTarget {
 /// Callers cannot construct this type directly; it is minted only by
 /// [`InheritanceRegistry::donate`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DonationId(u64);
+pub struct DonationId {
+    registry_id: NonZeroU64,
+    id: u64,
+}
 
 impl DonationId {
     /// Returns the numeric donation identifier.
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0
+        self.id
     }
 }
 
@@ -321,6 +335,7 @@ impl DonationId {
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
 pub struct DonationToken {
+    registry_id: NonZeroU64,
     id: DonationId,
     waiter: OwnerId,
     serving_owner: OwnerId,
@@ -574,7 +589,7 @@ pub enum InheritanceError {
     },
     /// The reservation is not admitted in the supplied [`CpuAdmissions`].
     NotAdmitted(ReservationId),
-    /// The admitted reservation's profile, parameters or claim changed since registration.
+    /// The admitted reservation instance, profile, parameters or claim changed since registration.
     AdmissionChanged(ReservationId),
     /// Another registered owner already holds ambient ownership of this reservation.
     ReservationAlreadyOwned {
@@ -785,6 +800,7 @@ impl core::error::Error for InheritanceError {
 
 #[derive(Clone, Copy, Debug)]
 struct AdmittedSnapshot {
+    admission_id: NonZeroU64,
     profile: ReservationProfile,
     params: ReservationParams,
     service_claim: ServiceClaim,
@@ -813,6 +829,7 @@ struct ActiveDonation {
 impl ActiveDonation {
     fn matches_token(&self, token: &DonationToken) -> bool {
         self.id == token.id
+            && token.id.registry_id == token.registry_id
             && self.waiter == token.waiter
             && self.serving_owner == token.serving_owner
             && self.target == token.target
@@ -829,6 +846,7 @@ struct RestoredRecord {
 impl RestoredRecord {
     fn matches_token(&self, token: &DonationToken) -> bool {
         self.receipt.donation == token.id
+            && token.id.registry_id == token.registry_id
             && self.receipt.waiter == token.waiter
             && self.receipt.serving_owner == token.serving_owner
             && self.receipt.target == token.target
@@ -852,8 +870,12 @@ fn reservation_rank(id: ReservationId, reservation: &Reservation) -> (u8, u128, 
         0
     } else {
         match reservation.state() {
-            ReservationState::Active | ReservationState::Running => 1,
-            ReservationState::Throttled => 2,
+            ReservationState::Active | ReservationState::Running
+                if !reservation.remaining().is_zero() =>
+            {
+                1
+            }
+            ReservationState::Active | ReservationState::Running | ReservationState::Throttled => 2,
             ReservationState::Inactive => 3,
         }
     };
@@ -872,9 +894,10 @@ fn reservation_rank(id: ReservationId, reservation: &Reservation) -> (u8, u128, 
 /// [`ReservationHandle::account`], and guarantees exactly-once restoration.
 #[derive(Debug)]
 pub struct InheritanceRegistry {
+    registry_id: Option<NonZeroU64>,
     limits: InheritanceLimits,
     owners: BTreeMap<OwnerId, OwnerRecord>,
-    reservation_owners: BTreeMap<ReservationId, OwnerId>,
+    reservation_owners: BTreeMap<(LogicalCpuId, ReservationId), OwnerId>,
     active_donations: BTreeMap<DonationId, ActiveDonation>,
     restored_history: BTreeMap<DonationId, RestoredRecord>,
     next_donation_id: u64,
@@ -897,6 +920,7 @@ impl InheritanceRegistry {
     #[must_use]
     pub const fn with_limits(limits: InheritanceLimits) -> Self {
         Self {
+            registry_id: None,
             limits,
             owners: BTreeMap::new(),
             reservation_owners: BTreeMap::new(),
@@ -955,8 +979,8 @@ impl InheritanceRegistry {
         if self.owners.contains_key(&owner) {
             return Err(InheritanceError::OwnerAlreadyRegistered(owner));
         }
-        let admitted = admissions
-            .get(reservation)
+        let (admission_id, admitted) = admissions
+            .get_admitted(reservation)
             .ok_or(InheritanceError::NotAdmitted(reservation))?;
         let pinned_cpu = admitted.profile().cpu();
         if admissions.cpu() != pinned_cpu {
@@ -973,18 +997,19 @@ impl InheritanceRegistry {
                 requested_cpu: cpu,
             });
         }
-        if let Some(&existing_owner) = self.reservation_owners.get(&reservation) {
+        if let Some(&existing_owner) = self.reservation_owners.get(&(cpu, reservation)) {
             return Err(InheritanceError::ReservationAlreadyOwned {
                 reservation,
                 owner: existing_owner,
             });
         }
         let snapshot = AdmittedSnapshot {
+            admission_id,
             profile: admitted.profile(),
             params: admitted.params(),
             service_claim: admitted.service_claim(),
         };
-        self.reservation_owners.insert(reservation, owner);
+        self.reservation_owners.insert((cpu, reservation), owner);
         self.owners.insert(
             owner,
             OwnerRecord {
@@ -1022,9 +1047,9 @@ impl InheritanceRegistry {
             .remove(&owner)
             .ok_or(InheritanceError::UnknownOwner(owner))?;
         if let AmbientContext::Reservation(reservation) = removed.ambient
-            && self.reservation_owners.get(&reservation) == Some(&owner)
+            && self.reservation_owners.get(&(removed.cpu, reservation)) == Some(&owner)
         {
-            self.reservation_owners.remove(&reservation);
+            self.reservation_owners.remove(&(removed.cpu, reservation));
         }
         Ok(())
     }
@@ -1067,11 +1092,14 @@ impl InheritanceRegistry {
     /// Returns the observed lifecycle state of `donation`, if known.
     #[must_use]
     pub fn donation_lifecycle(&self, donation: DonationId) -> Option<DonationLifecycle> {
+        if !self.owns_registry_id(donation.registry_id) {
+            return None;
+        }
         if self.active_donations.contains_key(&donation) {
             Some(DonationLifecycle::Active)
         } else if let Some(record) = self.restored_history.get(&donation) {
             Some(DonationLifecycle::Restored(Some(record.receipt.reason)))
-        } else if donation.0 > 0 && donation.0 < self.next_donation_id {
+        } else if donation.id > 0 && donation.id < self.next_donation_id {
             Some(DonationLifecycle::Restored(None))
         } else {
             None
@@ -1209,6 +1237,7 @@ impl InheritanceRegistry {
         }
 
         Ok(DonationToken {
+            registry_id: id.registry_id,
             id,
             waiter,
             serving_owner,
@@ -1233,6 +1262,9 @@ impl InheritanceRegistry {
         token: &DonationToken,
         reason: RestoreReason,
     ) -> Result<RestorationReceipt, InheritanceError> {
+        if !self.owns_registry_id(token.registry_id) || token.id.registry_id != token.registry_id {
+            return Err(InheritanceError::UnknownDonation(token.id));
+        }
         if let Some(active) = self.active_donations.get(&token.id) {
             if !active.matches_token(token) {
                 return Err(InheritanceError::UnknownDonation(token.id));
@@ -1287,9 +1319,10 @@ impl InheritanceRegistry {
     ///
     /// Returns [`InheritanceError::UnknownOwner`] or [`InheritanceError::OwnerDead`].
     pub fn owner_died(&mut self, owner: OwnerId) -> Result<OwnerDeathReceipt, InheritanceError> {
-        let (incoming_ids, outgoing_id, ambient_reservation) = {
+        let (owner_cpu, incoming_ids, outgoing_id, ambient_reservation) = {
             let entry = self.living_owner(owner)?;
             (
+                entry.cpu,
                 entry.incoming.clone(),
                 entry.blocked_on,
                 entry.ambient.reservation(),
@@ -1315,9 +1348,9 @@ impl InheritanceRegistry {
             entry.ambient_snapshot = None;
         }
         if let Some(reservation) = ambient_reservation
-            && self.reservation_owners.get(&reservation) == Some(&owner)
+            && self.reservation_owners.get(&(owner_cpu, reservation)) == Some(&owner)
         {
-            self.reservation_owners.remove(&reservation);
+            self.reservation_owners.remove(&(owner_cpu, reservation));
         }
 
         Ok(OwnerDeathReceipt {
@@ -1521,10 +1554,11 @@ impl InheritanceRegistry {
                 requested_cpu: admissions.cpu(),
             });
         }
-        let admitted = admissions
-            .get(reservation)
+        let (admission_id, admitted) = admissions
+            .get_admitted(reservation)
             .ok_or(InheritanceError::NotAdmitted(reservation))?;
-        if admitted.profile() != snapshot.profile
+        if admission_id != snapshot.admission_id
+            || admitted.profile() != snapshot.profile
             || admitted.params() != snapshot.params
             || admitted.service_claim() != snapshot.service_claim
         {
@@ -1533,12 +1567,32 @@ impl InheritanceRegistry {
         Ok(admitted)
     }
 
+    fn ensure_registry_id(&mut self) -> Result<NonZeroU64, InheritanceError> {
+        if let Some(id) = self.registry_id {
+            return Ok(id);
+        }
+        let raw = NEXT_REGISTRY_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| InheritanceError::DonationIdExhausted)?;
+        let id = NonZeroU64::new(raw).ok_or(InheritanceError::DonationIdExhausted)?;
+        self.registry_id = Some(id);
+        Ok(id)
+    }
+
+    fn owns_registry_id(&self, registry_id: NonZeroU64) -> bool {
+        self.registry_id == Some(registry_id)
+    }
+
     fn allocate_donation_id(&mut self) -> Result<DonationId, InheritanceError> {
         let id = self.next_donation_id;
-        self.next_donation_id = id
+        let next = id
             .checked_add(1)
             .ok_or(InheritanceError::DonationIdExhausted)?;
-        Ok(DonationId(id))
+        let registry_id = self.ensure_registry_id()?;
+        self.next_donation_id = next;
+        Ok(DonationId { registry_id, id })
     }
 
     fn max_incoming_depth(&self, root: OwnerId) -> usize {
@@ -1602,12 +1656,15 @@ impl InheritanceRegistry {
     }
 
     fn classify_inactive_id(&self, donation: DonationId) -> InheritanceError {
+        if !self.owns_registry_id(donation.registry_id) {
+            return InheritanceError::UnknownDonation(donation);
+        }
         if let Some(record) = self.restored_history.get(&donation) {
             InheritanceError::AlreadyRestored {
                 donation,
                 restored_by: Some(record.receipt.reason),
             }
-        } else if donation.0 > 0 && donation.0 < self.next_donation_id {
+        } else if donation.id > 0 && donation.id < self.next_donation_id {
             InheritanceError::AlreadyRestored {
                 donation,
                 restored_by: None,
@@ -1618,6 +1675,9 @@ impl InheritanceRegistry {
     }
 
     fn classify_inactive_token(&self, token: &DonationToken) -> InheritanceError {
+        if !self.owns_registry_id(token.registry_id) || token.id.registry_id != token.registry_id {
+            return InheritanceError::UnknownDonation(token.id);
+        }
         if let Some(record) = self.restored_history.get(&token.id) {
             if !record.matches_token(token) {
                 return InheritanceError::UnknownDonation(token.id);
@@ -3412,5 +3472,591 @@ mod tests {
             .expect("cleanup hop 2");
         assert_eq!(cleanup_hop2.reason(), RestoreReason::Released);
         assert_eq!(registry.active_donation_count(), 0);
+    }
+
+    #[test]
+    fn regression_foreign_token_cannot_cancel_live_donation_or_report_already_restored() {
+        let cpu0 = LogicalCpuId::new(0);
+        let r1 = ReservationId::new(1);
+        let waiter = OwnerId::new(10);
+        let server = OwnerId::new(20);
+        let lock = WaitTarget::Lock(ResourceId::new(1));
+
+        let mut admissions = CpuAdmissions::new(cpu0);
+        admit_active(&mut admissions, r1, 200, 1_000, 0, true);
+
+        let mut registry_a = InheritanceRegistry::new();
+        let mut registry_b = InheritanceRegistry::new();
+        for registry in [&mut registry_a, &mut registry_b] {
+            registry
+                .register_reservation_owner(&admissions, waiter, cpu0, r1)
+                .expect("waiter registers");
+            registry
+                .register_best_effort(server, cpu0)
+                .expect("server registers");
+        }
+
+        let token_a = registry_a
+            .donate(&admissions, waiter, server, lock, cpu0)
+            .expect("registry_a donates");
+        let token_b = registry_b
+            .donate(&admissions, waiter, server, lock, cpu0)
+            .expect("registry_b donates");
+        assert_eq!(token_a.id().get(), 1);
+        assert_eq!(token_b.id().get(), 1);
+        assert_ne!(token_a.id(), token_b.id());
+
+        // Foreign token with identical numeric id, waiter, server, target and CPU
+        // must never cancel registry_b's live donation or appear active there.
+        assert_eq!(
+            registry_b.restore(&token_a, RestoreReason::Cancelled),
+            Err(InheritanceError::UnknownDonation(token_a.id()))
+        );
+        assert_eq!(registry_b.donation_lifecycle(token_a.id()), None);
+        assert_eq!(
+            registry_b.donation_lifecycle(token_b.id()),
+            Some(DonationLifecycle::Active)
+        );
+        assert_eq!(registry_b.active_donation_count(), 1);
+        assert_eq!(registry_b.donor_count(server), 1);
+        assert_eq!(
+            registry_b.effective_context(&admissions, server),
+            Ok(EffectiveContext::Donated {
+                reservation: r1,
+                origin_owner: waiter,
+                direct_donor: waiter,
+                via_donation: token_b.id(),
+                depth: 1,
+            })
+        );
+
+        // Even after registry_b restores its own matching donation (retained in
+        // recent history), the foreign token must still report UnknownDonation.
+        let receipt_b = registry_b
+            .restore(&token_b, RestoreReason::Released)
+            .expect("registry_b restores own token");
+        assert_eq!(receipt_b.donation(), token_b.id());
+        assert_eq!(
+            registry_b.restore(&token_a, RestoreReason::Cancelled),
+            Err(InheritanceError::UnknownDonation(token_a.id()))
+        );
+        assert_eq!(registry_b.donation_lifecycle(token_a.id()), None);
+
+        // After registry_b evicts its local id=1 past MAX_RESTORED_HISTORY,
+        // the foreign token must still report UnknownDonation rather than
+        // AlreadyRestored { restored_by: None }.
+        for _ in 0..=MAX_RESTORED_HISTORY {
+            let tok = registry_b
+                .donate(&admissions, waiter, server, lock, cpu0)
+                .expect("advance registry_b history");
+            let rec = registry_b
+                .restore(&tok, RestoreReason::Released)
+                .expect("restore advance token");
+            assert_eq!(rec.reason(), RestoreReason::Released);
+        }
+        assert_eq!(
+            registry_b.donation_lifecycle(token_b.id()),
+            Some(DonationLifecycle::Restored(None))
+        );
+        assert_eq!(
+            registry_b.restore(&token_a, RestoreReason::Cancelled),
+            Err(InheritanceError::UnknownDonation(token_a.id()))
+        );
+        assert_eq!(registry_b.donation_lifecycle(token_a.id()), None);
+
+        // An empty registry also rejects foreign tokens and lifecycle queries.
+        let mut empty = InheritanceRegistry::new();
+        assert_eq!(
+            empty.restore(&token_a, RestoreReason::Released),
+            Err(InheritanceError::UnknownDonation(token_a.id()))
+        );
+        assert_eq!(empty.donation_lifecycle(token_a.id()), None);
+
+        // Original owning registry can still restore token_a cleanly.
+        let receipt_a = registry_a
+            .restore(&token_a, RestoreReason::Released)
+            .expect("registry_a restores own token");
+        assert_eq!(receipt_a.donation(), token_a.id());
+    }
+
+    #[test]
+    fn regression_identical_readmission_and_other_same_cpu_table_reject_stale_donations() {
+        let cpu0 = LogicalCpuId::new(0);
+        let r1 = ReservationId::new(1);
+        let waiter = OwnerId::new(1);
+        let server = OwnerId::new(2);
+        let replacement_waiter = OwnerId::new(3);
+        let lock = WaitTarget::Lock(ResourceId::new(1));
+
+        let mut admissions = CpuAdmissions::new(cpu0);
+        admit_active(&mut admissions, r1, 200, 1_000, 0, true);
+
+        let mut registry = InheritanceRegistry::new();
+        registry
+            .register_reservation_owner(&admissions, waiter, cpu0, r1)
+            .expect("waiter registers");
+        registry
+            .register_best_effort(server, cpu0)
+            .expect("server registers");
+
+        let stale_token = registry
+            .donate(&admissions, waiter, server, lock, cpu0)
+            .expect("initial donate");
+        registry
+            .charge_owner(
+                &mut admissions,
+                server,
+                cpu0,
+                40_000,
+                Duration::from_micros(40),
+            )
+            .expect("charge original admission");
+
+        // Revoke r1 and immediately re-admit the same ReservationId with
+        // identical CPU, parameters, service claim and profile.
+        admissions.remove(r1).expect("revoke r1");
+        admit_active(&mut admissions, r1, 200, 1_000, 0, true);
+
+        assert_eq!(
+            registry.effective_context(&admissions, server),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            registry.effective_context(&admissions, waiter),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            registry.charge_owner(
+                &mut admissions,
+                server,
+                cpu0,
+                60_000,
+                Duration::from_micros(20),
+            ),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            admissions
+                .get(r1)
+                .expect("replacement r1")
+                .stats()
+                .consumed(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            admissions.get(r1).expect("replacement r1").remaining(),
+            Duration::from_micros(200)
+        );
+
+        // Restoring the stale donation still succeeds for cleanup, and the
+        // stale owner cannot donate or charge against the replacement either.
+        let receipt = registry
+            .restore(&stale_token, RestoreReason::Cancelled)
+            .expect("cleanup stale donation");
+        assert_eq!(receipt.charged(), Duration::from_micros(40));
+        assert_eq!(
+            registry.donate(&admissions, waiter, server, lock, cpu0),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            registry.charge_owner(
+                &mut admissions,
+                waiter,
+                cpu0,
+                60_000,
+                Duration::from_micros(20),
+            ),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+
+        // Unregister stale owner and bind a fresh owner to the replacement admission.
+        registry
+            .unregister_owner(waiter)
+            .expect("unregister stale waiter");
+        registry
+            .register_reservation_owner(&admissions, replacement_waiter, cpu0, r1)
+            .expect("register replacement waiter");
+        let fresh_token = registry
+            .donate(&admissions, replacement_waiter, server, lock, cpu0)
+            .expect("donate against replacement admission");
+
+        // A separate CpuAdmissions table on the same CPU with identical
+        // settings must also be rejected as AdmissionChanged.
+        let mut other_admissions = CpuAdmissions::new(cpu0);
+        admit_active(&mut other_admissions, r1, 200, 1_000, 0, true);
+        assert_eq!(
+            registry.effective_context(&other_admissions, server),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            registry.charge_owner(
+                &mut other_admissions,
+                server,
+                cpu0,
+                50_000,
+                Duration::from_micros(25),
+            ),
+            Err(InheritanceError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            other_admissions
+                .get(r1)
+                .expect("other r1")
+                .stats()
+                .consumed(),
+            Duration::ZERO
+        );
+
+        // The real replacement table still charges and restores normally.
+        let charge = registry
+            .charge_owner(
+                &mut admissions,
+                server,
+                cpu0,
+                50_000,
+                Duration::from_micros(25),
+            )
+            .expect("charge genuine replacement table");
+        assert_eq!(charge.reservation(), r1);
+        assert_eq!(
+            admissions
+                .get(r1)
+                .expect("replacement r1")
+                .stats()
+                .consumed(),
+            Duration::from_micros(25)
+        );
+        let fresh_receipt = registry
+            .restore(&fresh_token, RestoreReason::Released)
+            .expect("restore fresh donation");
+        assert_eq!(fresh_receipt.charged(), Duration::from_micros(25));
+    }
+
+    #[test]
+    fn regression_same_reservation_id_on_different_cpus_are_independent() {
+        let cpu0 = LogicalCpuId::new(0);
+        let cpu1 = LogicalCpuId::new(1);
+        let shared_res = ReservationId::new(1);
+        let w0 = OwnerId::new(1);
+        let w0_dup = OwnerId::new(2);
+        let w0_replacement = OwnerId::new(3);
+        let s0 = OwnerId::new(10);
+        let w1 = OwnerId::new(101);
+        let w1_dup = OwnerId::new(102);
+        let s1 = OwnerId::new(110);
+        let lock = WaitTarget::Lock(ResourceId::new(1));
+
+        let mut admissions0 = CpuAdmissions::new(cpu0);
+        let mut admissions1 = CpuAdmissions::new(cpu1);
+        admit_active(&mut admissions0, shared_res, 200, 1_000, 0, true);
+        admit_active(&mut admissions1, shared_res, 300, 2_000, 0, true);
+
+        let mut registry = InheritanceRegistry::new();
+        registry
+            .register_reservation_owner(&admissions0, w0, cpu0, shared_res)
+            .expect("w0 registers shared_res on cpu0");
+        registry
+            .register_reservation_owner(&admissions1, w1, cpu1, shared_res)
+            .expect("w1 registers same ReservationId independently on cpu1");
+        registry.register_best_effort(s0, cpu0).expect("s0");
+        registry.register_best_effort(s1, cpu1).expect("s1");
+
+        // Same-CPU duplicate ownership is still rejected on each CPU.
+        assert_eq!(
+            registry.register_reservation_owner(&admissions0, w0_dup, cpu0, shared_res),
+            Err(InheritanceError::ReservationAlreadyOwned {
+                reservation: shared_res,
+                owner: w0,
+            })
+        );
+        assert_eq!(
+            registry.register_reservation_owner(&admissions1, w1_dup, cpu1, shared_res),
+            Err(InheritanceError::ReservationAlreadyOwned {
+                reservation: shared_res,
+                owner: w1,
+            })
+        );
+
+        let d0 = registry
+            .donate(&admissions0, w0, s0, lock, cpu0)
+            .expect("cpu0 donation");
+        let d1 = registry
+            .donate(&admissions1, w1, s1, lock, cpu1)
+            .expect("cpu1 donation");
+
+        assert_eq!(
+            registry.effective_context(&admissions0, s0),
+            Ok(EffectiveContext::Donated {
+                reservation: shared_res,
+                origin_owner: w0,
+                direct_donor: w0,
+                via_donation: d0.id(),
+                depth: 1,
+            })
+        );
+        assert_eq!(
+            registry.effective_context(&admissions1, s1),
+            Ok(EffectiveContext::Donated {
+                reservation: shared_res,
+                origin_owner: w1,
+                direct_donor: w1,
+                via_donation: d1.id(),
+                depth: 1,
+            })
+        );
+
+        // Cross-CPU queries and charges remain rejected even with matching IDs.
+        assert_eq!(
+            registry.effective_context(&admissions1, s0),
+            Err(InheritanceError::CrossCpuNotAllowed {
+                reservation: None,
+                pinned_cpu: cpu0,
+                requested_cpu: cpu1,
+            })
+        );
+        assert_eq!(
+            registry.charge_owner(
+                &mut admissions1,
+                s0,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            ),
+            Err(InheritanceError::CrossCpuNotAllowed {
+                reservation: None,
+                pinned_cpu: cpu0,
+                requested_cpu: cpu1,
+            })
+        );
+
+        // Independent charges debit only their respective per-CPU reservation.
+        registry
+            .charge_owner(
+                &mut admissions0,
+                s0,
+                cpu0,
+                50_000,
+                Duration::from_micros(50),
+            )
+            .expect("charge cpu0");
+        registry
+            .charge_owner(
+                &mut admissions1,
+                s1,
+                cpu1,
+                90_000,
+                Duration::from_micros(90),
+            )
+            .expect("charge cpu1");
+        assert_eq!(
+            admissions0
+                .get(shared_res)
+                .expect("cpu0 res")
+                .stats()
+                .consumed(),
+            Duration::from_micros(50)
+        );
+        assert_eq!(
+            admissions1
+                .get(shared_res)
+                .expect("cpu1 res")
+                .stats()
+                .consumed(),
+            Duration::from_micros(90)
+        );
+
+        // Owner death and unregister on cpu0 must not disturb cpu1's ownership.
+        let death = registry.owner_died(w0).expect("w0 dies on cpu0");
+        assert_eq!(death.total_restored(), 1);
+        assert_eq!(
+            registry.register_reservation_owner(&admissions1, w1_dup, cpu1, shared_res),
+            Err(InheritanceError::ReservationAlreadyOwned {
+                reservation: shared_res,
+                owner: w1,
+            })
+        );
+        registry
+            .register_reservation_owner(&admissions0, w0_replacement, cpu0, shared_res)
+            .expect("cpu0 reservation freed for replacement owner");
+        registry
+            .unregister_owner(w0_replacement)
+            .expect("unregister cpu0 replacement");
+        assert_eq!(
+            registry.register_reservation_owner(&admissions1, w1_dup, cpu1, shared_res),
+            Err(InheritanceError::ReservationAlreadyOwned {
+                reservation: shared_res,
+                owner: w1,
+            })
+        );
+        assert_eq!(
+            registry.effective_context(&admissions1, s1),
+            Ok(EffectiveContext::Donated {
+                reservation: shared_res,
+                origin_owner: w1,
+                direct_donor: w1,
+                via_donation: d1.id(),
+                depth: 1,
+            })
+        );
+
+        let r1_receipt = registry
+            .restore(&d1, RestoreReason::Released)
+            .expect("restore cpu1 donation");
+        assert_eq!(r1_receipt.charged(), Duration::from_micros(90));
+        registry.unregister_owner(w1).expect("unregister w1");
+        registry
+            .register_reservation_owner(&admissions1, w1_dup, cpu1, shared_res)
+            .expect("cpu1 reservation freed after w1 unregisters");
+    }
+
+    #[test]
+    fn regression_exhausted_blocked_waiter_does_not_outrank_funded_blocked_waiter() {
+        let cpu0 = LogicalCpuId::new(0);
+        let r_throttled_earlier = ReservationId::new(1);
+        let r_exhausted_blocked = ReservationId::new(2);
+        let r_funded_blocked = ReservationId::new(3);
+        let r_inactive = ReservationId::new(4);
+
+        let w_throttled_earlier = OwnerId::new(1);
+        let w_exhausted_blocked = OwnerId::new(2);
+        let w_funded_blocked = OwnerId::new(3);
+        let w_inactive = OwnerId::new(4);
+        let server = OwnerId::new(50);
+        let lock = WaitTarget::Lock(ResourceId::new(1));
+
+        let mut admissions = CpuAdmissions::new(cpu0);
+
+        // Throttled with earliest deadline d=300us (tier 2).
+        admit_active(&mut admissions, r_throttled_earlier, 30, 300, 0, true);
+        admissions
+            .get_mut(r_throttled_earlier)
+            .expect("throttled earlier")
+            .account(30_000, Duration::from_micros(30))
+            .expect("exhaust throttled earlier");
+        assert_eq!(
+            admissions
+                .get(r_throttled_earlier)
+                .expect("throttled earlier")
+                .state(),
+            ReservationState::Throttled
+        );
+
+        // Exhausted and then blocked from Throttled: Reservation::block leaves
+        // state=Active with remaining==0 and d=400us (must be tier 2, not tier 1).
+        admit_active(&mut admissions, r_exhausted_blocked, 40, 400, 0, true);
+        {
+            let mut handle = admissions
+                .get_mut(r_exhausted_blocked)
+                .expect("exhausted blocked");
+            handle
+                .account(40_000, Duration::from_micros(40))
+                .expect("exhaust budget");
+            handle.block(40_000).expect("block from Throttled");
+        }
+        let ex_blocked = admissions
+            .get(r_exhausted_blocked)
+            .expect("exhausted blocked");
+        assert_eq!(ex_blocked.state(), ReservationState::Active);
+        assert!(ex_blocked.remaining().is_zero());
+        assert!(!ex_blocked.is_eligible());
+
+        // Funded blocked waiter with later deadline d=800us and remaining=60us (tier 1).
+        admit_active(&mut admissions, r_funded_blocked, 80, 800, 0, true);
+        {
+            let mut handle = admissions
+                .get_mut(r_funded_blocked)
+                .expect("funded blocked");
+            handle
+                .account(20_000, Duration::from_micros(20))
+                .expect("partial charge");
+            handle.block(20_000).expect("block with remaining budget");
+        }
+        let funded = admissions.get(r_funded_blocked).expect("funded blocked");
+        assert_eq!(funded.state(), ReservationState::Active);
+        assert_eq!(funded.remaining(), Duration::from_micros(60));
+        assert!(!funded.is_eligible());
+
+        // Inactive reservation with shortest relative deadline D=200us (tier 3).
+        admissions
+            .admit(
+                r_inactive,
+                ReservationParams::new(
+                    Duration::from_micros(20),
+                    Duration::from_micros(200),
+                    Duration::from_micros(200),
+                )
+                .expect("inactive params"),
+                ServiceClaim::Firm,
+                profile(cpu0),
+            )
+            .expect("admit inactive");
+
+        let mut registry = InheritanceRegistry::new();
+        registry.register_best_effort(server, cpu0).expect("server");
+        for (owner, res) in [
+            (w_throttled_earlier, r_throttled_earlier),
+            (w_exhausted_blocked, r_exhausted_blocked),
+            (w_funded_blocked, r_funded_blocked),
+            (w_inactive, r_inactive),
+        ] {
+            registry
+                .register_reservation_owner(&admissions, owner, cpu0, res)
+                .expect("register waiter");
+        }
+
+        let d_inactive = registry
+            .donate(&admissions, w_inactive, server, lock, cpu0)
+            .expect("donate inactive");
+        let d_exhausted_blocked = registry
+            .donate(&admissions, w_exhausted_blocked, server, lock, cpu0)
+            .expect("donate exhausted blocked");
+        // Tier 2 (exhausted blocked) beats tier 3 (inactive).
+        assert_eq!(
+            registry
+                .effective_context(&admissions, server)
+                .expect("effective")
+                .reservation(),
+            Some(r_exhausted_blocked)
+        );
+
+        let d_throttled_earlier = registry
+            .donate(&admissions, w_throttled_earlier, server, lock, cpu0)
+            .expect("donate throttled earlier");
+        // Both are exhausted (tier 2), so earlier deadline d=300us beats d=400us.
+        assert_eq!(
+            registry
+                .effective_context(&admissions, server)
+                .expect("effective")
+                .reservation(),
+            Some(r_throttled_earlier)
+        );
+
+        let d_funded_blocked = registry
+            .donate(&admissions, w_funded_blocked, server, lock, cpu0)
+            .expect("donate funded blocked");
+        // Tier 1 (blocked with remaining > 0, d=800us) must outrank both
+        // exhausted blocked (d=400us) and Throttled (d=300us).
+        assert_eq!(
+            registry.effective_context(&admissions, server),
+            Ok(EffectiveContext::Donated {
+                reservation: r_funded_blocked,
+                origin_owner: w_funded_blocked,
+                direct_donor: w_funded_blocked,
+                via_donation: d_funded_blocked.id(),
+                depth: 1,
+            })
+        );
+
+        for token in [
+            &d_funded_blocked,
+            &d_throttled_earlier,
+            &d_exhausted_blocked,
+            &d_inactive,
+        ] {
+            let receipt = registry
+                .restore(token, RestoreReason::Released)
+                .expect("restore");
+            assert_eq!(receipt.reason(), RestoreReason::Released);
+        }
     }
 }
