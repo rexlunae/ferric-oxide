@@ -789,7 +789,14 @@ NVMe disk; unset adds nothing. The image workflow's boot job sets it to
 QEMU's emulated NVMe with the default `aio=threads` runs commands one at a
 time, so the same-boot A/B measured interrupt overhead rather than queue
 overlap (#272), while io_uring lets the drive complete commands concurrently
-and makes the A/B measure queue parallelism. The AMD-Vi container runs with
+and makes the A/B measure queue parallelism. Because fast `aio=io_uring`
+completions on shared nested-KVM runners can flip individual rounds between a
+fast ~2-CR3/op and a slower ~4-CR3/op regime (~30% apart on identical code,
+which caused a false failure at `ab_ratio=843` in main run `53263110156`),
+`ferric_blkqueue::ab` summarizes per-round ratios with the geometric
+Hodges-Lehmann pseudomedian, confirms with 3+12 rounds, and clamps spread
+tolerance to 50..=175 permille so all x2APIC boots stay enforced while still
+rejecting 20% regressions at maximum spread. The AMD-Vi container runs with
 `--security-opt seccomp=unconfined` because Docker's default seccomp profile
 denies the io_uring syscalls.
 
@@ -1603,8 +1610,11 @@ start, caller-prepared state, excluding destruction and joins, worker panic,
 thread creation failure, and releasing waiting submitters when the start hook
 panics. Run `cargo test --locked -p ferric-blkqueue --all-features` plus the two
 recipe runner tests in `host-tools.yml`. Raw per-round `FERRIC_BENCH_SAMPLE`
-lines preserve the paired observations; the 5–15% tolerance and three-plus-six
-round gate are unchanged. The original AMD-Vi failure is tracked in
+lines preserve the paired observations; `ferric_blkqueue::ab` uses the paired
+geometric Hodges-Lehmann pseudomedian with a 5–17.5% spread-clamped tolerance
+and three-plus-twelve confirmation rounds to handle bimodal `aio=io_uring`
+runner noise while still rejecting consistent 20% regressions. The original
+AMD-Vi failure is tracked in
 [#359](https://github.com/rexlunae/ferric-oxide/issues/359).
 
 
