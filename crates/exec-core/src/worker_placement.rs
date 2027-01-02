@@ -876,7 +876,8 @@ fn resolve_target_workers(
 
 /// Filters eligible CPUs down to the best-ranked tier for the next worker:
 /// 1. Least-loaded logical CPU (`assigned_on_cpu`, capped below `effective_per_cpu_cap`);
-/// 2. Closest NUMA distance rank to preferred home node (if `NumaPolicy::Prefer`);
+/// 2. Closest NUMA distance rank to preferred home node (if `NumaPolicy::Prefer`),
+///    breaking equidistant remote ties by ascending [`NumaNodeId`];
 /// 3. Least-occupied physical core (`assigned_on_core`) when avoiding SMT siblings.
 fn select_candidate_tier(
     snapshot: &TopologySnapshot,
@@ -886,7 +887,7 @@ fn select_candidate_tier(
     cpu_counts: &BTreeMap<LogicalCpuId, usize>,
     core_counts: &BTreeMap<PhysicalCoreId, usize>,
 ) -> Vec<LogicalCpuId> {
-    let mut best_key: Option<(usize, (bool, u16), usize)> = None;
+    let mut best_key: Option<(usize, (bool, u16, NumaNodeId), usize)> = None;
     let mut tier = Vec::new();
 
     for &entry in eligible {
@@ -926,19 +927,19 @@ fn numa_distance_rank(
     snapshot: &TopologySnapshot,
     numa_policy: NumaPolicy,
     candidate_node: NumaNodeId,
-) -> (bool, u16) {
+) -> (bool, u16, NumaNodeId) {
     match numa_policy {
         NumaPolicy::Prefer(home) => {
             if candidate_node == home {
-                (false, 0)
+                (false, 0, NumaNodeId::new(0))
             } else {
                 let distance = snapshot
                     .numa_distance(home, candidate_node)
                     .map_or(u16::MAX, u16::from);
-                (true, distance)
+                (true, distance, candidate_node)
             }
         }
-        NumaPolicy::Any | NumaPolicy::Require(_) => (false, 0),
+        NumaPolicy::Any | NumaPolicy::Require(_) => (false, 0, NumaNodeId::new(0)),
     }
 }
 
@@ -1486,6 +1487,59 @@ mod tests {
             ),
             Err(PlacementError::UnsatisfiableConstraints)
         );
+    }
+
+    #[test]
+    fn numa_prefer_breaks_equidistant_remote_ties_by_ascending_node_id() {
+        // Node 0 is home (CPU 3). Remote nodes 1 and 2 are equidistant from
+        // Node 0 (distance 20), while Node 2 has a lower LogicalCpuId (CPU 0,
+        // Performance) than Node 1's CPUs (CPU 1 Efficiency, CPU 2 Performance).
+        // Under Prefer(Node 0), Node 1 must win before Node 2 despite CPU 0's
+        // lower CPU ID and equal/higher core class.
+        let snapshot = TopologySnapshot::builder(TopologyEpoch::new(8))
+            .add_numa_domain(domain(0, Some(8 << 30)))
+            .add_numa_domain(domain(1, Some(8 << 30)))
+            .add_numa_domain(domain(2, Some(8 << 30)))
+            .set_numa_distances(vec![vec![10, 20, 20], vec![20, 10, 30], vec![20, 30, 10]])
+            .add_cpu(cpu(0, 0, 2, CoreClass::Performance, &[]))
+            .add_cpu(cpu(1, 1, 1, CoreClass::Efficiency, &[]))
+            .add_cpu(cpu(2, 2, 1, CoreClass::Performance, &[]))
+            .add_cpu(cpu(3, 3, 0, CoreClass::Performance, &[]))
+            .build()
+            .expect("valid equidistant-node topology");
+
+        let prefer_plan = plan_workers(
+            &snapshot,
+            &WorkerPlacementPolicy::new(4).prefer_numa_node(node(0)),
+        )
+        .expect("equidistant NUMA fallback succeeds");
+        assert_eq!(
+            prefer_plan
+                .assignments()
+                .iter()
+                .map(|a| a.cpu)
+                .collect::<Vec<_>>(),
+            ids(&[3, 2, 1, 0])
+        );
+        assert_eq!(
+            prefer_plan
+                .assignments()
+                .iter()
+                .map(|a| a.numa_node)
+                .collect::<Vec<_>>(),
+            vec![node(0), node(1), node(1), node(2)]
+        );
+        assert!(!prefer_plan.assignments()[0].numa_fallback);
+        assert!(prefer_plan.assignments()[1].numa_fallback);
+        assert!(prefer_plan.assignments()[2].numa_fallback);
+        assert!(prefer_plan.assignments()[3].numa_fallback);
+
+        // NumaPolicy::Any must still treat all NUMA domains equally (picking
+        // Performance CPU 0 on Node 2 by lowest LogicalCpuId, not forcing Node 0).
+        let any_plan = plan_workers(&snapshot, &WorkerPlacementPolicy::new(1))
+            .expect("Any NUMA placement succeeds");
+        assert_eq!(any_plan.assignments()[0].cpu, id(0));
+        assert_eq!(any_plan.assignments()[0].numa_node, node(2));
     }
 
     #[test]

@@ -215,8 +215,9 @@ worker-pool planner (`plan_workers`, `WorkerPlacementPolicy`,
   `WorkerCount` (`Auto`, `Exact`, or `UpTo`) and eligible online CPUs, never
   exceeding online CPUs unless oversubscription is explicitly allowed. It
   honours optional hard CPU affinity, required or preferred home NUMA domains
-  (falling back to remote domains in ascending NUMA distance order), minimum
-  core-class capacity, and optional per-CPU worker caps, returning typed
+  (falling back to remote domains in ascending NUMA distance order, then
+  ascending `NumaNodeId`), minimum core-class capacity, and optional per-CPU
+  worker caps, returning typed
   `PlacementError` values when constraints or caps cannot be satisfied. Within
   each NUMA tier it spreads workers across distinct physical cores before
   using SMT siblings (under `SmtPolicy::AvoidSiblings`), delegates capacity
