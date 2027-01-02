@@ -820,10 +820,12 @@ time-scheme timeout deadline (on the BSP), and, when busy, a fairness
 preemption deadline matching the periodic three-tick cadence. A CPU with no
 deadline disarms its one-shot timer and suppresses its periodic scheduler tick
 while idle; a wake clears the suppression and re-arms the one-shot. The
-periodic PIT tick remains the default and fallback for every CPU and still
-services busy preemption and time-scheme delivery. In-guest tickless validation
-is still pending. Off by default; without it the kernel behaves exactly as
-before."""
+periodic PIT tick remains the default and fallback: once a CPU has an active
+one-shot backend, the one-shot timer owns busy preemption (the PIT tick only
+refreshes the selected deadline), while the PIT still delivers time-scheme
+events and drives scheduling on CPUs without a one-shot backend. In-guest
+tickless validation is still pending. Off by default; without it the kernel
+behaves exactly as before."""
 
 [[option]]
 id = "kernel.profiling"

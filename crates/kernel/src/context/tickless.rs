@@ -30,8 +30,8 @@
 //!   clock still reads slightly before the recorded deadline.
 //! - A CPU starts **disabled**: boot PIT and IPI ticks (`init_cpu`'s lateness
 //!   series and the BSP selftest) run before the scheduler owns the timer, so
-//!   [`TicklessState::apply`] does nothing until the scheduler loop calls
-//!   [`TicklessState::enable`]. Boot ticks therefore leave the selftest
+//!   `TicklessState::apply` does nothing until the scheduler loop calls
+//!   `TicklessState::enable`. Boot ticks therefore leave the selftest
 //!   deadline armed and its fired flag untouched.
 //! - A tickless preemption fire delivers signals on the preempted context's
 //!   own full interrupt frame. The local APIC timer vector is installed with
@@ -55,6 +55,65 @@ use ferric_sched_core::{
 /// busy CPU in tickless-idle mode keeps the same preemption cadence when its
 /// next preemption is expressed as a one-shot deadline.
 pub(crate) const PREEMPT_INTERVAL_NS: u64 = 12_186_741;
+
+/// Short retry lead used when a busy context handoff sees a deadline is
+/// already due and cannot re-enter the scheduler from the switch-completion
+/// hook. Matches `MIN_LEAD_NS` in `arch/x86_shared/timer.rs` (5 µs).
+pub(crate) const HANDOFF_DUE_RETRY_NS: u64 = 5_000;
+
+/// Maximum attempts to arm [`HANDOFF_DUE_RETRY_NS`] on a due busy handoff.
+///
+/// Single-sample backends (`KernelClockEvent::arm_relative`) derive the retry
+/// deadline from the same live clock reading passed to hardware programming
+/// and succeed on the first attempt. A fallback two-read backend whose clock
+/// stalls by at least [`HANDOFF_DUE_RETRY_NS`] between reading the clock and
+/// arming reports `arm_fired() == true`; retrying bounds the work while
+/// interrupts are disabled and re-arms from the post-arm clock sample.
+const MAX_HANDOFF_RETRY_ARMS: usize = 4;
+
+/// Per-CPU one-shot timer event with single-sample relative arming.
+///
+/// Extends [`ClockEvent`] for `TicklessState::on_switch_finish`: a short busy
+/// handoff retry lead ([`HANDOFF_DUE_RETRY_NS`]) must be derived from the same
+/// live clock sample that hardware programming compares against so a stall
+/// between reading the clock and arming cannot expire the retry.
+pub(crate) trait TicklessClockEvent: ClockEvent {
+    /// Arms the event to fire `lead_ns` nanoseconds after the clock reading
+    /// used to program the hardware.
+    ///
+    /// Backends that read a live clock inside [`ClockEvent::arm_absolute`]
+    /// override this to derive the deadline from that same reading,
+    /// eliminating the two-live-read race. The default implementation computes
+    /// `clock.now().wrapping_add(lead_ns)` and delegates to
+    /// [`ClockEvent::arm_absolute`].
+    fn arm_relative(&mut self, clock: &dyn ClockSource, lead_ns: u64) {
+        self.arm_absolute(clock.now().wrapping_add(lead_ns));
+    }
+}
+
+/// Whether a context switch came from `schedule()` or from a direct handoff
+/// (`direct_switch_to` / `try_direct_switch_back`) that bypassed scheduling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SwitchKind {
+    /// `schedule()` ran and selected the incoming timeslice owner.
+    Scheduled,
+    /// Direct handoff borrowing or returning the current timeslice without
+    /// running `schedule()`.
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArmedDeadlinePolicy {
+    /// `schedule()` already served any reached or fired fairness deadline.
+    Ignore,
+    /// Periodic/refresh path: a reached unfired fairness deadline is due now,
+    /// while a fired event is already being served by the interrupt path.
+    IncludeReachedUnfired,
+    /// Direct handoff that bypassed `schedule()`: both a reached armed
+    /// fairness deadline and an already-fired one-shot event remain
+    /// unscheduled and are due now.
+    IncludeReachedOrFired,
+}
 
 /// Largest offset from `now` that `sched-core` treats as a future deadline.
 ///
@@ -107,6 +166,24 @@ pub(crate) fn busy_preemption(active: bool, one_shot_available: bool) -> BusyPre
     } else {
         BusyPreemption::PeriodicPit
     }
+}
+
+/// Raw monotonic deadlines (`u128` nanoseconds) collected from kernel queues
+/// before sampling the clock for planning and hardware programming.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RawDeadlines {
+    /// Earliest pending wake deadline in the CPU's run queue, in monotonic
+    /// nanoseconds.
+    pub(crate) runqueue: Option<u128>,
+    /// Earliest active time-scheme or context timer deadline, in monotonic
+    /// nanoseconds.
+    pub(crate) timer: Option<u128>,
+    /// Whether the CPU is currently running its idle context.
+    pub(crate) idle: bool,
+    /// Whether this CPU has a one-shot timer backend.
+    pub(crate) one_shot_available: bool,
+    /// Whether the armed one-shot event already fired since it was programmed.
+    pub(crate) event_fired: bool,
 }
 
 /// Deadline inputs for one CPU.
@@ -192,6 +269,11 @@ pub(crate) fn arm_next_keeps_due(now: u64, armed: Option<u64>) -> bool {
     armed_reached(now, armed)
 }
 
+fn mark_due_now(now: u64, mut sources: DeadlineSources) -> DeadlineSources {
+    sources.runqueue = earliest_deadline(now, sources.deadlines().chain(core::iter::once(now)));
+    sources
+}
+
 /// Treats a reached armed deadline on a busy CPU as a due source.
 ///
 /// A busy CPU's fairness deadline is not one of the queue sources. If a
@@ -204,12 +286,27 @@ pub(crate) fn include_due_armed(
     armed: Option<u64>,
     idle: bool,
     event_fired: bool,
-    mut sources: DeadlineSources,
+    sources: DeadlineSources,
 ) -> DeadlineSources {
     if !idle && !event_fired && armed_reached(now, armed) {
-        sources.runqueue = earliest_deadline(now, sources.deadlines().chain(core::iter::once(now)));
+        mark_due_now(now, sources)
+    } else {
+        sources
     }
-    sources
+}
+
+fn include_due_direct_handoff(
+    now: u64,
+    armed: Option<u64>,
+    idle: bool,
+    event_fired: bool,
+    sources: DeadlineSources,
+) -> DeadlineSources {
+    if !idle && (event_fired || armed_reached(now, armed)) {
+        mark_due_now(now, sources)
+    } else {
+        sources
+    }
 }
 
 /// Whether `armed` is strictly earlier than `deadline` on the wrapping
@@ -246,30 +343,53 @@ pub(crate) fn armed_stale(
     idle && armed_before(armed, deadline)
 }
 
-/// Applies the plan for `sources` to `event`, reading `clock`.
+/// A single monotonic clock sample reused across planning, staleness checks,
+/// and `program_next_deadline` so an advancing live clock cannot disagree
+/// between `include_due_armed` and `armed_stale`.
+struct FixedClock(u64);
+
+impl ClockSource for FixedClock {
+    fn now(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Adapter letting a `C: ClockSource + ?Sized` reference coerce to
+/// `&dyn ClockSource` for `TicklessClockEvent::arm_relative`.
+struct ClockRef<'a, C: ?Sized>(&'a C);
+
+impl<C: ClockSource + ?Sized> ClockSource for ClockRef<'_, C> {
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+}
+
+/// Applies the plan for `sources` to `event`, sampling `clock` once.
 ///
-/// Uses `ferric_sched_core::program_next_deadline`, so redundant hardware
-/// writes are skipped, an immediate deadline disarms the event for the caller
-/// to serve, and an idle CPU with no deadlines leaves the event disarmed. A
-/// stale armed deadline (one already reached, already fired, or an obsolete
-/// earlier busy preemption deadline on an idle CPU) is disarmed first so a
-/// later or re-fired deadline reprograms the hardware instead of being treated
-/// as covered. An arm that finds its deadline already due fires it immediately
-/// (`ClockEvent::arm_fired`), so it becomes an immediate fire instead of an
-/// armed hardware timer. A failed arm (the adapter's `ArmResult::Unsupported`
-/// leaves the event unarmed) never suppresses the periodic fallback tick.
+/// Uses `ferric_sched_core::program_next_deadline` with that same snapshot, so
+/// redundant hardware writes are skipped, an immediate deadline disarms the
+/// event for the caller to serve, and an idle CPU with no deadlines leaves the
+/// event disarmed. A stale armed deadline (one already reached, already fired,
+/// or an obsolete earlier busy preemption deadline on an idle CPU) is disarmed
+/// first so a later or re-fired deadline reprograms the hardware instead of
+/// being treated as covered. An arm that finds its deadline already due fires
+/// it immediately (`ClockEvent::arm_fired`), so it becomes an immediate fire
+/// instead of an armed hardware timer. A failed arm (the adapter's
+/// `ArmResult::Unsupported` leaves the event unarmed) never suppresses the
+/// periodic fallback tick.
 pub(crate) fn apply<C, E>(clock: &C, event: &mut E, sources: DeadlineSources) -> TimerPlan
 where
     C: ClockSource + ?Sized,
     E: ClockEvent + ?Sized,
 {
     let now = clock.now();
+    let snapshot = FixedClock(now);
     let plan = plan(now, sources);
     let armed = event.armed_deadline();
     if armed_stale(now, armed, plan.deadline, sources.idle, sources.event_fired) {
         event.disarm();
     }
-    let mut action = program_next_deadline(clock, event, plan.deadline);
+    let mut action = program_next_deadline(&snapshot, event, plan.deadline);
     let fired_arm = matches!(action, TimerAction::Arm { .. }) && event.arm_fired();
     let armed = match action {
         TimerAction::Arm { .. } => event.armed_deadline().is_some() && !fired_arm,
@@ -370,6 +490,136 @@ impl TicklessState {
     pub(crate) fn on_wake(&mut self) {
         self.on_idle_exit();
     }
+
+    /// Collects raw deadlines first, then samples `clock` after collection has
+    /// released its queue locks so short wakeups that expire during collection
+    /// are served immediately instead of being armed from a stale timestamp.
+    pub(crate) fn refresh<C, E>(
+        &mut self,
+        collect: impl FnOnce() -> RawDeadlines,
+        clock: &C,
+        event: &mut E,
+    ) -> Option<TimerPlan>
+    where
+        C: ClockSource + ?Sized,
+        E: ClockEvent + ?Sized,
+    {
+        if !self.enabled {
+            return None;
+        }
+        let raw = collect();
+        self.apply_raw(
+            raw,
+            clock,
+            event,
+            ArmedDeadlinePolicy::IncludeReachedUnfired,
+        )
+    }
+
+    /// Programs the CPU-owned one-shot timer on the incoming context at switch
+    /// completion, after all context and address-space locks have been
+    /// released.
+    ///
+    /// On a [`SwitchKind::Scheduled`] switch (`schedule()` ran), any
+    /// previously reached or fired fairness deadline belonged to the outgoing
+    /// context and has already been served, so it is replaced by the incoming
+    /// context's deadline rather than treated as a synthetic due source. On a
+    /// [`SwitchKind::Direct`] handoff (`direct_switch_to` or
+    /// `try_direct_switch_back`, which bypass `schedule()` while interrupts
+    /// are off), a reached armed fairness deadline or an already-fired
+    /// one-shot event has not been scheduled yet and is treated as due on a
+    /// busy incoming context.
+    ///
+    /// Whenever a deadline is already due on an incoming busy context (where
+    /// the switch hook cannot re-enter the scheduler), a short retry lead
+    /// ([`HANDOFF_DUE_RETRY_NS`]) is armed so the due work fires as soon as
+    /// interrupts re-enable instead of waiting for a periodic PIT tick.
+    pub(crate) fn on_switch_finish<C, E>(
+        &mut self,
+        collect: impl FnOnce() -> RawDeadlines,
+        clock: &C,
+        event: &mut E,
+        switch_kind: SwitchKind,
+    ) -> Option<TimerPlan>
+    where
+        C: ClockSource + ?Sized,
+        E: TicklessClockEvent + ?Sized,
+    {
+        if !self.enabled {
+            return None;
+        }
+        let raw = collect();
+        let armed_policy = match switch_kind {
+            SwitchKind::Scheduled => ArmedDeadlinePolicy::Ignore,
+            SwitchKind::Direct => ArmedDeadlinePolicy::IncludeReachedOrFired,
+        };
+        let plan = self.apply_raw(raw, clock, event, armed_policy)?;
+        if plan.fire_now && !raw.idle && raw.one_shot_available {
+            // Invariant: a due busy handoff cannot re-enter `schedule()` from
+            // `switch_finish_hook`, and `tickless_kernel::on_switch_finish`
+            // consumes the software fired flag on return. The one-shot timer
+            // must therefore stay armed in hardware
+            // (`armed_deadline().is_some()` and `!event.arm_fired()`) so the
+            // preemption interrupt fires as soon as interrupts re-enable.
+            //
+            // `arm_relative` eliminates the two-live-read race in
+            // `KernelClockEvent` by deriving `now + HANDOFF_DUE_RETRY_NS` from
+            // the same live monotonic sample that `arm_next` checks. If a
+            // fallback backend without single-sample relative arming still
+            // reports `arm_fired()` because a >= 5 us stall expired the retry
+            // before programming, re-arm from the post-arm clock sample up to
+            // `MAX_HANDOFF_RETRY_ARMS` times so the retry is not silently
+            // dropped.
+            let clock_ref = ClockRef(clock);
+            for _ in 0..MAX_HANDOFF_RETRY_ARMS {
+                event.arm_relative(&clock_ref, HANDOFF_DUE_RETRY_NS);
+                if !event.arm_fired() {
+                    break;
+                }
+            }
+        }
+        Some(plan)
+    }
+
+    fn apply_raw<C, E>(
+        &mut self,
+        raw: RawDeadlines,
+        clock: &C,
+        event: &mut E,
+        armed_policy: ArmedDeadlinePolicy,
+    ) -> Option<TimerPlan>
+    where
+        C: ClockSource + ?Sized,
+        E: ClockEvent + ?Sized,
+    {
+        let now = clock.now();
+        let snapshot = FixedClock(now);
+        let sources = DeadlineSources {
+            runqueue: raw.runqueue.map(|deadline| project_deadline(now, deadline)),
+            timer: raw.timer.map(|deadline| project_deadline(now, deadline)),
+            idle: raw.idle,
+            one_shot_available: raw.one_shot_available,
+            event_fired: raw.event_fired,
+        };
+        let sources = match armed_policy {
+            ArmedDeadlinePolicy::Ignore => sources,
+            ArmedDeadlinePolicy::IncludeReachedUnfired => include_due_armed(
+                now,
+                event.armed_deadline(),
+                raw.idle,
+                raw.event_fired,
+                sources,
+            ),
+            ArmedDeadlinePolicy::IncludeReachedOrFired => include_due_direct_handoff(
+                now,
+                event.armed_deadline(),
+                raw.idle,
+                raw.event_fired,
+                sources,
+            ),
+        };
+        self.apply(&snapshot, event, sources)
+    }
 }
 
 #[cfg(test)]
@@ -450,6 +700,8 @@ mod tests {
         }
     }
 
+    impl TicklessClockEvent for RefreshEvent<'_> {}
+
     /// A backend with no one-shot capability: arming leaves the event unarmed
     /// (`ArmResult::Unsupported` in the kernel adapter).
     struct UnsupportedEvent;
@@ -472,6 +724,7 @@ mod tests {
         clock: &'a FakeClock,
         armed: core::cell::Cell<Option<u64>>,
         fired: core::cell::Cell<bool>,
+        arms: core::cell::Cell<usize>,
     }
 
     impl<'a> ExpiringEvent<'a> {
@@ -480,7 +733,12 @@ mod tests {
                 clock,
                 armed: core::cell::Cell::new(None),
                 fired: core::cell::Cell::new(false),
+                arms: core::cell::Cell::new(0),
             }
+        }
+
+        fn arm_count(&self) -> usize {
+            self.arms.get()
         }
     }
 
@@ -488,6 +746,7 @@ mod tests {
         fn arm_absolute(&mut self, deadline: u64) {
             // The second clock read in `timer::arm` sees the deadline reached,
             // so no hardware event is programmed and nothing stays armed.
+            self.arms.set(self.arms.get() + 1);
             self.clock.set(deadline);
             self.armed.set(None);
             self.fired.set(true);
@@ -504,6 +763,160 @@ mod tests {
 
         fn arm_fired(&self) -> bool {
             self.fired.get()
+        }
+    }
+
+    impl TicklessClockEvent for ExpiringEvent<'_> {}
+
+    /// A monotonic clock returning a scripted sequence of readings (holding
+    /// the final value once exhausted) to model a live `KernelClock`
+    /// advancing between reads.
+    struct AdvancingClock<'a> {
+        readings: &'a [u64],
+        reads: core::cell::Cell<usize>,
+    }
+
+    impl<'a> AdvancingClock<'a> {
+        fn new(readings: &'a [u64]) -> Self {
+            Self {
+                readings,
+                reads: core::cell::Cell::new(0),
+            }
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.get()
+        }
+    }
+
+    impl ClockSource for AdvancingClock<'_> {
+        fn now(&self) -> u64 {
+            let idx = self.reads.get();
+            self.reads.set(idx + 1);
+            self.readings
+                .get(idx)
+                .or_else(|| self.readings.last())
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Models `KernelClockEvent` + `arch::timer::arm_next`: samples the live
+    /// clock on arm and keeps an already-due or earlier deadline.
+    struct ArmNextEvent<'a, C: ClockSource> {
+        clock: &'a C,
+        armed: core::cell::Cell<Option<u64>>,
+        disarms: core::cell::Cell<u32>,
+        fired: core::cell::Cell<bool>,
+        fired_arms: core::cell::Cell<u32>,
+    }
+
+    impl<'a, C: ClockSource> ArmNextEvent<'a, C> {
+        fn with_armed(clock: &'a C, deadline: u64) -> Self {
+            Self {
+                clock,
+                armed: core::cell::Cell::new(Some(deadline)),
+                disarms: core::cell::Cell::new(0),
+                fired: core::cell::Cell::new(false),
+                fired_arms: core::cell::Cell::new(0),
+            }
+        }
+
+        fn disarm_count(&self) -> u32 {
+            self.disarms.get()
+        }
+
+        fn fired_arm_count(&self) -> u32 {
+            self.fired_arms.get()
+        }
+
+        fn arm_with_now(&mut self, now: u64, deadline: u64) {
+            if arm_next_keeps_due(now, self.armed.get()) {
+                return;
+            }
+            let keep_existing = self.armed.get().is_some_and(|armed| {
+                matches!(
+                    deadline_action(armed, Some(deadline)),
+                    TimerAction::Arm { .. }
+                )
+            });
+            if !keep_existing {
+                if armed_reached(now, Some(deadline)) {
+                    self.armed.set(None);
+                    self.fired.set(true);
+                    self.fired_arms.set(self.fired_arms.get() + 1);
+                } else {
+                    self.armed.set(Some(deadline));
+                    self.fired.set(false);
+                }
+            }
+        }
+    }
+
+    impl<C: ClockSource> ClockEvent for ArmNextEvent<'_, C> {
+        fn arm_absolute(&mut self, deadline: u64) {
+            let now = self.clock.now();
+            self.arm_with_now(now, deadline);
+        }
+
+        fn disarm(&mut self) {
+            if self.armed.replace(None).is_some() {
+                self.disarms.set(self.disarms.get() + 1);
+            }
+            self.fired.set(false);
+        }
+
+        fn armed_deadline(&self) -> Option<u64> {
+            self.armed.get()
+        }
+
+        fn arm_fired(&self) -> bool {
+            self.fired.get()
+        }
+    }
+
+    impl<C: ClockSource> TicklessClockEvent for ArmNextEvent<'_, C> {}
+
+    /// Models `KernelClockEvent::arm_relative`: derives the relative retry
+    /// deadline from the same live clock sample checked by `arm_next`.
+    struct SingleSampleArmNextEvent<'a, C: ClockSource> {
+        inner: ArmNextEvent<'a, C>,
+    }
+
+    impl<'a, C: ClockSource> SingleSampleArmNextEvent<'a, C> {
+        fn with_armed(clock: &'a C, deadline: u64) -> Self {
+            Self {
+                inner: ArmNextEvent::with_armed(clock, deadline),
+            }
+        }
+
+        fn fired_arm_count(&self) -> u32 {
+            self.inner.fired_arm_count()
+        }
+    }
+
+    impl<C: ClockSource> ClockEvent for SingleSampleArmNextEvent<'_, C> {
+        fn arm_absolute(&mut self, deadline: u64) {
+            self.inner.arm_absolute(deadline);
+        }
+
+        fn disarm(&mut self) {
+            self.inner.disarm();
+        }
+
+        fn armed_deadline(&self) -> Option<u64> {
+            self.inner.armed_deadline()
+        }
+
+        fn arm_fired(&self) -> bool {
+            self.inner.arm_fired()
+        }
+    }
+
+    impl<C: ClockSource> TicklessClockEvent for SingleSampleArmNextEvent<'_, C> {
+        fn arm_relative(&mut self, _clock: &dyn ClockSource, lead_ns: u64) {
+            let now = self.inner.clock.now();
+            self.inner.arm_with_now(now, now.wrapping_add(lead_ns));
         }
     }
 
@@ -1173,5 +1586,579 @@ mod tests {
         assert!(model.fatal_delivered[PreemptResumeModel::VICTIM]);
         assert!(!model.fatal_pending[PreemptResumeModel::VICTIM]);
         assert!(!model.returned_to_user_before_signal_pass[PreemptResumeModel::VICTIM]);
+    }
+
+    fn raw_deadlines(
+        runqueue: Option<u128>,
+        timer: Option<u128>,
+        idle: bool,
+        event_fired: bool,
+    ) -> RawDeadlines {
+        RawDeadlines {
+            runqueue,
+            timer,
+            idle,
+            one_shot_available: true,
+            event_fired,
+        }
+    }
+
+    #[test]
+    fn busy_handoff_after_timer_fire_arms_incoming_preemption_immediately() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // Thread A is running and has its fairness preemption deadline armed.
+        let plan_a = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        let deadline_a = plan_a.deadline.expect("busy preemption deadline");
+        assert_eq!(event.armed_deadline(), Some(deadline_a));
+
+        // The one-shot timer fires for A and preempts A -> B. A's post-switch
+        // refresh stays on A's stack while B resumes directly into user space.
+        clock.set(deadline_a);
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, true),
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        let expected_b = preempt_deadline(deadline_a);
+        assert_eq!(
+            handoff.action,
+            TimerAction::Arm {
+                deadline: expected_b
+            }
+        );
+        assert_eq!(event.armed_deadline(), Some(expected_b));
+        assert!(!state.tick_suppressed());
+
+        // A PIT tick 4 ms later must keep B's handoff deadline instead of
+        // starting a delayed interval 4 ms late.
+        clock.advance(4_060_000);
+        let pit = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert!(!pit.fire_now);
+        assert_eq!(event.armed_deadline(), Some(expected_b));
+    }
+
+    #[test]
+    fn busy_handoff_after_pit_fire_now_arms_incoming_preemption_immediately() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        let plan_a = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        let deadline_a = plan_a.deadline.expect("busy preemption deadline");
+
+        // A PIT tick observes A's fairness deadline reached before the LAPIC
+        // handler runs: `refresh` returns FireNow and disarms the timer.
+        clock.set(deadline_a);
+        let pit_due = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert!(pit_due.fire_now);
+        assert_eq!(event.armed_deadline(), None);
+
+        // `on_tick` switches A -> B; switch completion arms B's preemption
+        // deadline immediately instead of leaving the timer disarmed until the
+        // next PIT tick.
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        let expected_b = preempt_deadline(deadline_a);
+        assert_eq!(
+            handoff.action,
+            TimerAction::Arm {
+                deadline: expected_b
+            }
+        );
+        assert_eq!(event.armed_deadline(), Some(expected_b));
+        assert!(!state.tick_suppressed());
+    }
+
+    #[test]
+    fn busy_handoff_preserves_earlier_future_deadline_and_handles_due_work() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // Direct switch borrowing timeslice: A's future fairness deadline must
+        // stay armed rather than sliding forward.
+        let plan_a = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        let deadline_a = plan_a.deadline.expect("busy preemption deadline");
+        clock.advance(4_000_000);
+        let _ = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+        assert_eq!(event.armed_deadline(), Some(deadline_a));
+
+        // A reached unfired deadline from A is already served by a scheduled
+        // switch to B, so B gets a fresh fairness interval rather than
+        // synthetic FireNow.
+        clock.set(deadline_a);
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        assert!(!handoff.fire_now);
+        assert_eq!(event.armed_deadline(), Some(preempt_deadline(deadline_a)));
+
+        // If a real queue deadline is already due during a busy handoff, arm a
+        // short retry lead so B is not left without an interrupt until a PIT tick.
+        let due_wake = u128::from(clock.now());
+        let due_handoff = state
+            .on_switch_finish(
+                || raw_deadlines(Some(due_wake), None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        assert!(due_handoff.fire_now);
+        assert_eq!(
+            event.armed_deadline(),
+            Some(clock.now().wrapping_add(HANDOFF_DUE_RETRY_NS))
+        );
+
+        // On an idle handoff, a due real deadline stays disarmed because the
+        // idle loop retries synchronously before halting.
+        let idle_due = state
+            .on_switch_finish(
+                || raw_deadlines(Some(due_wake), None, true, false),
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        assert!(idle_due.fire_now);
+        assert_eq!(event.armed_deadline(), None);
+    }
+
+    #[test]
+    fn refresh_samples_clock_after_collection_so_expired_short_wakeup_fires_now() {
+        let clock = FakeClock::new(100_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // At 100 us a sleep due at 110 us is queued; acquiring queue locks
+        // advances monotonic time to 115 us before collection finishes.
+        let plan = state
+            .refresh(
+                || {
+                    clock.set(115_000);
+                    raw_deadlines(Some(110_000), None, true, false)
+                },
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+
+        assert_eq!(plan.action, TimerAction::FireNow);
+        assert!(
+            plan.fire_now,
+            "wakeup expired during collection must fire now"
+        );
+        assert_eq!(event.armed_deadline(), None);
+        assert_eq!(event.arm_count(), 0);
+    }
+
+    #[test]
+    fn refresh_programs_remaining_interval_from_post_collection_clock() {
+        /// Models `KernelClockEvent` + `arch::timer::arm`: computes the
+        /// programmed relative interval against the live clock at arm time.
+        struct LiveRelativeEvent<'a> {
+            clock: &'a FakeClock,
+            armed: core::cell::Cell<Option<u64>>,
+            last_delta_ns: core::cell::Cell<Option<u64>>,
+            fired: core::cell::Cell<bool>,
+        }
+
+        impl<'a> LiveRelativeEvent<'a> {
+            fn new(clock: &'a FakeClock) -> Self {
+                Self {
+                    clock,
+                    armed: core::cell::Cell::new(None),
+                    last_delta_ns: core::cell::Cell::new(None),
+                    fired: core::cell::Cell::new(false),
+                }
+            }
+        }
+
+        impl ClockEvent for LiveRelativeEvent<'_> {
+            fn arm_absolute(&mut self, deadline: u64) {
+                let now = self.clock.now();
+                if now.wrapping_sub(deadline) >> 63 == 0 {
+                    self.armed.set(None);
+                    self.fired.set(true);
+                } else {
+                    self.fired.set(false);
+                    self.armed.set(Some(deadline));
+                    self.last_delta_ns.set(Some(deadline.wrapping_sub(now)));
+                }
+            }
+
+            fn disarm(&mut self) {
+                self.armed.set(None);
+                self.fired.set(false);
+            }
+
+            fn armed_deadline(&self) -> Option<u64> {
+                self.armed.get()
+            }
+
+            fn arm_fired(&self) -> bool {
+                self.fired.get()
+            }
+        }
+
+        let clock = FakeClock::new(100_000);
+        let mut event = LiveRelativeEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // Collection reads a sleep due at 110 us and finishes at 108 us: the
+        // remaining interval is 2 us, not the stale 10 us from 100 us.
+        let plan = state
+            .refresh(
+                || {
+                    clock.set(108_000);
+                    raw_deadlines(Some(110_000), None, true, false)
+                },
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+
+        assert_eq!(plan.action, TimerAction::Arm { deadline: 110_000 });
+        assert_eq!(event.armed_deadline(), Some(110_000));
+        assert_eq!(event.last_delta_ns.get(), Some(2_000));
+
+        // On a busy CPU, the preemption deadline also starts from the
+        // post-collection clock (108 us), not the pre-collection clock (100 us).
+        let clock = FakeClock::new(100_000);
+        let mut event = LiveRelativeEvent::new(&clock);
+        let busy = state
+            .refresh(
+                || {
+                    clock.set(108_000);
+                    raw_deadlines(None, None, false, false)
+                },
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert_eq!(
+            busy.action,
+            TimerAction::Arm {
+                deadline: preempt_deadline(108_000)
+            }
+        );
+        assert_eq!(event.last_delta_ns.get(), Some(PREEMPT_INTERVAL_NS));
+    }
+
+    #[test]
+    fn idle_exit_handoff_clears_suppression_and_arms_from_post_collection_clock() {
+        let clock = FakeClock::new(100_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // CPU enters idle with tick suppressed.
+        let idle = state
+            .refresh(
+                || raw_deadlines(None, None, true, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert!(idle.suppress_tick);
+        assert!(state.tick_suppressed());
+
+        // Switching off idle completes at 150 us; suppression must clear and
+        // the busy preemption deadline must be relative to 150 us, not 100 us.
+        let handoff = state
+            .on_switch_finish(
+                || {
+                    clock.set(150_000);
+                    raw_deadlines(None, None, false, false)
+                },
+                &clock,
+                &mut event,
+                SwitchKind::Scheduled,
+            )
+            .expect("enabled handoff plan");
+        let expected = preempt_deadline(150_000);
+        assert!(!state.tick_suppressed());
+        assert!(!handoff.suppress_tick);
+        assert_eq!(handoff.action, TimerAction::Arm { deadline: expected });
+        assert_eq!(event.armed_deadline(), Some(expected));
+    }
+
+    #[test]
+    fn direct_handoff_crossing_armed_fairness_deadline_arms_retry_lead() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // Thread A has its fairness preemption deadline armed.
+        let plan_a = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        let deadline_a = plan_a.deadline.expect("busy preemption deadline");
+        assert_eq!(event.armed_deadline(), Some(deadline_a));
+
+        // While IF=0 during a direct handoff (`direct_switch_to` /
+        // `try_direct_switch_back`), monotonic time crosses `deadline_a`
+        // without `schedule()` running. Switch completion must treat the
+        // reached fairness deadline as due and arm HANDOFF_DUE_RETRY_NS
+        // instead of disarming it for a fresh PREEMPT_INTERVAL_NS.
+        clock.set(deadline_a.wrapping_add(100));
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+        assert!(
+            handoff.fire_now,
+            "crossing an armed fairness deadline on a direct handoff must be due"
+        );
+        assert_eq!(
+            event.armed_deadline(),
+            Some(clock.now().wrapping_add(HANDOFF_DUE_RETRY_NS))
+        );
+    }
+
+    #[test]
+    fn direct_handoff_with_fired_event_arms_retry_lead() {
+        let clock = FakeClock::new(1_000_000);
+        let mut event = RefreshEvent::new(&clock);
+        let mut state = enabled_state();
+
+        let plan_a = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        let deadline_a = plan_a.deadline.expect("busy preemption deadline");
+
+        // Preempt + `try_direct_switch_back` while `event_fired` is still true
+        // (even if the monotonic clock reads 1 ns before the recorded deadline)
+        // bypassed `schedule()`; consuming the fired flag without arming the
+        // retry lead would drop the preemption.
+        clock.set(deadline_a.wrapping_sub(1));
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, true),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+        assert!(
+            handoff.fire_now,
+            "an already-fired event on a direct handoff must remain due"
+        );
+        assert_eq!(
+            event.armed_deadline(),
+            Some(clock.now().wrapping_add(HANDOFF_DUE_RETRY_NS))
+        );
+    }
+
+    #[test]
+    fn busy_refresh_straddling_armed_deadline_reuses_single_clock_sample() {
+        let armed = 10_000_000;
+        let t1 = armed - 10;
+        let t2 = armed + 10;
+        let readings = [t1, t2];
+        let clock = AdvancingClock::new(&readings);
+        let mut event = ArmNextEvent::with_armed(&clock, armed);
+        let mut state = enabled_state();
+
+        // Busy PIT refresh straddling T1 < armed <= T2: `apply_raw`/`apply`
+        // must reuse the single post-collection sample T1 across
+        // `project_deadline`, `include_due_armed`, `plan`, and `armed_stale`.
+        // It must not skip `include_due_armed` at T1 only to disarm `armed` at
+        // T2 and arm a fresh PREEMPT_INTERVAL_NS with `fire_now = false`.
+        let plan = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert!(!plan.fire_now);
+        assert_eq!(
+            event.disarm_count(),
+            0,
+            "armed deadline must not be disarmed when include_due_armed saw T1 < armed"
+        );
+        assert_eq!(
+            event.armed_deadline(),
+            Some(armed),
+            "armed fairness deadline must stay intact instead of sliding to a fresh interval"
+        );
+        // One read for planning/stale-check in `apply_raw`, plus one live read
+        // inside `ArmNextEvent::arm_absolute`.
+        assert_eq!(clock.read_count(), 2);
+
+        // Once a subsequent refresh samples T2 >= armed, both
+        // `include_due_armed` and `armed_stale` see the same due timestamp and
+        // serve it immediately.
+        let due = state
+            .refresh(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+            )
+            .expect("enabled tickless plan");
+        assert!(due.fire_now);
+        assert_eq!(event.armed_deadline(), None);
+    }
+
+    #[test]
+    fn direct_handoff_due_retry_survives_stall_between_clock_reads() {
+        let armed = 10_000_000;
+        let t1 = armed + 100;
+        let t2 = t1 + 100;
+        let t3 = t2 + HANDOFF_DUE_RETRY_NS + 1_000;
+        let readings = [t1, t2, t3];
+        let clock = AdvancingClock::new(&readings);
+        let mut event = ArmNextEvent::with_armed(&clock, armed);
+        let mut state = enabled_state();
+
+        // Direct handoff after the armed fairness deadline passed: if a >=5 us
+        // stall occurs between computing the retry deadline and arming
+        // hardware, switch completion must still leave a hardware retry
+        // interrupt armed rather than disarming with `arm_fired() == true`.
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+
+        assert!(handoff.fire_now);
+        assert!(
+            !event.arm_fired(),
+            "due busy handoff must not leave the retry in an unprogrammed fired state"
+        );
+        assert!(
+            event.armed_deadline().is_some(),
+            "due busy handoff must leave a hardware retry interrupt armed"
+        );
+        assert_eq!(event.fired_arm_count(), 1);
+        assert_eq!(
+            event.armed_deadline(),
+            Some(t3.wrapping_add(HANDOFF_DUE_RETRY_NS))
+        );
+    }
+
+    #[test]
+    fn direct_handoff_due_retry_uses_single_clock_sample_via_arm_relative() {
+        let armed = 10_000_000;
+        let t1 = armed + 100;
+        let t2 = t1 + 100;
+        let t3 = t2 + HANDOFF_DUE_RETRY_NS + 1_000;
+        let readings = [t1, t2, t3];
+        let clock = AdvancingClock::new(&readings);
+        let mut event = SingleSampleArmNextEvent::with_armed(&clock, armed);
+        let mut state = enabled_state();
+
+        // Single-sample `arm_relative` (modeling `KernelClockEvent`) reads the
+        // clock once for `apply_raw` (t1) and once for the retry arm (t2),
+        // deriving `t2 + HANDOFF_DUE_RETRY_NS` from the same sample compared by
+        // `arm_next` so no two-read stall can expire the retry before arming.
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, false),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+
+        assert!(handoff.fire_now);
+        assert!(!event.arm_fired());
+        assert_eq!(event.fired_arm_count(), 0);
+        assert_eq!(
+            event.armed_deadline(),
+            Some(t2.wrapping_add(HANDOFF_DUE_RETRY_NS))
+        );
+        assert_eq!(clock.read_count(), 2);
+    }
+
+    #[test]
+    fn direct_handoff_due_retry_bounds_repeated_arm_fired() {
+        let clock = FakeClock::new(10_000_000);
+        let mut event = ExpiringEvent::new(&clock);
+        let mut state = enabled_state();
+
+        // Even if a pathological backend reports `arm_fired()` on every retry
+        // attempt, `on_switch_finish` terminates after `MAX_HANDOFF_RETRY_ARMS`
+        // attempts instead of spinning indefinitely with interrupts disabled.
+        let handoff = state
+            .on_switch_finish(
+                || raw_deadlines(None, None, false, true),
+                &clock,
+                &mut event,
+                SwitchKind::Direct,
+            )
+            .expect("enabled handoff plan");
+
+        assert!(handoff.fire_now);
+        assert_eq!(event.arm_count(), MAX_HANDOFF_RETRY_ARMS);
     }
 }

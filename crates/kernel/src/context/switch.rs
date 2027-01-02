@@ -104,6 +104,8 @@ fn update_runnable(
 struct SwitchResultInner {
     _prev_guard: ArcContextLockWriteGuard,
     _next_guard: ArcContextLockWriteGuard,
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    kind: crate::context::tickless::SwitchKind,
 }
 
 /// Preserves the legacy periodic switch cadence; accounts real elapsed time.
@@ -151,16 +153,25 @@ pub fn tick(token: &mut CleanLockToken) {
 /// This function involves unsafe operations such as resetting state and releasing locks.
 pub unsafe extern "C" fn switch_finish_hook() {
     unsafe {
-        match PercpuBlock::current().switch_internals.switch_result.take() {
-            Some(switch_result) => {
-                drop(switch_result);
-            }
+        let switch_result = match PercpuBlock::current().switch_internals.switch_result.take() {
+            Some(switch_result) => switch_result,
             _ => {
                 // TODO: unreachable_unchecked()?
                 crate::arch::stop::emergency_reset();
             }
-        }
+        };
+        #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+        let switch_kind = switch_result.kind;
+        drop(switch_result);
         crate::percpu::switch_arch_hook();
+        // Ferric Oxide (`kernel.time.tickless_idle`): both context guards and
+        // the address-space guard have been released with interrupts off, so
+        // program the CPU-owned one-shot timer for the incoming context now.
+        #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+        {
+            let mut token = CleanLockToken::new();
+            crate::context::tickless_kernel::on_switch_finish(&mut token, switch_kind);
+        }
     }
 }
 
@@ -282,15 +293,6 @@ fn switch_inner(
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
     );
     drop(current_context_lock_ref);
-    // Ferric Oxide (`kernel.time.tickless_idle`): leaving the idle context for
-    // a busy one clears its cached tick suppression and arms the preemption
-    // one-shot before the incoming context runs, so `tick` cannot keep skipping
-    // the busy CPU after a timer-expiry or work-stealing dispatch. The
-    // timestamp was sampled before the switch took its context guards.
-    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
-    if was_idle {
-        crate::context::tickless_kernel::on_idle_exit(schedule_time);
-    }
 
     let switch_time = schedule_time;
 
@@ -304,6 +306,8 @@ fn switch_inner(
             next_addrsp_guard,
             switch_time,
             was_idle,
+            #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+            crate::context::tickless::SwitchKind::Scheduled,
             token,
         );
     }
@@ -1401,6 +1405,8 @@ fn try_direct_switch_back(
             None,
             schedule_time,
             was_idle,
+            #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+            crate::context::tickless::SwitchKind::Direct,
             token,
         );
     }
@@ -1474,6 +1480,8 @@ pub fn direct_switch_to(
             None,
             schedule_time,
             was_idle,
+            #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+            crate::context::tickless::SwitchKind::Direct,
             token,
         );
     }
@@ -1500,6 +1508,8 @@ unsafe fn switch_to(
     selected_addr_space_guard: Option<Option<AddrSpaceSwitchReadGuard>>,
     switch_time: u128,
     was_idle: bool,
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    switch_kind: crate::context::tickless::SwitchKind,
     token: &mut CleanLockToken,
 ) {
     let addr_space_guard = selected_addr_space_guard.unwrap_or_else(|| {
@@ -1601,6 +1611,8 @@ unsafe fn switch_to(
         .set(Some(SwitchResultInner {
             _prev_guard: prev_context_guard,
             _next_guard: next_context_guard,
+            #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+            kind: switch_kind,
         }));
 
     /*let (ptrace_session, ptrace_flags) = if let Some((session, bp)) = ptrace::sessions()
