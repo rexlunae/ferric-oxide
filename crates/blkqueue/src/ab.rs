@@ -23,11 +23,14 @@
 //! passing a 20% regression.
 //!
 //! A first batch of [`ROUNDS`] rounds that fails is not yet a verdict ([`Verdict::Confirm`]):
-//! the benchmark runs [`CONFIRM_ROUNDS`] more and decides on all of them. Two policies that
-//! run the same code (`Adaptive` serves inline, as `MainQueue` does, while the scheme serves
-//! one call at a time) then pass, because a few unlucky or bimodal rounds no longer dominate
-//! the pseudomedian, while a candidate that is really slower is slower in every round and
-//! still fails.
+//! the benchmark runs [`CONFIRM_ROUNDS`] more and decides on all of them. Before [`MAX_ROUNDS`]
+//! rounds, a batch also asks for confirmation when a majority of its individual per-round
+//! ratios fall below `1000 - tolerance`, so a single fast round in the 3-round batch cannot
+//! lift the even-pair geometric midpoint past the cutoff and skip confirmation. Two policies
+//! that run the same code (`Adaptive` serves inline, as `MainQueue` does, while the scheme
+//! serves one call at a time) then pass, because a few unlucky or bimodal rounds no longer
+//! dominate the pseudomedian, while a candidate that is really slower is slower in every round
+//! and still fails.
 
 /// The smallest tolerance, in permille of the baseline.
 pub const MIN_TOLERANCE: u32 = 50;
@@ -150,6 +153,9 @@ pub struct Comparison {
     pub tolerance: u32,
     /// The rounds compared.
     pub rounds: usize,
+    /// Whether a preliminary (`rounds < MAX_ROUNDS`) batch had a majority of individual
+    /// per-round ratios below `1000 - tolerance`, requiring confirmation before passing.
+    confirm_slow_majority: bool,
 }
 
 impl Comparison {
@@ -176,18 +182,26 @@ impl Comparison {
             .max(spread(cand))
             .max(spread(ratios))
             .clamp(MIN_TOLERANCE, MAX_TOLERANCE);
+        let cutoff = 1000 - tolerance;
+        let confirm_slow_majority =
+            rounds < MAX_ROUNDS && ratios.iter().filter(|&&r| r < cutoff).count() * 2 > rounds;
         Self {
             baseline: median(base),
             candidate: median(cand),
             ratio: pseudomedian(ratios),
             tolerance,
             rounds,
+            confirm_slow_majority,
         }
     }
 
     /// Whether the candidate reaches the baseline within the tolerance.
+    ///
+    /// Before [`MAX_ROUNDS`] rounds, a batch also does not pass when a majority of its
+    /// individual per-round ratios fall below `1000 - self.tolerance`, so one fast round
+    /// cannot mask slow rounds and bypass confirmation.
     pub fn passes(&self) -> bool {
-        self.ratio >= 1000 - self.tolerance
+        !self.confirm_slow_majority && self.ratio >= 1000 - self.tolerance
     }
 
     /// What to do next: pass, run the confirmation rounds, or fail.
@@ -440,5 +454,72 @@ mod tests {
             assert!(c.passes(), "rounds={rounds}");
             assert_eq!(c.verdict(), Verdict::Pass, "rounds={rounds}");
         }
+    }
+
+    #[test]
+    fn one_fast_round_does_not_bypass_early_confirmation() {
+        // Two rounds 20% slower (800‰, outside MAX_TOLERANCE -> 825‰ cutoff) and one round 10%
+        // faster (1100‰): pairs [800, 800, 800, 938, 938, 1100] give geometric midpoint 866‰,
+        // which clears 825‰, yet a majority of the 3 initial rounds are outside tolerance and
+        // must trigger confirmation rather than passing early.
+        let baseline = [14_000, 14_000, 10_000];
+        let candidate = [11_200, 11_200, 11_000];
+        let first = Comparison::new(&baseline, &candidate);
+        assert_eq!(first.ratio, 866);
+        assert_eq!(first.tolerance, MAX_TOLERANCE);
+        assert!(!first.passes());
+        assert_eq!(first.verdict(), Verdict::Confirm);
+
+        // Once confirmed across MAX_ROUNDS, a sustained 20% regression fails ...
+        let mut reg_base = [14_000; MAX_ROUNDS];
+        let mut reg_cand = [11_200; MAX_ROUNDS];
+        reg_base[..ROUNDS].copy_from_slice(&baseline);
+        reg_cand[..ROUNDS].copy_from_slice(&candidate);
+        let reg = Comparison::new(&reg_base, &reg_cand);
+        assert_eq!(reg.ratio, 800);
+        assert_eq!(reg.verdict(), Verdict::Fail);
+
+        // ... while ordinary follow-up rounds on identical code pass.
+        let mut ok_base = [14_000; MAX_ROUNDS];
+        let mut ok_cand = [14_000; MAX_ROUNDS];
+        ok_base[..ROUNDS].copy_from_slice(&baseline);
+        ok_cand[..ROUNDS].copy_from_slice(&candidate);
+        let ok = Comparison::new(&ok_base, &ok_cand);
+        assert_eq!(ok.verdict(), Verdict::Pass);
+    }
+
+    #[test]
+    fn early_confirmation_uses_comparison_tolerance_and_keeps_full_batch_bimodal_resilience() {
+        // Boundary at 1000 - MAX_TOLERANCE = 825‰: 824‰ is below cutoff -> Confirm; 825‰ reaches
+        // it -> Pass.
+        let just_below = Comparison::new(&[10_000, 10_000, 10_000], &[8_240, 8_240, 11_000]);
+        assert!(just_below.ratio >= 1000 - just_below.tolerance);
+        assert_eq!(just_below.verdict(), Verdict::Confirm);
+        let at_cutoff = Comparison::new(&[10_000, 10_000, 10_000], &[8_250, 8_250, 11_000]);
+        assert_eq!(at_cutoff.verdict(), Verdict::Pass);
+
+        // Quiet 3-round batch at MIN_TOLERANCE (50‰ -> 950‰ cutoff): ratios [940, 940, 986]
+        // produce midpoint 950‰, yet two rounds are below the comparison's own 950‰ cutoff.
+        let quiet = Comparison::new(&[10_000, 10_000, 10_000], &[9_400, 9_400, 9_860]);
+        assert_eq!(quiet.tolerance, MIN_TOLERANCE);
+        assert_eq!(quiet.ratio, 950);
+        assert!(!quiet.passes());
+        assert_eq!(quiet.verdict(), Verdict::Confirm);
+
+        // One zero-baseline round cannot mask two 20%-slower rounds in the initial batch.
+        let zero_outlier = Comparison::new(&[0, 6_000, 6_000], &[5_900, 4_800, 4_800]);
+        assert_eq!(zero_outlier.verdict(), Verdict::Confirm);
+
+        // Full MAX_ROUNDS (15 rounds) preserves bimodal Hodges-Lehmann resilience even when a
+        // bare majority (8 of 15) of individual paired rounds hit the slow regime (714‰) and the
+        // remaining 7 hit the reciprocal fast regime (1400‰).
+        let mut bimodal_base = [10_000; MAX_ROUNDS];
+        let mut bimodal_cand = [14_000; MAX_ROUNDS];
+        bimodal_base[..8].fill(14_000);
+        bimodal_cand[..8].fill(10_000);
+        let bimodal = Comparison::new(&bimodal_base, &bimodal_cand);
+        assert_eq!(bimodal.ratio, 999);
+        assert!(bimodal.passes());
+        assert_eq!(bimodal.verdict(), Verdict::Pass);
     }
 }
