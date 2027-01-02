@@ -114,6 +114,20 @@ struct SwitchResultInner {
 ///
 /// The function also calls the signal handler after switching contexts.
 pub fn tick(token: &mut CleanLockToken) {
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    {
+        if crate::context::tickless_kernel::tick_suppressed() {
+            return;
+        }
+        // One busy-preemption owner: while the one-shot timer is active, it
+        // owns the preemption and signal pass; the PIT tick only refreshes the
+        // selected deadline.
+        if !crate::context::tickless_kernel::periodic_schedule_pass() {
+            crate::context::tickless_kernel::on_tick(token);
+            return;
+        }
+    }
+
     let ticks_cell = &PercpuBlock::current().switch_internals.pit_ticks;
 
     let new_ticks = ticks_cell.get() + 1;
@@ -124,6 +138,8 @@ pub fn tick(token: &mut CleanLockToken) {
         switch(ScheduleReason::Preempt, token);
         crate::context::signal::signal_handler(token);
     }
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    crate::context::tickless_kernel::on_tick(token);
 }
 
 /// Finishes the context switch by clearing any temporary data and resetting the lock.
@@ -266,6 +282,15 @@ fn switch_inner(
         percpu.switch_internals.idle_ctxt.borrow().as_ref().unwrap(),
     );
     drop(current_context_lock_ref);
+    // Ferric Oxide (`kernel.time.tickless_idle`): leaving the idle context for
+    // a busy one clears its cached tick suppression and arms the preemption
+    // one-shot before the incoming context runs, so `tick` cannot keep skipping
+    // the busy CPU after a timer-expiry or work-stealing dispatch. The
+    // timestamp was sampled before the switch took its context guards.
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    if was_idle {
+        crate::context::tickless_kernel::on_idle_exit(schedule_time);
+    }
 
     let switch_time = schedule_time;
 

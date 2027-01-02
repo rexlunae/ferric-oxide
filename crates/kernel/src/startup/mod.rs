@@ -277,6 +277,11 @@ pub(crate) fn kmain_ap(cpu_id: crate::cpu_set::LogicalCpuId, kmain_kstack: Kstac
 }
 
 fn run_userspace(token: &mut CleanLockToken) -> ! {
+    // Ferric Oxide (`kernel.time.tickless_idle`): the scheduler owns the
+    // timer once the boot lateness series and selftest have finished, so boot
+    // PIT and IPI ticks before this point leave the selftest alone.
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    crate::context::tickless_kernel::enable();
     loop {
         unsafe {
             interrupt::disable();
@@ -297,6 +302,14 @@ fn run_userspace(token: &mut CleanLockToken) -> ! {
                         .borrow()
                         .is_empty()
                     {
+                        interrupt::enable_and_nop();
+                        continue;
+                    }
+                    // Ferric Oxide (`kernel.time.tickless_idle`): program this CPU's
+                    // one-shot timer from the sched-core deadline selection, or service
+                    // an already-due deadline before halting.
+                    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+                    if crate::context::tickless_kernel::before_halt(token) {
                         interrupt::enable_and_nop();
                         continue;
                     }

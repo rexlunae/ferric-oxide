@@ -37,6 +37,10 @@ crate::interrupt!(wakeup, || {
         || percpu.maybe_handle_tlb_shootdown(),
         local_apic::eoi,
     );
+    // Ferric Oxide (`kernel.time.tickless_idle`): the target CPU's idle tick
+    // suppression ends and its one-shot timer re-arms for busy preemption.
+    #[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+    crate::context::tickless_kernel::on_wake();
     // Ferric Oxide (issue #200): the drain moved the wake-ups into this CPU's local list,
     // which only the next `context::switch` processes. On an idling CPU, switch right here
     // so they run without waiting for the idle loop's next pass. The loop would get there
@@ -84,13 +88,16 @@ crate::interrupt!(switch, || {
     let _ = context::switch(context::ScheduleReason::Preempt, &mut token);
 });
 
-crate::interrupt!(pit, || {
+crate::interrupt_stack!(pit, |_stack| {
     // Ferric Oxide: the sched.ipi_pit tracepoint (`kernel.trace`): one record per
     // periodic Pit broadcast IPI this CPU receives.
     crate::trace::trace_event!(ferric_trace::kernel::SCHED_IPI_PIT);
     local_apic::eoi();
 
     // Switch after a sufficient amount of time since the last switch.
+    // Full register frame: `switch::tick`'s signal pass, including a signal
+    // check deferred by the tickless one-shot path, copies and restores the
+    // whole `InterruptStack`.
     let mut token = unsafe { CleanLockToken::new() };
     context::switch::tick(&mut token);
 });

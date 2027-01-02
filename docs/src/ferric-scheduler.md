@@ -10,13 +10,16 @@ and [#191]/[#192] depend on: the clocksource/clockevent/deadline-service/policy
 split, the tickless event-driven scheduler around the existing EEVDF policy,
 partitioned EDF/CBS real-time reservations, and topology/NUMA-aware placement.
 
-**Status: design only.** No tickless scheduler, reservation class or kernel
-placement policy is implemented beyond what [Scheduling](./scheduling.md) and
-[Timers and timekeeping](./ferric-architecture.md#timers-and-timekeeping)
-describe. The periodic PIT still schedules the kernel; `kernel.time.one_shot`
-provides continuous clocks and per-CPU one-shot hardware but nothing schedules
-from it, `crates/exec-core` holds the host-tested executor state machine without
-a kernel binding ([#180], extended in [#501]), the
+**Status: design only beyond the bounded tickless-idle slice.** The periodic PIT
+still schedules the kernel by default; the `kernel.time.tickless_idle` option
+adds a first slice (deadline selection in `context/tickless.rs`, per-CPU local
+APIC one-shot arming, idle tick suppression and one-shot busy-preemption
+fairness deadlines in `context/tickless_kernel.rs`; see
+[Scheduling](./scheduling.md#clock-and-one-shot-deadline-core)). Full
+event-driven busy scheduling with a silenced PIT interrupt, the shared deadline
+service, reservation classes, the kernel placement policy and in-guest
+validation remain unimplemented. `crates/exec-core` holds the host-tested
+executor state machine without a kernel binding ([#180], extended in [#501]), the
 `crates/sched-core` topology snapshot is prepared in PR [#475] without kernel
 discovery or placement wiring, and its `completion` module is wired into the
 kernel's blocked scheme call path (`crates/kernel/src/scheme/completion.rs`);
@@ -1282,7 +1285,8 @@ kernel manifest; no implementation is claimed here.
 
 | Catalog option | Cargo feature | Default | Contract |
 | --- | --- | --- | --- |
-| `kernel.time.one_shot` (existing) | `time_one_shot` | off | Continuous clocksource, calibrated TSC and per-CPU one-shot hardware with boot selftests; still does not schedule. Cannot combine with `kernel.profiling` yet |
+| `kernel.time.one_shot` (existing) | `time_one_shot` | off | Continuous clocksource, calibrated TSC and per-CPU one-shot hardware with boot selftests; cannot combine with `kernel.profiling` yet |
+| `kernel.time.tickless_idle` (new) | `time_tickless_idle` | off | Bounded tickless-idle slice on x86-64 (requires `kernel.time.one_shot`): selects the next deadline from `sched-core` with far-future projection to a bounded checkpoint, arms the per-CPU LAPIC one-shot, suppresses the periodic scheduler tick on idle CPUs, uses the one-shot fairness deadline as the single busy-preemption owner and re-arms on wake; the periodic PIT remains the default and fallback, with PIT silencing, unified deadline wakeups and in-guest validation still pending |
 | `kernel.numa` (existing) | `numa` | off | SRAT/SLIT memory/nodes; extended by the topology model when enabled; disabled means flat placement |
 | `kernel.rings` (existing) | `rings` | off | `kernel.ring` scheme and legacy blocking/worker-based async chains |
 | `kernel.sched.mode` (proposed) | `sched_tickless_idle`, `sched_tickless` | `periodic` | Rollout modes: `periodic` (upstream PIT, default), `tickless-idle` (idle CPUs suppress ticks; busy CPUs keep a preemption fallback), `tickless` (event-driven idle and busy preemption). Requires validated one-shot hardware; unsupported modes fail closed/report and stay periodic |

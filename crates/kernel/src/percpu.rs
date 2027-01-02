@@ -99,6 +99,11 @@ pub struct OneShotPercpu {
     pub entries: core::sync::atomic::AtomicU64,
     /// The LVT timer entry that was replaced, or `u32::MAX` when none was.
     pub previous_lvt: Cell<u32>,
+    /// Tickless-idle ticket: whether this CPU's periodic scheduler tick is
+    /// suppressed and whether the scheduler has started arming the one-shot
+    /// timer (`kernel.time.tickless_idle`).
+    #[cfg(feature = "time_tickless_idle")]
+    pub tickless: Cell<crate::context::tickless::TicklessState>,
 }
 
 #[cfg(feature = "time_one_shot")]
@@ -114,6 +119,8 @@ impl OneShotPercpu {
             fired: core::sync::atomic::AtomicBool::new(false),
             entries: core::sync::atomic::AtomicU64::new(0),
             previous_lvt: Cell::new(u32::MAX),
+            #[cfg(feature = "time_tickless_idle")]
+            tickless: Cell::new(crate::context::tickless::TicklessState::new()),
         }
     }
 }

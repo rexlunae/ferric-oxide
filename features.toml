@@ -804,6 +804,28 @@ yet: the periodic PIT still drives the scheduler. Off by default; without it
 the kernel behaves exactly as before."""
 
 [[option]]
+id = "kernel.time.tickless_idle"
+menu = "kernel"
+type = "bool"
+title = "Tickless idle scheduling with one-shot deadlines"
+default = false
+depends = "target.arch == 'x86_64' && kernel.time.one_shot"
+kernel_feature = "time_tickless_idle"
+rebuild = ["kernel"]
+help = """
+Ferric Oxide (tickless scheduling, #186): a bounded first slice of tickless
+scheduling. Each CPU selects its next timer deadline from the Phase S
+`sched-core` clock/deadline API: the earliest run-queue wake deadline, the
+time-scheme timeout deadline (on the BSP), and, when busy, a fairness
+preemption deadline matching the periodic three-tick cadence. A CPU with no
+deadline disarms its one-shot timer and suppresses its periodic scheduler tick
+while idle; a wake clears the suppression and re-arms the one-shot. The
+periodic PIT tick remains the default and fallback for every CPU and still
+services busy preemption and time-scheme delivery. In-guest tickless validation
+is still pending. Off by default; without it the kernel behaves exactly as
+before."""
+
+[[option]]
 id = "kernel.profiling"
 menu = "kernel"
 type = "bool"

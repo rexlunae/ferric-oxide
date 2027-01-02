@@ -103,6 +103,16 @@ pub trait ClockEvent {
     /// counter. A backend that cannot report its armed deadline can track the
     /// last successfully programmed value.
     fn armed_deadline(&self) -> Option<u64>;
+
+    /// Whether the last [`Self::arm_absolute`] call found the deadline already
+    /// due and fired it immediately instead of programming a future event.
+    ///
+    /// A backend that fires an already-due deadline clears
+    /// [`Self::armed_deadline`] and returns `true` here, so callers do not
+    /// mistake a fired but unprogrammed deadline for an armed hardware timer.
+    fn arm_fired(&self) -> bool {
+        false
+    }
 }
 
 /// The action the scheduler should take for its next pending deadline.

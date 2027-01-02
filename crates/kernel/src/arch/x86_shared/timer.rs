@@ -193,14 +193,17 @@ fn countdown_window(window_ticks: u64) -> (Sample, Sample) {
 }
 
 /// Arms the per-CPU one-shot timer for `deadline` (monotonic nanoseconds, the
-/// [`time::monotonic`] scale), if it is earlier than what is armed.
+/// [`time::monotonic`] scale) at monotonic time `now`, if it is earlier than
+/// what is armed.
 ///
-/// Returns [`ArmResult::Reprogrammed`] when the hardware was (re)programmed
-/// for this deadline, [`ArmResult::Covered`] when an equal or earlier
-/// deadline is already armed, and [`ArmResult::Unsupported`] when this CPU
-/// has no one-shot timer. An already-due deadline is never discarded: it
-/// fires immediately ([`ArmResult::Fired`]).
-pub fn arm(deadline: Nanos) -> ArmResult {
+/// `now` is passed in so callers holding lock guards do not read the clock (or
+/// acquire its fallback lock) under them. Returns [`ArmResult::Reprogrammed`]
+/// when the hardware was (re)programmed for this deadline,
+/// [`ArmResult::Covered`] when an equal or earlier deadline is already armed,
+/// and [`ArmResult::Unsupported`] when this CPU has no one-shot timer. An
+/// already-due deadline is never discarded: it fires immediately
+/// ([`ArmResult::Fired`]) and leaves no armed deadline.
+pub fn arm(now: Nanos, deadline: Nanos) -> ArmResult {
     let Some(backend) = backend() else {
         return ArmResult::Unsupported;
     };
@@ -211,18 +214,17 @@ pub fn arm(deadline: Nanos) -> ArmResult {
         // know no reprogramming happened.
         return ArmResult::Covered;
     }
-    // SAFETY: the monotonic clock takes no lock that the caller can hold:
-    // the continuous sources read hardware counters, and the fallback reads
-    // `time::OFFSET` the way every other caller does.
-    let now = Nanos::new(time::monotonic(&mut unsafe { CleanLockToken::new() }) as u64);
     if now.at_or_past(deadline) {
-        // Past-deadline handling: never discard an already-due event. The
-        // handler's interrupt may be in flight; the fired flag makes the
-        // delivery idempotent.
+        // Past-deadline handling: never discard an already-due event. No
+        // hardware event is programmed for it, so clear the armed deadline
+        // (and cancel any earlier programming) instead of leaving callers with
+        // an armed cell that no timer will fire. The handler's interrupt may
+        // be in flight; the fired flag makes the delivery idempotent.
         percpu
             .one_shot
             .late_ns
             .set(now.elapsed_since(deadline).get());
+        disarm();
         percpu.one_shot.fired.store(true, Ordering::Release);
         return ArmResult::Fired;
     }
@@ -234,6 +236,28 @@ pub fn arm(deadline: Nanos) -> ArmResult {
     );
     program(backend, rate, tsc_now, tsc_deadline);
     ArmResult::Reprogrammed
+}
+
+/// The deadline currently armed on this CPU's one-shot timer, in monotonic
+/// nanoseconds (`None` when disarmed).
+pub fn armed_deadline() -> Option<Nanos> {
+    PercpuBlock::current().one_shot.armed.armed()
+}
+
+/// Arms the one-shot timer for a new scheduling event at `now`, keeping an
+/// earlier pending busy deadline and preserving one that is already due.
+///
+/// The tickless plan disarms an already-fired or idle-obsolete deadline before
+/// calling this. When the armed event is already due, its pending interrupt or
+/// scheduling pass must consume it: cancelling it for a later fairness deadline
+/// would make the pending interrupt look early and postpone the sleeping
+/// context until periodic preemption.
+#[cfg(feature = "time_tickless_idle")]
+pub fn arm_next(now: Nanos, deadline: Nanos) -> ArmResult {
+    if crate::context::tickless::arm_next_keeps_due(now.get(), armed_deadline().map(Nanos::get)) {
+        return ArmResult::Covered;
+    }
+    arm(now, deadline)
 }
 
 /// Programs the hardware for the TSC reading `tsc_deadline`, read at
@@ -313,7 +337,8 @@ pub enum ArmResult {
     Reprogrammed,
     /// An equal or earlier deadline is already armed; nothing to do.
     Covered,
-    /// The deadline was already due when armed; it fired at once.
+    /// The deadline was already due when armed; it fired at once and no
+    /// deadline remains armed in hardware.
     Fired,
     /// This CPU has no one-shot timer.
     Unsupported,
@@ -408,9 +433,9 @@ unsafe fn run_series() -> Verdict {
     percpu.one_shot.early.set(0);
     while let Next::Arm(interval_ns) = series.next() {
         // SAFETY: see `arm`.
-        let now = time::monotonic(&mut unsafe { CleanLockToken::new() }) as u64;
+        let now = u64::try_from(time::monotonic_now()).unwrap_or(u64::MAX);
         let deadline = Nanos::new(now.saturating_add(interval_ns));
-        if arm(deadline) == ArmResult::Unsupported {
+        if arm(Nanos::new(now), deadline) == ArmResult::Unsupported {
             break;
         }
         while !fired() {
@@ -513,8 +538,9 @@ pub fn selftest(token: &mut CleanLockToken) {
     // Round 1: arm for one second, wait for the fire, measure the elapsed
     // monotonic time against the requested deadline.
     let start = time::monotonic(token);
-    let deadline = Nanos::new((start as u64).saturating_add(1_000_000_000));
-    match arm(deadline) {
+    let now = Nanos::new(u64::try_from(start).unwrap_or(u64::MAX));
+    let deadline = Nanos::new(now.get().saturating_add(1_000_000_000));
+    match arm(now, deadline) {
         ArmResult::Reprogrammed => {}
         other => {
             crate::warn!("timer: one-shot selftest round 1 arm: {other:?}");
@@ -556,9 +582,9 @@ pub fn selftest(token: &mut CleanLockToken) {
     disarm();
 
     // Round 2: an already-due deadline must fire at once, never be discarded.
-    let now = time::monotonic(token);
-    let past = Nanos::new(now.saturating_sub(1) as u64);
-    match arm(past) {
+    let now = u64::try_from(time::monotonic(token)).unwrap_or(u64::MAX);
+    let past = Nanos::new(now.saturating_sub(1));
+    match arm(Nanos::new(now), past) {
         ArmResult::Fired => {
             take_fired();
             crate::info!("timer: one-shot selftest round 2: a due deadline fired at once");
@@ -570,8 +596,9 @@ pub fn selftest(token: &mut CleanLockToken) {
     disarm();
 
     // Round 3: a disarmed timer does not fire.
-    let deadline = Nanos::new((time::monotonic(token) as u64).saturating_add(1_000_000_000));
-    if arm(deadline) == ArmResult::Reprogrammed {
+    let now = Nanos::new(u64::try_from(time::monotonic(token)).unwrap_or(u64::MAX));
+    let deadline = Nanos::new(now.get().saturating_add(1_000_000_000));
+    if arm(now, deadline) == ArmResult::Reprogrammed {
         disarm();
         let quiet_until = rdtsc().wrapping_add(
             rate.ticks_for_nanos(u64::from(SELFTEST_QUIET_MS) * 1_000_000)

@@ -61,6 +61,20 @@ pub fn stats(token: &mut CleanLockToken) -> TimeoutStats {
     }
 }
 
+/// Returns the earliest projected monotonic deadline without computing the
+/// diagnostic statistics.
+///
+/// Reads only the two queue heads under the registry lock, so timer rearming
+/// stays O(1) and does not scan registrations while other CPUs may wait for it.
+#[cfg(all(target_arch = "x86_64", feature = "time_tickless_idle"))]
+pub fn next_deadline(token: &mut CleanLockToken) -> Option<u128> {
+    let clocks = clocks(token);
+    REGISTRY
+        .lock(token.token())
+        .next_deadline(clocks)
+        .map(Timestamp::get)
+}
+
 /// Registers an absolute time-scheme event in its original clock domain.
 ///
 /// # Errors
