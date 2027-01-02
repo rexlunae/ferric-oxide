@@ -1,0 +1,13 @@
+[package]
+name = "ferric-acpi-prt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ACPI _PRT PCI INTx routing tables: AML walking, entry decoding and route resolution"
+
+[dependencies]
+
+[features]
+default = ["alloc"]
+## Heap-backed table collection (`PrtTable`, `RootBridge`, `Entry`) and AML walking.
+alloc = []
