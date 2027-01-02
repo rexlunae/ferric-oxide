@@ -290,10 +290,10 @@ impl PrtTable {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidTable`] when the header is not a DSDT or SSDT
-    /// or its length field is invalid, [`Error::Truncated`] when the slice is
-    /// shorter than the header's length, and the AML errors of
-    /// [`PrtTable::from_aml`] for the table body.
+    /// Returns [`Error::InvalidTable`] when the header is not a DSDT or SSDT,
+    /// its length field is invalid, or its ACPI byte checksum does not sum to
+    /// zero, [`Error::Truncated`] when the slice is shorter than the header's
+    /// length, and the AML errors of [`PrtTable::from_aml`] for the table body.
     pub fn from_table(table: &[u8]) -> Result<Self, Error> {
         let body = table_body(table)?;
         Self::from_aml(body)
@@ -396,7 +396,14 @@ fn table_body(table: &[u8]) -> Result<&[u8], Error> {
     if length > table.len() {
         return Err(Error::Truncated);
     }
-    table.get(36..length).ok_or(Error::Truncated)
+    let table_bytes = table.get(..length).ok_or(Error::Truncated)?;
+    let checksum = table_bytes
+        .iter()
+        .fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+    if checksum != 0 {
+        return Err(Error::InvalidTable("checksum mismatch"));
+    }
+    table_bytes.get(36..).ok_or(Error::Truncated)
 }
 
 /// Errors from parsing ACPI AML or resolving a `_PRT` route.

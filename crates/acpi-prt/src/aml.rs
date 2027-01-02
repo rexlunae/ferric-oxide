@@ -38,8 +38,8 @@ impl Package {
         }
     }
 
-    fn slots(&self) -> impl Iterator<Item = Option<&Value>> {
-        (0..self.count.min(self.items.len())).map(|index| self.items.get(index))
+    fn items(&self) -> impl Iterator<Item = &Value> {
+        self.items.iter().take(self.count)
     }
 }
 
@@ -117,7 +117,10 @@ pub(crate) fn roots_from_namespace(namespace: &Namespace) -> Result<Vec<RootBrid
         let Some(hid) = hid.as_ref().and_then(hid_from_value) else {
             continue;
         };
-        let Some(prt) = prt.as_ref() else {
+        let Some(Value::Package(items)) = prt.as_ref() else {
+            // A missing `_PRT`, `Method(_PRT)`, or other non-package value
+            // cannot be decoded statically; skip this bridge and keep routes
+            // from other bridges.
             continue;
         };
         let bus = match bbn {
@@ -133,11 +136,6 @@ pub(crate) fn roots_from_namespace(namespace: &Namespace) -> Result<Vec<RootBrid
                 u16::try_from(*raw).map_err(|_| Error::MalformedAml("_SEG does not fit u16"))?
             }
             Some(_) => return Err(Error::UnresolvedSeg),
-        };
-        let Value::Package(items) = prt else {
-            // A `Method(_PRT)` or other non-package value cannot be decoded
-            // statically; skip this bridge and keep routes from other bridges.
-            continue;
         };
         let entries = decode_prt(items)?;
         roots.push(RootBridge {
@@ -306,17 +304,11 @@ fn hid_from_value(value: &Value) -> Option<RootBridgeHid> {
 }
 
 fn decode_prt(items: &Package) -> Result<Vec<Entry>, Error> {
-    let mut entries = Vec::with_capacity(items.items.len());
-    for item in items.slots() {
-        let Some(item) = item else {
-            continue;
-        };
+    let mut entries = Vec::with_capacity(items.count.min(items.items.len()));
+    for item in items.items() {
         let Value::Package(parts) = item else {
             return Err(Error::MalformedPrt("entry is not a Package"));
         };
-        if parts.slots().all(|slot| slot.is_none()) {
-            continue;
-        }
         if parts.len() != 4 {
             return Err(Error::MalformedPrt("entry must have four elements"));
         }

@@ -150,7 +150,8 @@ is used directly.
 
 `crates/acpi-prt` (`ferric-acpi-prt`, `no_std` with the default `alloc`
 feature) is the host-testable slice for the ACPI path. It walks a DSDT/SSDT
-AML byte stream (or a complete table with its 36-byte header), collecting
+AML byte stream (or a complete table with its 36-byte header, checking its
+signature, declared length and ACPI byte checksum), collecting
 routing properties by normalized namespace path across reopened `Scope`
 blocks, to find PCI root bridge devices whose `_HID` is `PNP0A03` or
 `PNP0A08`. It reads the secondary bus from `_BBN` and the segment group from
@@ -159,7 +160,8 @@ blocks, to find PCI root bridge devices whose `_HID` is `PNP0A03` or
 When parsing several tables, `PrtTable::from_tables` merges namespace entries
 across the DSDT and SSDTs before selecting roots, so a root bridge whose `_HID`
 is in the DSDT and whose `_PRT` is in an SSDT is still found. `VarPackage`
-counts that exceed the parsed item count are rejected as malformed AML.
+allows omitted trailing initializers while rejecting counts above `0xFFFF` as
+malformed AML.
 A decoded entry keeps the `Address` DWord, the pin (INTA through INTD) and
 either a GSI or a link-device name with its source index.
 `PrtTable::resolve(segment, bus, device, function, pin)` returns that route,

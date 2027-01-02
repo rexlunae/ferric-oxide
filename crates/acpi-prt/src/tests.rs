@@ -46,6 +46,8 @@ fn table_with(signature: &[u8; 4], aml: &[u8]) -> Vec<u8> {
     table[..4].copy_from_slice(signature);
     table[4..8].copy_from_slice(&length.to_le_bytes());
     table.extend_from_slice(aml);
+    let sum = table.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+    table[9] = 0u8.wrapping_sub(sum);
     table
 }
 
@@ -758,4 +760,84 @@ fn nested_device_with_ancestor_name_keeps_both_prt_tables() {
     assert_eq!(inner.entries().len(), 1);
     assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
     assert_eq!(table.resolve(0, 1, 2, 0, Pin::IntA), Ok(Route::Gsi(0x20)));
+}
+
+#[test]
+fn rejects_corrupted_table_checksum() {
+    let dsdt = table_with(b"DSDT", ROOT_BRIDGE_AML);
+    let mut corrupted = dsdt.clone();
+    // Flip the first entry's GSI byte (0x10 -> 0x11): AML stays syntactically
+    // valid, so only the ACPI SDT checksum catches the corruption.
+    let gsi_offset = 36
+        + ROOT_BRIDGE_AML
+            .windows(2)
+            .position(|pair| pair == [0x0A, 0x10])
+            .expect("GSI 0x10 byte literal present")
+        + 1;
+    corrupted[gsi_offset] = 0x11;
+
+    assert_eq!(
+        PrtTable::from_table(&corrupted),
+        Err(Error::InvalidTable("checksum mismatch"))
+    );
+    assert_eq!(
+        PrtTable::from_tables(&[&corrupted]),
+        Err(Error::InvalidTable("checksum mismatch"))
+    );
+
+    // Trailing bytes beyond the declared SDT length are outside the checksum.
+    let mut padded = dsdt;
+    padded.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let table = PrtTable::from_table(&padded).expect("valid checksum ignores trailing bytes");
+    assert_eq!(table.resolve(0, 0, 1, 0, Pin::IntA), Ok(Route::Gsi(0x10)));
+}
+
+#[test]
+fn rejects_empty_prt_subpackages() {
+    for empty_row in [package(0, &[]), package(4, &[])] {
+        let mut body = name(relative_name("_HID"), int(0x080A_D041));
+        body.extend(name(relative_name("_PRT"), package(1, &[empty_row])));
+        let aml = scope(absolute_name("_SB"), device(relative_name("PCI0"), body));
+        assert!(
+            matches!(PrtTable::from_aml(&aml), Err(Error::MalformedPrt(_))),
+            "explicit empty _PRT subpackage must be rejected"
+        );
+    }
+
+    // Mixing a valid row with an explicit empty subpackage must also fail.
+    let mut body = name(relative_name("_HID"), int(0x080A_D041));
+    body.extend(name(
+        relative_name("_PRT"),
+        package(2, &[gsi_entry(1, 0, 0, 0x10), package(4, &[])]),
+    ));
+    let aml = scope(absolute_name("_SB"), device(relative_name("PCI0"), body));
+    assert!(matches!(
+        PrtTable::from_aml(&aml),
+        Err(Error::MalformedPrt(_))
+    ));
+}
+
+#[test]
+fn skips_method_prt_bridge_even_with_method_bbn_or_seg() {
+    for dynamic_attr in ["_BBN", "_SEG"] {
+        let mut method_body = name(relative_name("_HID"), int(0x080A_D041));
+        method_body.extend(method(relative_name(dynamic_attr), Vec::new()));
+        method_body.extend(method(relative_name("_PRT"), Vec::new()));
+
+        let mut static_body = name(relative_name("_HID"), int(0x080A_D041));
+        static_body.extend(name(relative_name("_BBN"), int(1)));
+        static_body.extend(name(
+            relative_name("_PRT"),
+            package(1, &[gsi_entry(2, 0, 0, 0x20)]),
+        ));
+
+        let mut sb_body = device(relative_name("PCI0"), method_body);
+        sb_body.extend(device(relative_name("PCI1"), static_body));
+        let aml = scope(absolute_name("_SB"), sb_body);
+
+        let table = PrtTable::from_aml(&aml).expect("Method(_PRT) bridge should be skipped");
+        assert_eq!(table.root_bridges().len(), 1);
+        assert_eq!(table.root_bridges()[0].path, "\\_SB.PCI1");
+        assert_eq!(table.resolve(0, 1, 2, 0, Pin::IntA), Ok(Route::Gsi(0x20)));
+    }
 }
