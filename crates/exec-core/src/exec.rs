@@ -1292,6 +1292,39 @@ impl Executor {
         self.sleepers.first().map(|&(deadline, _)| deadline)
     }
 
+    /// Iterates over every currently sleeping task and its absolute deadline
+    /// in earliest-deadline order.
+    ///
+    /// Deadline bindings use this read-only view to synchronize per-task
+    /// sleeping deadlines with a single one-shot timer service.
+    pub fn sleeping_deadlines(&self) -> impl Iterator<Item = (TaskId, u64)> + '_ {
+        self.sleepers.iter().map(|&(deadline, id)| (id, deadline))
+    }
+
+    #[cfg(feature = "deadline")]
+    pub(crate) fn sleeping_count(&self) -> usize {
+        self.sleepers.len()
+    }
+
+    #[cfg(feature = "deadline")]
+    pub(crate) fn slot_deadline_status(
+        &self,
+        index: usize,
+    ) -> Option<(u32, bool, bool, Option<u64>)> {
+        let slot = self.slots.get(index)?;
+        let sleeping = if slot.state == TaskState::Sleeping {
+            slot.deadline
+        } else {
+            None
+        };
+        Some((
+            slot.generation,
+            slot.state == TaskState::Retired,
+            slot.state.is_terminal(),
+            sleeping,
+        ))
+    }
+
     /// Returns whether the worker has work it must not sleep past.
     ///
     /// True when a task is ready, a notification is pending or a producer is in
@@ -3183,5 +3216,38 @@ mod tests {
         assert_eq!(exec.poll().ran, 1);
         assert_eq!(exec.poll().ran, 1);
         assert_eq!(exec.poll().ran, 0);
+    }
+
+    #[test]
+    fn sleeping_deadlines_lists_live_sleepers_in_earliest_order() {
+        let mut exec = executor(4, 8);
+        let late = exec
+            .spawn(|_| Step::WaitDeadline { deadline: 500 })
+            .unwrap();
+        let early = exec
+            .spawn(|_| Step::WaitDeadline { deadline: 200 })
+            .unwrap();
+        let tied = exec
+            .spawn(|_| Step::WaitDeadline { deadline: 200 })
+            .unwrap();
+        let waiter = exec.spawn(|_| Step::Wait).unwrap();
+        exec.poll();
+
+        let listed: Vec<(TaskId, u64)> = exec.sleeping_deadlines().collect();
+        assert_eq!(listed, alloc::vec![(early, 200), (tied, 200), (late, 500)]);
+
+        exec.cancel(early).unwrap();
+        let after_cancel: Vec<(TaskId, u64)> = exec.sleeping_deadlines().collect();
+        assert_eq!(after_cancel, alloc::vec![(tied, 200), (late, 500)]);
+        assert_eq!(exec.state(waiter), Some(TaskState::Waiting));
+    }
+
+    #[cfg(feature = "deadline")]
+    impl Executor {
+        pub(crate) fn set_free_slot_generation_for_test(&mut self, index: usize, generation: u32) {
+            let slot = &mut self.slots[index];
+            assert_eq!(slot.state, TaskState::Free);
+            slot.generation = generation;
+        }
     }
 }

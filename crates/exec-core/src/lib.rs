@@ -34,9 +34,18 @@
 //!   `Executor::release_waker`. `Waker` dispatches through a `WakerVTable`
 //!   whose hooks reject stale generations and coalesce duplicate wake or cancel
 //!   requests.
-//! - The executor exposes `Executor::next_deadline` and `Executor::schedulable`:
-//!   blocking workers use `with_notifier` and `prepare_sleep` with an armed,
-//!   latched scheduler wait. `new` is polling-only; kernel bindings are future work.
+//! - The executor exposes `Executor::next_deadline`,
+//!   `Executor::sleeping_deadlines` and `Executor::schedulable`: blocking
+//!   workers use `with_notifier` and `prepare_sleep` with an armed, latched
+//!   scheduler wait. `new` is polling-only.
+//! - With the opt-in `deadline` feature enabled (default-off so the core stays
+//!   zero-dependency), the `deadline` module provides `DeadlineService`, which
+//!   binds per-task executor deadlines to one absolute one-shot timer by
+//!   reusing `ferric-sched-core`'s portable `ClockSource`/`ClockEvent` core:
+//!   earliest-deadline single arming, earlier-deadline re-arming, disarm when
+//!   empty, exactly-once expiry delivery, cancellation, stale-generation
+//!   fencing, and no periodic re-arm. Kernel worker contexts and hardware
+//!   timer wiring remain open on [#181].
 //!
 //! # Examples
 //!
@@ -75,6 +84,8 @@ extern crate alloc;
 mod clock;
 mod task;
 
+#[cfg(feature = "deadline")]
+pub mod deadline;
 #[cfg(feature = "alloc")]
 pub mod exec;
 #[cfg(all(test, feature = "alloc"))]
@@ -85,6 +96,8 @@ pub mod worker_placement;
 pub use clock::{Clock, FakeClock};
 pub use task::{Step, TaskCtx, TaskId};
 
+#[cfg(feature = "deadline")]
+pub use deadline::{DeadlineError, DeadlineService, DeadlineStats, ExecutorClock, ExpiryOutcome};
 #[cfg(feature = "alloc")]
 pub use exec::{
     AdmissionError, CancelError, Config, ConfigError, Executor, JoinOutcome, Notify, PollOutcome,

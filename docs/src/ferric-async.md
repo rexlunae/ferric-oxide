@@ -5,12 +5,14 @@ appropriately scheduled kernel workers, on top of the tickless scheduler
 and its shared deadline service ([#186], [#187]), with a separate admitted
 real-time class ([#189], [#190]). This page records the architecture
 decisions, the reuse audit, the task state machine and the invariants that
-host tests must hold. The host-testable executor core exists in
-`crates/exec-core`, the single executor crate decided below (started in [#180]
-and extended in [#501] with typed task state transitions, cancellation
-requests, a stale-safe waker vtable and deferred cleanup), but it has no
-kernel binding yet: no async executor is running in the kernel, and no async
-performance claim is made. The
+host tests must hold. The host-testable executor core exists in `crates/exec-core`, the single
+executor crate decided below (started in [#180], extended in [#501] with typed
+task state transitions, cancellation requests, a stale-safe waker vtable and
+deferred cleanup, and given an opt-in one-shot `deadline::DeadlineService`
+binding reusing `ferric-sched-core`'s portable clock/event core from [#485] as
+the first host-testable slice of [#181]), but it has no kernel binding yet: no
+async executor is running in the kernel, and no async performance claim is
+made. The
 scheduler-side contract this runtime binds to — clocksource/clockevent/deadline-
 service/policy split, partitioned EDF/CBS reservations and topology/NUMA
 placement — is in [Tickless scheduler, real-time reservations and topology:
@@ -169,8 +171,12 @@ bitmap hints, in-flight producers and due deadlines. False means disarm and
 poll again. True permits blocking on the already-armed registration. A producer
 publishing after that final check consumes the latch and signals `Notify`,
 which must remain visible even if the worker has not actually blocked yet.
-`Executor::new` has no notifier and supports polling only. The kernel binding
-and timer registration remain #181/#187 work; this PR does not install them.
+`Executor::new` has no notifier and supports polling only. The first
+host-testable slice of [#181] adds `Executor::sleeping_deadlines` and the
+opt-in `deadline::DeadlineService` binding in `crates/exec-core` (reusing
+`ferric-sched-core`'s `ClockSource`/`ClockEvent` core from [#485]); kernel
+worker contexts, hardware timer wiring and scheduler-side arbitration remain
+open on [#181]/[#187].
 
 ## Worker model
 
@@ -273,6 +279,39 @@ nonblocking future waiters, ring completion messages and async teardown remain
 - Executor tasks consume readiness and deadlines from the shared deadline
   service ([#187]) via the binding in [#181]. An executor never starts work
   on its own and never adds a periodic timer.
+- **Host-testable one-shot deadline binding (`crates/exec-core/src/deadline.rs`,
+  opt-in `deadline` feature).** The first host-testable slice of [#181] binds
+  per-task executor deadlines directly to `ferric-sched-core`'s portable
+  `ClockSource`, `ClockEvent`, `TimerAction` and `program_next_deadline` core
+  ([#485]) without inventing a second timer abstraction (the `deadline` feature
+  is default-off so standalone `ferric-exec-core` keeps zero dependencies):
+  - **One-shot only.** `DeadlineService` arms at most one absolute one-shot
+    deadline on its `ClockEvent` and never programs a periodic timer. When no
+    pending deadlines remain, it disarms the event and leaves it disarmed
+    across quiescent intervals.
+  - **Earliest-deadline arming.** `register`, `cancel`, `retire_task` and
+    `sync_executor` compute the earliest pending absolute deadline, skip
+    redundant writes when the armed value is unchanged, and re-arm immediately
+    when an earlier deadline arrives or the earliest pending deadline is
+    removed. Deadlines beyond `now + i64::MAX` keep their exact stored expiry
+    and arm bounded `i64::MAX`-ns checkpoints without waking early; already-due
+    deadlines (`deadline <= now`) project to `now` so they report
+    `TimerAction::FireNow`. Backends whose `arm_absolute` fires immediately
+    (`ClockEvent::arm_fired()`) also report `TimerAction::FireNow` while
+    keeping due tasks pending for delivery.
+  - **Expiry delivery.** `on_expiry` and `on_expiry_into` drain every task due
+    at `clock.now()` (`deadline <= now`) exactly once in deterministic
+    `(deadline, TaskId)` order (including tasks sharing the same deadline),
+    remove them from the pending set, and re-arm for the next earliest pending
+    deadline or disarm when empty. `expire_and_wake` drains due tasks and wakes
+    still-live tasks in worker context through `Executor::waker`, integrating
+    with `Executor::prepare_sleep` and `Notify`.
+  - **Cancellation, stale generations and bounded state.** Removing or retiring
+    a task immediately re-arms or disarms so no timer stays armed for a removed
+    task. Monotonic per-slot generation fences reject stale generations and
+    exhausted `u32::MAX` retired slots with typed `DeadlineError` values
+    without touching the timer. Zero or saturated capacities return typed
+    errors (`ZeroCapacity`, `Full`) atomically without panicking.
 - Best-effort futures work without any real-time metadata. Extensible
   per-task scheduling metadata (if needed) is defined once with typed
   authority and ownership; a caller-supplied deadline is *not* authorization
@@ -338,6 +377,16 @@ validated to return to baseline after acknowledged teardown ([#183],
     multi-word hint-bitmap boundaries) return typed `ConfigError` /
     `AdmissionError::PoolFull` errors without panicking or blocking, and
     recover cleanly as slots are reaped.
+  - **One-shot deadline binding (`deadline` feature, `crates/exec-core/src/deadline.rs`)**:
+    host tests with fake `ClockSource`/`ClockEvent` doubles cover single arming
+    for the earliest deadline, re-arming on an earlier deadline, disarming when
+    empty, exactly-once expiry delivery with re-arm for the next earliest, no
+    periodic re-arm across quiescent intervals, cancellation before expiry,
+    stale-generation and retired-slot rejection without arming, two tasks
+    sharing a deadline, bounded capacity refusal, in-place deadline updates,
+    already-due and far-future (`u64::MAX`) checkpointing, immediate-fire
+    (`arm_fired`) backends, spurious early hardware fires, and end-to-end
+    `Executor` sync/sleep/expiry/wake cycles.
 - **Remaining on-target / kernel validation**: interrupt and timer storms,
   cross-CPU wake bursts, kernel-worker preemption, scheme/ring cancellation and
   exactly-once CQEs, delayed DMA/grant revocation, multi-vCPU boot matrices
@@ -369,5 +418,6 @@ automatic page migration, cluster-wide placement, per-executor heartbeats.
 [#191]: https://github.com/rexlunae/ferric-oxide/issues/191
 [#192]: https://github.com/rexlunae/ferric-oxide/issues/192
 [#475]: https://github.com/rexlunae/ferric-oxide/pull/475
+[#485]: https://github.com/rexlunae/ferric-oxide/pull/485
 [#488]: https://github.com/rexlunae/ferric-oxide/pull/488
 [#501]: https://github.com/rexlunae/ferric-oxide/pull/501

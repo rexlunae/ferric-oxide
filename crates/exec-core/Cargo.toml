@@ -14,6 +14,10 @@ default = ["alloc"]
 # need neither allocations nor locks. Turning this off leaves the clock, task ids
 # and task-step types; constructing an executor requires alloc.
 alloc = []
+# One-shot deadline service binding (`deadline::DeadlineService`) reusing
+# `ferric-sched-core`'s portable `ClockSource`/`ClockEvent` deadline core.
+# Default-off so the standalone executor core retains zero dependencies.
+deadline = ["alloc", "dep:ferric-sched-core"]
 # Capacity- and NUMA-aware worker-pool placement (`worker_placement`), reusing
 # `ferric-sched-core`'s validated topology and per-task placement model.
 # Default-off so the standalone executor core retains zero dependencies.
