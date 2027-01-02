@@ -1126,11 +1126,15 @@ impl PinnedWorker {
         stats.wakers_released += 1;
     }
 
-    fn release_slot_waker(&mut self, slot: usize) -> bool {
+    fn release_slot_waker(&mut self, task: TaskId) -> bool {
         let Some(exec) = self.executor.as_mut() else {
             return false;
         };
-        let Some(waker) = self.wakers.get_mut(slot).and_then(Option::take) else {
+        let Some(waker) = self
+            .wakers
+            .get_mut(task.index())
+            .and_then(|slot| slot.take_if(|waker| waker.id() == task || waker.is_stale()))
+        else {
             return false;
         };
         Self::release_waker_in_worker(exec, &self.lifecycle, &mut self.stats, waker);
@@ -1190,10 +1194,14 @@ impl PinnedWorker {
         }
         self.latch.disarm();
         self.pending_ipi = false;
-        // All wakers are now released; dropping the executor drops its channel
-        // and `WorkerNotify` inside this worker-context guard.
-        drop(self.executor.take());
+        // Mark the worker torn down before dropping the executor so a
+        // panicking task destructor cannot leave `executor == None` with a
+        // live `WorkerState`. All wakers are now released; dropping the
+        // executor drops its channel and `WorkerNotify` inside this
+        // worker-context guard.
+        let executor = self.executor.take();
         self.state = WorkerState::TornDown;
+        drop(executor);
         TeardownOutcome {
             worker: self.id,
             released_returned_wakers,
@@ -1380,7 +1388,7 @@ impl WorkerPool {
         exec.cancel(id.task).map_err(WorkerError::Cancel)?;
         let settled = exec.state(id.task).is_none_or(TaskState::is_terminal);
         if settled {
-            slot_worker.release_slot_waker(id.task.index());
+            slot_worker.release_slot_waker(id.task);
         }
         Ok(())
     }
@@ -1408,7 +1416,7 @@ impl WorkerPool {
             .ok_or(WorkerError::WorkerTornDown { worker })?;
         let outcome = exec.join(id.task);
         if outcome.is_some() {
-            slot_worker.release_slot_waker(id.task.index());
+            slot_worker.release_slot_waker(id.task);
         }
         Ok(outcome)
     }
@@ -1437,7 +1445,7 @@ impl WorkerPool {
             .ok_or(WorkerError::WorkerTornDown { worker })?;
         exec.drop_interest(id.task);
         if exec.state(id.task).is_none() {
-            slot_worker.release_slot_waker(id.task.index());
+            slot_worker.release_slot_waker(id.task);
         }
         Ok(())
     }
@@ -1694,10 +1702,18 @@ impl WorkerPool {
         }
         let _ = slot_worker.latch.signal_if_armed();
         slot_worker.stats.timer_wakes += 1;
-        if matches!(slot_worker.state, WorkerState::Sleeping { .. }) {
-            slot_worker.latch.disarm();
-            slot_worker.pending_ipi = false;
-            slot_worker.state = WorkerState::Runnable;
+        match &mut slot_worker.state {
+            WorkerState::Sleeping { .. } => {
+                slot_worker.latch.disarm();
+                slot_worker.pending_ipi = false;
+                slot_worker.state = WorkerState::Runnable;
+            }
+            WorkerState::ArmedToSleep { next_deadline } => {
+                // Consume the one-shot deadline while keeping the wake latch
+                // signalled so `enter_sleep` aborts cleanly without double-firing.
+                *next_deadline = None;
+            }
+            _ => {}
         }
         Ok(true)
     }
@@ -3453,5 +3469,262 @@ mod alloc_tests {
             .to_string()
             .contains("2 outstanding")
         );
+    }
+
+    #[test]
+    fn stale_drop_interest_after_slot_reuse_preserves_new_task_waker() {
+        let cfg = WorkerConfig::new(2, 2).expect("2x2");
+        let mut sim = WorkerSim::new(cfg, exec_cfg(1, 4));
+        let w0 = WorkerId::new(0);
+
+        // Spawn, complete, and reap `first` so slot 0 returns to the free list.
+        let first = sim
+            .pool_mut()
+            .spawn_on(w0, |_| Step::Done { result: 1 })
+            .expect("spawn first");
+        sim.pool_mut().poll_worker(w0).expect("poll first");
+        assert_eq!(
+            sim.pool_mut().join_on(w0, first).expect("join first"),
+            Some(JoinOutcome::Done(1))
+        );
+
+        // Reuse slot 0 with a new live task at a higher generation.
+        let runs = Rc::new(Cell::new(0u64));
+        let second = sim
+            .pool_mut()
+            .spawn_on(w0, {
+                let runs = Rc::clone(&runs);
+                move |_| {
+                    runs.set(runs.get() + 1);
+                    Step::Wait
+                }
+            })
+            .expect("spawn second");
+        assert_eq!(second.task().index(), first.task().index());
+        assert_ne!(second.task().generation(), first.task().generation());
+
+        sim.pool_mut().poll_worker(w0).expect("poll second to wait");
+        assert_eq!(runs.get(), 1);
+        assert_eq!(sim.pool().task_state(second), Some(TaskState::Waiting));
+
+        // A stale drop_interest_on for `first` must NOT evict `second`'s waker.
+        sim.pool_mut()
+            .drop_interest_on(w0, first)
+            .expect("stale drop_interest_on is a no-op");
+
+        // Local wake must still reach `second`.
+        assert_eq!(
+            sim.pool_mut().wake_local(CpuId::new(0), second),
+            Ok(WakeOutcome::Accepted {
+                route: WakeRoute::Local,
+                signalled_worker: false,
+            })
+        );
+        let polled = sim.pool_mut().poll_worker(w0).expect("poll after local");
+        assert_eq!(polled.poll.ran, 1);
+        assert_eq!(runs.get(), 2);
+
+        // Remote wake + drain_remote must still reach `second` (not treat as Stale).
+        assert_eq!(
+            sim.pool_mut().wake_remote(CpuId::new(1), second),
+            Ok(WakeOutcome::Accepted {
+                route: WakeRoute::Remote { ipi_sent: false },
+                signalled_worker: false,
+            })
+        );
+        let polled = sim.pool_mut().poll_worker(w0).expect("poll after remote");
+        assert_eq!(polled.remote.drained, 1);
+        assert_eq!(polled.remote.stale, 0);
+        assert_eq!(polled.remote.tasks_to_poll, alloc::vec![second.task()]);
+        assert_eq!(polled.poll.ran, 1);
+        assert_eq!(runs.get(), 3);
+
+        // Local cancel must still reach `second`.
+        assert_eq!(
+            sim.pool_mut().cancel_local(CpuId::new(0), second),
+            Ok(WakeOutcome::Accepted {
+                route: WakeRoute::Local,
+                signalled_worker: false,
+            })
+        );
+        let polled = sim.pool_mut().poll_worker(w0).expect("poll after cancel");
+        assert_eq!(polled.poll.cancelled, 1);
+        assert_eq!(
+            sim.pool_mut().join_on(w0, second).expect("join second"),
+            Some(JoinOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn armed_to_sleep_timer_expiry_is_one_shot() {
+        let cfg = WorkerConfig::new(1, 1).expect("1x1");
+        let mut sim = WorkerSim::new(cfg, exec_cfg(4, 4));
+        let w0 = WorkerId::new(0);
+        let step = Rc::new(Cell::new(0u64));
+        let t0 = sim
+            .pool_mut()
+            .spawn_on(w0, {
+                let step = Rc::clone(&step);
+                move |_| {
+                    let n = step.get() + 1;
+                    step.set(n);
+                    match n {
+                        1 => Step::WaitDeadline { deadline: 100 },
+                        2 => Step::WaitDeadline { deadline: 200 },
+                        3 => Step::WaitDeadline { deadline: 300 },
+                        _ => Step::Done { result: 42 },
+                    }
+                }
+            })
+            .expect("spawn");
+
+        // Case 1: ArmedToSleep expires via advance_time; repeated notify_timer_expiry,
+        // fire_due_timers, and run_worker_cycle must NOT double-fire or double-count.
+        sim.pool_mut().poll_worker(w0).expect("poll 1");
+        assert_eq!(
+            sim.pool_mut().prepare_sleep(w0).expect("prepare 1"),
+            SleepDecision::Sleep {
+                next_deadline: Some(100)
+            }
+        );
+        assert_eq!(sim.advance_time(100), 1);
+        assert_eq!(
+            sim.pool().worker_state(w0),
+            Some(WorkerState::ArmedToSleep {
+                next_deadline: None
+            })
+        );
+        assert_eq!(
+            sim.cpu_state(CpuId::new(0))
+                .expect("cpu 0")
+                .armed_timer_deadline,
+            None
+        );
+        assert_eq!(sim.pool_mut().notify_timer_expiry(w0), Ok(false));
+        assert_eq!(sim.fire_due_timers(), 0);
+        assert_eq!(sim.pool().worker_stats(w0).unwrap().timer_wakes, 1);
+        assert_eq!(sim.cpu_state(CpuId::new(0)).expect("cpu 0").timer_irqs, 1);
+
+        // run_worker_cycle calls notify_timer_expiry then enter_sleep (must abort sleep
+        // because the latch stayed signalled) and polls step 2 without double-counting.
+        let cycle = sim.run_worker_cycle(w0).expect("cycle after armed expiry");
+        assert!(matches!(
+            cycle,
+            WorkerCycleOutcome::Slept {
+                next_deadline: Some(200),
+                ..
+            }
+        ));
+        assert_eq!(sim.pool().worker_stats(w0).unwrap().timer_wakes, 1);
+        assert_eq!(sim.cpu_state(CpuId::new(0)).expect("cpu 0").timer_irqs, 1);
+        assert_eq!(step.get(), 2);
+
+        // Wake from Sleeping at t=200 and arm sleep again for deadline t=300.
+        assert_eq!(sim.advance_time(100), 1);
+        assert_eq!(sim.pool().worker_stats(w0).unwrap().timer_wakes, 2);
+        assert_eq!(sim.cpu_state(CpuId::new(0)).expect("cpu 0").timer_irqs, 2);
+        sim.pool_mut().poll_worker(w0).expect("poll 3");
+        assert_eq!(
+            sim.pool_mut().prepare_sleep(w0).expect("prepare 3"),
+            SleepDecision::Sleep {
+                next_deadline: Some(300)
+            }
+        );
+
+        // Case 2: run_until_quiescent calls fire_due_timers then run_worker_cycle while
+        // ArmedToSleep is already due; the one-shot timer must fire exactly once.
+        sim.clock().advance(100);
+        sim.run_until_quiescent(8);
+        assert_eq!(sim.pool().worker_stats(w0).unwrap().timer_wakes, 3);
+        assert_eq!(sim.cpu_state(CpuId::new(0)).expect("cpu 0").timer_irqs, 3);
+        assert_eq!(
+            sim.pool_mut().join_on(w0, t0).expect("join"),
+            Some(JoinOutcome::Done(42))
+        );
+    }
+
+    #[test]
+    fn panicking_task_destructor_during_teardown_marks_worker_torn_down() {
+        struct PanicOnDrop(u64);
+
+        impl PanicOnDrop {
+            fn tag(&self) -> u64 {
+                self.0
+            }
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("simulated task destructor panic ({})", self.0);
+            }
+        }
+
+        for sleep_first in [false, true] {
+            let cfg = WorkerConfig::new(2, 2).expect("2x2");
+            let mut sim = WorkerSim::new(cfg, exec_cfg(4, 4));
+            let w0 = WorkerId::new(0);
+            let w1 = WorkerId::new(1);
+            let tracker0 = sim.pool().lifecycle_tracker(w0).expect("tracker 0");
+            let guard = PanicOnDrop(1);
+            let task = sim
+                .pool_mut()
+                .spawn_on(w0, move |_| {
+                    if guard.tag() == 0 {
+                        Step::Done { result: 0 }
+                    } else {
+                        Step::Wait
+                    }
+                })
+                .expect("spawn");
+
+            if sleep_first {
+                assert!(matches!(
+                    sim.run_worker_cycle(w0).expect("sleep w0"),
+                    WorkerCycleOutcome::Slept { .. }
+                ));
+                assert_eq!(
+                    sim.pool().worker_state(w0),
+                    Some(WorkerState::Sleeping {
+                        next_deadline: None
+                    })
+                );
+            } else {
+                sim.pool_mut().poll_worker(w0).expect("poll w0");
+                assert_eq!(sim.pool().worker_state(w0), Some(WorkerState::Runnable));
+            }
+
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = sim.pool_mut().try_teardown_worker(w0);
+            }));
+            assert!(panic_res.is_err());
+
+            // Worker 0 must already be TornDown so duplicate teardown and wakes fail.
+            assert_eq!(sim.pool().worker_state(w0), Some(WorkerState::TornDown));
+            assert_eq!(
+                sim.pool_mut().try_teardown_worker(w0),
+                Err(TeardownError::AlreadyTornDown { worker: w0 })
+            );
+            assert_eq!(
+                sim.pool_mut().wake_remote(CpuId::new(1), task),
+                Err(WakeError::WorkerTornDown { worker: w0 })
+            );
+            assert_eq!(sim.pool().remote_queue_len(w0), Some(0));
+            assert_eq!(
+                sim.pool_mut().wake_local(CpuId::new(0), task),
+                Err(WakeError::WorkerTornDown { worker: w0 })
+            );
+
+            // Wakers and notifier still dropped in worker context in the right order.
+            assert_eq!(tracker0.notifier_drops(), 1);
+            assert!(tracker0.all_waker_releases_in_worker());
+            assert!(tracker0.notifier_dropped_in_worker());
+            assert!(tracker0.last_waker_release_seq() < tracker0.notifier_drop_seq());
+
+            // Sibling worker remains healthy and try_teardown_all tears down only w1.
+            assert_eq!(sim.pool().worker_state(w1), Some(WorkerState::Runnable));
+            let outcomes = sim.pool_mut().try_teardown_all().expect("teardown w1");
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].worker, w1);
+        }
     }
 }
