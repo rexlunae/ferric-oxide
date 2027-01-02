@@ -258,6 +258,16 @@ impl SlotFence {
         }
     }
 
+    const fn from_slot_status(generation: u32, retired: bool, terminal: bool) -> Self {
+        if retired {
+            Self::Retired
+        } else if terminal {
+            Self::after(generation)
+        } else {
+            Self::MinGeneration(generation)
+        }
+    }
+
     const fn check(self, task: TaskId) -> Result<(), DeadlineError> {
         match self {
             Self::Retired => Err(DeadlineError::SlotRetired { task }),
@@ -558,29 +568,30 @@ impl DeadlineService {
                     if generation == entry.task.generation() && deadline == entry.deadline
             );
             if !unchanged {
-                stale_entries.push((slot, entry, status));
+                let same_live_updated = matches!(
+                    status,
+                    Some((generation, false, false, Some(_)))
+                        if generation == entry.task.generation()
+                );
+                stale_entries.push((slot, entry, same_live_updated));
             }
         }
 
-        for (slot, entry, status) in stale_entries {
+        for (slot, entry, same_live_updated) in stale_entries {
             self.active.remove(&slot);
             self.queue.remove(&(entry.deadline, entry.task));
-            let same_live_updated = matches!(
-                status,
-                Some((generation, false, false, Some(_))) if generation == entry.task.generation()
-            );
             if !same_live_updated {
                 self.stats.cancelled += 1;
             }
-            if let Some((generation, retired, terminal, _)) = status {
-                let next_fence = if retired {
-                    SlotFence::Retired
-                } else if terminal {
-                    SlotFence::after(generation)
-                } else {
-                    SlotFence::MinGeneration(generation)
-                };
-                self.raise_fence(slot, next_fence);
+        }
+
+        // Refresh fences for all tracked slots, not only those still in
+        // `self.active`: slots previously removed by expiry or cancellation may
+        // have since settled, reaped or retired in `executor`.
+        for (&slot, fence) in &mut self.fences {
+            if let Some((generation, retired, terminal, _)) = executor.slot_deadline_status(slot) {
+                *fence =
+                    fence.advance_to(SlotFence::from_slot_status(generation, retired, terminal));
             }
         }
 
@@ -1393,12 +1404,29 @@ mod tests {
         assert_eq!(exec.join(b), Some(JoinOutcome::Done(2)));
         assert_eq!(exec.join(c), Some(JoinOutcome::Done(3)));
 
-        // Syncing after b and c complete keeps 500 armed with zero extra writes.
+        // Syncing after b and c complete keeps 500 armed with zero extra writes
+        // and fences both expired-then-reaped ids against stale re-arming.
         let arms_before_sync = event.arm_count();
         assert_eq!(
             svc.sync_executor(&exec, &*clock, &mut event),
             Ok(TimerAction::Arm { deadline: 500 })
         );
+        assert_eq!(event.arm_count(), arms_before_sync);
+        assert_eq!(
+            svc.register(&*clock, &mut event, b, 250),
+            Err(DeadlineError::StaleGeneration {
+                task: b,
+                min_generation: b.generation() + 1,
+            })
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, c, 250),
+            Err(DeadlineError::StaleGeneration {
+                task: c,
+                min_generation: c.generation() + 1,
+            })
+        );
+        assert_eq!(event.armed_deadline(), Some(500));
         assert_eq!(event.arm_count(), arms_before_sync);
 
         // Respawn in a freed slot (newer generation) and verify ExecutorClock adapter.
@@ -1427,12 +1455,22 @@ mod tests {
         exec.poll();
         assert_eq!(exec.join(a), Some(JoinOutcome::Done(1)));
 
-        // Quiescent sync leaves timer disarmed with zero periodic re-arms.
+        // Quiescent sync leaves timer disarmed with zero periodic re-arms and
+        // fences expired-then-reaped `a` against stale re-arming.
         let final_arms = event.arm_count();
         clock.advance(1_000_000);
         assert_eq!(
             svc.sync_executor(&exec, &*clock, &mut event),
             Ok(TimerAction::Disarm)
+        );
+        assert_eq!(event.armed_deadline(), None);
+        assert_eq!(event.arm_count(), final_arms);
+        assert_eq!(
+            svc.register(&*clock, &mut event, a, 2_000_000),
+            Err(DeadlineError::StaleGeneration {
+                task: a,
+                min_generation: a.generation() + 1,
+            })
         );
         assert_eq!(event.armed_deadline(), None);
         assert_eq!(event.arm_count(), final_arms);
@@ -1562,5 +1600,219 @@ mod tests {
             DeadlineError::SlotRetired { task: t1 }.to_string(),
             "slot for task 0@1 is retired after exhausting generations"
         );
+    }
+
+    #[test]
+    fn sync_executor_fences_expired_slots_after_settle_and_reap() {
+        let clock = Arc::new(ExecFakeClock::new());
+        let mut exec = Executor::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Config::new(4, 16).expect("valid config"),
+        );
+        let mut event = FakeClockEvent::new();
+        let mut svc = DeadlineService::new(exec.config().capacity()).expect("valid capacity");
+
+        let make_sleeper = |deadline: u64, value: u64| {
+            let mut slept = false;
+            move |_: &mut crate::TaskCtx<'_>| {
+                if !slept {
+                    slept = true;
+                    Step::WaitDeadline { deadline }
+                } else {
+                    Step::Done { result: value }
+                }
+            }
+        };
+
+        let settled = exec.spawn(make_sleeper(100, 1)).expect("spawn settled");
+        let reaped = exec.spawn(make_sleeper(200, 2)).expect("spawn reaped");
+        let detached = exec.spawn(make_sleeper(300, 3)).expect("spawn detached");
+        exec.drop_interest(detached);
+        let mut live_slept = false;
+        let still_live = exec
+            .spawn(move |_| {
+                if !live_slept {
+                    live_slept = true;
+                    Step::WaitDeadline { deadline: 400 }
+                } else {
+                    Step::Wait
+                }
+            })
+            .expect("spawn still_live");
+
+        exec.poll();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 100 })
+        );
+
+        // 1. Expired -> polled -> Completed (settled, not yet joined) -> sync_executor.
+        clock.set(100);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[settled]);
+        assert_eq!(event.armed_deadline(), Some(200));
+        assert_eq!(exec.poll().ran, 1);
+
+        let arms = event.arm_count();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 200 })
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, settled, 150),
+            Err(DeadlineError::StaleGeneration {
+                task: settled,
+                min_generation: settled.generation() + 1,
+            })
+        );
+        assert_eq!(event.armed_deadline(), Some(200));
+        assert_eq!(event.arm_count(), arms);
+        assert_eq!(exec.join(settled), Some(JoinOutcome::Done(1)));
+
+        // 2. Expired -> polled -> Completed -> joined (reaped to Free) -> sync_executor.
+        clock.set(200);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[reaped]);
+        assert_eq!(event.armed_deadline(), Some(300));
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(exec.join(reaped), Some(JoinOutcome::Done(2)));
+
+        let arms = event.arm_count();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 300 })
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, reaped, 250),
+            Err(DeadlineError::StaleGeneration {
+                task: reaped,
+                min_generation: reaped.generation() + 1,
+            })
+        );
+        assert_eq!(event.armed_deadline(), Some(300));
+        assert_eq!(event.arm_count(), arms);
+
+        // 3. Expired -> polled -> detached auto-reap -> sync_executor.
+        clock.set(300);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[detached]);
+        assert_eq!(event.armed_deadline(), Some(400));
+        assert_eq!(exec.poll().ran, 1);
+
+        let arms = event.arm_count();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 400 })
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, detached, 350),
+            Err(DeadlineError::StaleGeneration {
+                task: detached,
+                min_generation: detached.generation() + 1,
+            })
+        );
+        assert_eq!(event.armed_deadline(), Some(400));
+        assert_eq!(event.arm_count(), arms);
+
+        // 4. Expired -> polled -> still live (Waiting) -> sync_executor must NOT
+        // falsely fence the live generation; it can still register again.
+        clock.set(400);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[still_live]);
+        assert_eq!(event.armed_deadline(), None);
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Disarm)
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, still_live, 500),
+            Ok(TimerAction::Arm { deadline: 500 })
+        );
+        assert_eq!(event.armed_deadline(), Some(500));
+    }
+
+    #[test]
+    fn sync_executor_retires_fence_for_expired_max_generation_slot() {
+        let clock = Arc::new(ExecFakeClock::new());
+        let mut exec = Executor::new(
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Config::new(2, 8).expect("valid config"),
+        );
+        exec.set_free_slot_generation_for_test(0, u32::MAX);
+        exec.set_free_slot_generation_for_test(1, u32::MAX);
+
+        let mut event = FakeClockEvent::new();
+        let mut svc = DeadlineService::new(exec.config().capacity()).expect("valid capacity");
+
+        let make_sleeper = |deadline: u64, value: u64| {
+            let mut slept = false;
+            move |_: &mut crate::TaskCtx<'_>| {
+                if !slept {
+                    slept = true;
+                    Step::WaitDeadline { deadline }
+                } else {
+                    Step::Done { result: value }
+                }
+            }
+        };
+
+        let retired_after_join = exec
+            .spawn(make_sleeper(200, 1))
+            .expect("spawn max-gen slot 0");
+        let terminal_before_join = exec
+            .spawn(make_sleeper(400, 2))
+            .expect("spawn max-gen slot 1");
+        assert_eq!(retired_after_join.generation(), u32::MAX);
+        assert_eq!(terminal_before_join.generation(), u32::MAX);
+
+        exec.poll();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 200 })
+        );
+
+        // Slot 0: expire -> poll -> complete -> join (TaskState::Retired) -> sync_executor.
+        clock.set(200);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[retired_after_join]);
+        assert_eq!(event.armed_deadline(), Some(400));
+        assert_eq!(exec.poll().ran, 1);
+        assert_eq!(exec.join(retired_after_join), Some(JoinOutcome::Done(1)));
+
+        let arms = event.arm_count();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Arm { deadline: 400 })
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, retired_after_join, 250),
+            Err(DeadlineError::SlotRetired {
+                task: retired_after_join,
+            })
+        );
+        assert_eq!(event.armed_deadline(), Some(400));
+        assert_eq!(event.arm_count(), arms);
+
+        // Slot 1: expire -> poll -> complete (terminal at u32::MAX, before join) -> sync_executor.
+        clock.set(400);
+        let out = svc.expire_and_wake(&exec, &*clock, &mut event);
+        assert_eq!(out.due_tasks(), &[terminal_before_join]);
+        assert_eq!(event.armed_deadline(), None);
+        assert_eq!(exec.poll().ran, 1);
+
+        let arms = event.arm_count();
+        assert_eq!(
+            svc.sync_executor(&exec, &*clock, &mut event),
+            Ok(TimerAction::Disarm)
+        );
+        assert_eq!(
+            svc.register(&*clock, &mut event, terminal_before_join, 500),
+            Err(DeadlineError::SlotRetired {
+                task: terminal_before_join,
+            })
+        );
+        assert_eq!(event.armed_deadline(), None);
+        assert_eq!(event.arm_count(), arms);
     }
 }

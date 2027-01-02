@@ -3241,4 +3241,13 @@ mod tests {
         assert_eq!(after_cancel, alloc::vec![(tied, 200), (late, 500)]);
         assert_eq!(exec.state(waiter), Some(TaskState::Waiting));
     }
+
+    #[cfg(feature = "deadline")]
+    impl Executor {
+        pub(crate) fn set_free_slot_generation_for_test(&mut self, index: usize, generation: u32) {
+            let slot = &mut self.slots[index];
+            assert_eq!(slot.state, TaskState::Free);
+            slot.generation = generation;
+        }
+    }
 }

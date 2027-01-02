@@ -1340,11 +1340,23 @@ transitions, generation identity and slot retirement, bounded FIFO admission,
 worker sleep/notify publication races, the stale/duplicate-safe waker vtable and
 its hooks, cancellation requests and deferred cleanup, detached cancellation,
 live-only deadlines, stale and invalid ids, and bounded notification storage.
-Paused producers are coordinated by channels, without depending on timing.
-`cargo miri test --locked -p ferric-exec-core --lib` runs the same state/race
-checks. Host CI includes it with strict Clippy/Rustdoc. The crate is not linked
-into the kernel yet; these tests do not exercise actual interrupts, scheduler
-wait registration or timer hardware.
+Paused producers are coordinated by channels, without depending on timing. With
+the opt-in `deadline` feature enabled,
+`cargo test --locked -p ferric-exec-core --all-features` adds the one-shot
+`DeadlineService` binding tests (earliest-deadline arming, earlier-deadline
+re-arming, disarm when empty, exactly-once expiry delivery, cancellation,
+monotonic generation and `u32::MAX` slot-retirement fencing across expiry and
+`sync_executor`, far-future checkpointing, and `Executor` synchronization), and
+`cargo test --locked -p ferric-exec-core --no-default-features` checks the
+allocation-free clock, task-id and step types.
+`cargo miri test --locked -p ferric-exec-core --all-features` and
+`cargo miri test --locked -p ferric-exec-core --no-default-features` run the
+full suite (including the `deadline` binding) and the allocation-free surface
+under Miri. Host CI includes default, `--all-features` and
+`--no-default-features` tests and strict Clippy/Rustdoc, plus Miri on
+`--all-features` and `--no-default-features`. The crate is not linked into the
+kernel yet; these tests do not exercise actual interrupts, scheduler wait
+registration or timer hardware.
 
 With the default-off `placement` feature enabled,
 `cargo test --locked -p ferric-exec-core --features placement` adds the

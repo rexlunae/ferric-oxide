@@ -125,13 +125,17 @@ jobs:
           cargo test --locked -p ferric-sched-core --features alloc
           cargo test --locked -p ferric-timed --features alloc
           cargo test --locked -p ferric-exec-core --features placement
+          cargo test --locked -p ferric-exec-core --all-features
+          cargo test --locked -p ferric-exec-core --no-default-features
           cargo test --locked --manifest-path recipes/tests/ferric-ring-test/files/Cargo.toml
           cargo test --locked --manifest-path recipes/tests/ferric-aslr-test/files/Cargo.toml
           cargo test --locked --manifest-path recipes/tests/ferric-blkgrant-test/files/Cargo.toml
       - name: Shared core memory safety
         run: |
           rustup component add miri
-          cargo miri test --locked -p ferric-heap -p ferric-exec-core -p ferric-devicetree
+          cargo miri test --locked -p ferric-heap -p ferric-devicetree
+          cargo miri test --locked -p ferric-exec-core --all-features
+          cargo miri test --locked -p ferric-exec-core --no-default-features
           cargo miri test --locked -p ferric-sched-core --features alloc
           cargo miri test --locked -p ferric-timed --features alloc
           cargo miri test --locked -p ferric-exec-core --features placement --lib
@@ -147,6 +151,12 @@ jobs:
         run: |
           cargo clippy --locked --no-deps --all-targets -p ferric-exec-core --features placement -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core --features placement
+      - name: Executor deadline feature checks
+        run: |
+          cargo clippy --locked --no-deps --all-targets -p ferric-exec-core --all-features -- -D warnings
+          cargo clippy --locked --no-deps --all-targets -p ferric-exec-core --no-default-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ferric-exec-core --no-default-features
       - name: Port-I/O authorization test checks
         run: |
           rustup target add x86_64-unknown-redox
