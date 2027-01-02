@@ -47,6 +47,14 @@
 //! owner-only replenishment. It is host-tested; kernel IPC, async-worker and
 //! lock-inheritance wiring remain follow-up work.
 //!
+//! Building on `reservation` and `propagation` behind the same `alloc`
+//! feature, the `inherit` module models priority and bandwidth inheritance for
+//! RT-accessed locks and scheme request queues via an explicit `OwnerId`-keyed
+//! serving-owner registry with bounded donation depth/donor counts,
+//! deterministic earliest-deadline multi-donor resolution, fail-closed
+//! cross-CPU/fan-out rejection and exactly-once restoration. It is host-tested;
+//! kernel IPC, async-worker and lock-inheritance wiring remain follow-up work.
+//!
 //! The [`wakeup`] module holds the pure cross-CPU wake-up routing, forwarding
 //! and schedule drain decisions, so host tests cover them with fake CPUs while
 //! the kernel keeps the locks, IPIs and run queues.
@@ -97,6 +105,8 @@ extern crate alloc;
 pub mod clock;
 pub mod completion;
 #[cfg(feature = "alloc")]
+pub mod inherit;
+#[cfg(feature = "alloc")]
 pub mod placement;
 #[cfg(feature = "alloc")]
 pub mod propagation;
@@ -112,6 +122,13 @@ pub use clock::{
     ClockEvent, ClockSource, TimerAction, deadline_action, earliest_deadline, program_next_deadline,
 };
 pub use completion::{CompletionError, RequestOutcome, RequestState, SchemeRequest};
+#[cfg(feature = "alloc")]
+pub use inherit::{
+    ChargeReceipt, DonationId, DonationLifecycle, DonationToken, EffectiveContext,
+    InheritanceError, InheritanceLimits, InheritanceRegistry, MAX_ACTIVE_DONATIONS,
+    MAX_DONATION_DEPTH, MAX_DONORS_PER_OWNER, MAX_RESTORED_HISTORY, OwnerDeathReceipt, ResourceId,
+    RestorationReceipt, RestoreReason, WaitTarget,
+};
 #[cfg(feature = "alloc")]
 pub use placement::{
     CpuAffinity, CpuLoad, PlacementDecision, PlacementError, PlacementPolicy, PlacementRequest,
