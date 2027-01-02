@@ -347,6 +347,112 @@ fn panicking_task_destructor_on_completion_and_cancel_preserves_executor_state()
 }
 
 #[test]
+fn panicking_remote_cancel_drop_during_drain_does_not_strand_sibling_wake() {
+    let (_clock, notify, mut exec) = new_notifying_executor(4, 4);
+    let cancel_drops = Rc::new(Cell::new(0));
+    let sibling_runs = Rc::new(Cell::new(0));
+
+    let earlier = exec
+        .spawn({
+            let guard = PanicOnDrop {
+                drops: Rc::clone(&cancel_drops),
+                armed: true,
+            };
+            move |_| {
+                let _keep = &guard;
+                Step::Wait
+            }
+        })
+        .expect("spawn earlier");
+    let sibling = exec
+        .spawn({
+            let runs = Rc::clone(&sibling_runs);
+            move |_| {
+                let step = runs.get() + 1;
+                runs.set(step);
+                match step {
+                    1 | 2 => Step::Wait,
+                    _ => Step::Done { result: 99 },
+                }
+            }
+        })
+        .expect("spawn sibling");
+
+    assert_eq!(
+        earlier.index() / 64,
+        sibling.index() / 64,
+        "both tasks must share one 64-slot hint word"
+    );
+    assert!(
+        earlier.index() < sibling.index(),
+        "earlier task must be drained before sibling in the same word"
+    );
+
+    let earlier_waker = exec.waker(earlier).expect("earlier waker");
+    let sibling_waker = exec.waker(sibling).expect("sibling waker");
+
+    // Move both tasks into Waiting.
+    assert_eq!(exec.poll().ran, 2);
+    assert_eq!(exec.state(earlier), Some(TaskState::Waiting));
+    assert_eq!(exec.state(sibling), Some(TaskState::Waiting));
+    assert!(!exec.schedulable());
+
+    // Queue a remote cancel (whose destructor panics) on the earlier bit and a
+    // remote wake on the later sibling bit in the same 64-slot word.
+    earlier_waker.cancel();
+    sibling_waker.wake();
+
+    let res = catch_unwind(AssertUnwindSafe(|| exec.poll()));
+    assert!(
+        res.is_err(),
+        "panicking destructor during drain must unwind to caller"
+    );
+    assert_eq!(cancel_drops.get(), 1);
+    assert_eq!(exec.state(earlier), Some(TaskState::Cancelled));
+    assert!(earlier_waker.is_stale());
+
+    // The sibling's wake must remain observable after the unwind: prepare_sleep
+    // must not report sleepable, a repeated wake must not be silently swallowed,
+    // and the next poll/drain must wake and run the sibling.
+    assert_eq!(exec.state(sibling), Some(TaskState::Waiting));
+    assert!(
+        exec.schedulable(),
+        "unconsumed sibling wake must keep executor schedulable"
+    );
+    assert!(
+        !exec.prepare_sleep(),
+        "prepare_sleep must not sleep past a pending sibling wake"
+    );
+    sibling_waker.wake();
+    assert!(
+        !exec.prepare_sleep(),
+        "repeated wake must leave pending sibling wake observable"
+    );
+    assert_eq!(notify.count(), 0);
+
+    let outcome = exec.poll();
+    assert_eq!(outcome.woken, 1, "subsequent drain must wake sibling");
+    assert_eq!(outcome.ran, 1, "sibling must run after recovered wake");
+    assert_eq!(sibling_runs.get(), 2);
+    assert_eq!(exec.state(sibling), Some(TaskState::Waiting));
+
+    // Hint accounting must also be exact: with sibling back in Waiting and no
+    // pending notifications, prepare_sleep succeeds and a fresh wake completes it.
+    assert!(!exec.schedulable());
+    assert!(exec.prepare_sleep());
+    sibling_waker.wake();
+    assert_eq!(notify.count(), 1);
+    let outcome = exec.poll();
+    assert_eq!(outcome.woken, 1);
+    assert_eq!(outcome.ran, 1);
+    assert_eq!(sibling_runs.get(), 3);
+
+    assert_eq!(exec.join(earlier), Some(JoinOutcome::Cancelled));
+    assert_eq!(exec.join(sibling), Some(JoinOutcome::Done(99)));
+    assert!(!exec.schedulable());
+}
+
+#[test]
 fn isolated_worker_executors_survive_peer_worker_panic() {
     let clock = Arc::new(FakeClock::new());
     let notify_a = Arc::new(CountingNotify::default());

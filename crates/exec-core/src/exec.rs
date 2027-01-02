@@ -386,6 +386,21 @@ impl Channel {
         bits
     }
 
+    fn requeue(&self, word: usize, bits: u64) {
+        let count = bits.count_ones() as usize;
+        if count == 0 {
+            return;
+        }
+        // Reserve the count before publishing the bits so `hints` never
+        // undercounts live pending bits while racing with concurrent `push`es.
+        self.hints.fetch_add(count, Ordering::SeqCst);
+        let prev = self.pending[word].fetch_or(bits, Ordering::SeqCst);
+        let already_set = (prev & bits).count_ones() as usize;
+        if already_set != 0 {
+            self.hints.fetch_sub(already_set, Ordering::SeqCst);
+        }
+    }
+
     fn has_pending(&self) -> bool {
         self.writers.load(Ordering::SeqCst) != 0 || self.hints.load(Ordering::SeqCst) != 0
     }
@@ -1040,12 +1055,20 @@ impl Executor {
             // Snapshot each word once: repeated low-index wakes cannot starve
             // the other bits, and each drain applies at most capacity hints.
             for word in 0..self.channel.pending.len() {
-                let mut bits = self.channel.take(word);
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    self.stats.notifications += 1;
-                    self.apply(word * 64 + bit, outcome);
+                let bits = self.channel.take(word);
+                if bits == 0 {
+                    continue;
+                }
+                let mut guard = DrainWordGuard {
+                    exec: self,
+                    word,
+                    bits,
+                };
+                while guard.bits != 0 {
+                    let bit = guard.bits.trailing_zeros() as usize;
+                    guard.bits &= guard.bits - 1;
+                    guard.exec.stats.notifications += 1;
+                    guard.exec.apply(word * 64 + bit, outcome);
                 }
             }
         }
@@ -1330,6 +1353,22 @@ impl Drop for PollGuard<'_> {
         self.exec.stats.cancelled += 1;
         if !slot.join_interest {
             self.exec.reap(self.id);
+        }
+    }
+}
+
+/// Restores unconsumed hint bits to the channel if draining a word unwinds,
+/// keeping later siblings in the same 64-slot word observable.
+struct DrainWordGuard<'a> {
+    exec: &'a mut Executor,
+    word: usize,
+    bits: u64,
+}
+
+impl Drop for DrainWordGuard<'_> {
+    fn drop(&mut self) {
+        if self.bits != 0 {
+            self.exec.channel.requeue(self.word, self.bits);
         }
     }
 }
