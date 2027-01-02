@@ -391,6 +391,7 @@ pub struct ReservationContext {
     tracker_id: NonZeroU64,
     request_id: PropagationRequestId,
     reservation: ReservationId,
+    admission_id: NonZeroU64,
     owner: OwnerId,
     profile: ReservationProfile,
     params: ReservationParams,
@@ -462,6 +463,7 @@ pub struct ReplyToken {
     tracker_id: NonZeroU64,
     request_id: PropagationRequestId,
     reservation: ReservationId,
+    admission_id: NonZeroU64,
     owner: OwnerId,
     pinned_cpu: LogicalCpuId,
     hop: PropagationHop,
@@ -542,7 +544,7 @@ pub enum PropagationError {
     UnregisteredReservation(ReservationId),
     /// The reservation is already registered in this tracker.
     AlreadyRegistered(ReservationId),
-    /// The admitted reservation's profile, parameters or claim changed since registration.
+    /// The admitted reservation instance, profile, parameters or claim changed since registration.
     AdmissionChanged(ReservationId),
     /// The caller principal does not match the reservation's bound owner.
     NotReservationOwner {
@@ -640,7 +642,7 @@ impl fmt::Display for PropagationError {
             Self::AdmissionChanged(id) => {
                 write!(
                     f,
-                    "admitted profile or parameters changed for reservation {}",
+                    "admitted reservation instance, profile or parameters changed for reservation {}",
                     id.get()
                 )
             }
@@ -744,6 +746,7 @@ impl core::error::Error for PropagationError {
 
 #[derive(Debug)]
 struct RegisteredReservation {
+    admission_id: NonZeroU64,
     owner: OwnerId,
     profile: ReservationProfile,
     params: ReservationParams,
@@ -798,6 +801,7 @@ impl HopStack {
 struct ActiveRequest {
     request_id: PropagationRequestId,
     reservation: ReservationId,
+    admission_id: NonZeroU64,
     owner: OwnerId,
     profile: ReservationProfile,
     params: ReservationParams,
@@ -813,6 +817,7 @@ impl ActiveRequest {
     fn matches_context(&self, ctx: &ReservationContext) -> bool {
         self.request_id == ctx.request_id
             && self.reservation == ctx.reservation
+            && self.admission_id == ctx.admission_id
             && self.owner == ctx.owner
             && self.profile == ctx.profile
             && self.params == ctx.params
@@ -824,6 +829,7 @@ impl ActiveRequest {
 
 #[derive(Clone, Copy, Debug)]
 struct SettledRecord {
+    admission_id: NonZeroU64,
     receipt: SettlementReceipt,
 }
 
@@ -886,8 +892,8 @@ impl PropagationTracker {
         if self.reservations.contains_key(&reservation) {
             return Err(PropagationError::AlreadyRegistered(reservation));
         }
-        let admitted = admissions
-            .get(reservation)
+        let (admission_id, admitted) = admissions
+            .get_admitted(reservation)
             .ok_or(PropagationError::NotAdmitted(reservation))?;
         let profile = admitted.profile();
         if admissions.cpu() != profile.cpu() {
@@ -900,6 +906,7 @@ impl PropagationTracker {
         self.reservations.insert(
             reservation,
             RegisteredReservation {
+                admission_id,
                 owner,
                 profile,
                 params: admitted.params(),
@@ -958,9 +965,10 @@ impl PropagationTracker {
         owner: OwnerId,
         cpu: LogicalCpuId,
     ) -> Result<ReservationContext, PropagationError> {
-        let (expected_owner, profile, params, service_claim, holder) =
+        let (admission_id, expected_owner, profile, params, service_claim, holder) =
             match self.reservations.get(&reservation) {
                 Some(entry) => (
+                    entry.admission_id,
                     entry.owner,
                     entry.profile,
                     entry.params,
@@ -989,7 +997,14 @@ impl PropagationTracker {
                 requested_cpu: cpu,
             });
         }
-        Self::verify_admission(admissions, reservation, profile, params, service_claim)?;
+        Self::verify_admission(
+            admissions,
+            reservation,
+            admission_id,
+            profile,
+            params,
+            service_claim,
+        )?;
         if let Some(holder) = holder {
             return Err(PropagationError::AlreadyHeld {
                 reservation,
@@ -1005,6 +1020,7 @@ impl PropagationTracker {
             ActiveRequest {
                 request_id,
                 reservation,
+                admission_id,
                 owner,
                 profile,
                 params,
@@ -1020,6 +1036,7 @@ impl PropagationTracker {
             tracker_id: request_id.tracker_id,
             request_id,
             reservation,
+            admission_id,
             owner,
             profile,
             params,
@@ -1046,10 +1063,11 @@ impl PropagationTracker {
         cpu: LogicalCpuId,
         initial_hop: PropagationHop,
     ) -> Result<ReservationContext, PropagationError> {
-        let (parent_res, parent_owner, profile, params, service_claim, parent_depth) = {
+        let (parent_res, admission_id, parent_owner, profile, params, service_claim, parent_depth) = {
             let active = self.active_top_request(parent, false)?;
             (
                 active.reservation,
+                active.admission_id,
                 active.owner,
                 active.profile,
                 active.params,
@@ -1072,7 +1090,14 @@ impl PropagationTracker {
                 requested_cpu: cpu,
             });
         }
-        Self::verify_admission(admissions, reservation, profile, params, service_claim)?;
+        Self::verify_admission(
+            admissions,
+            reservation,
+            admission_id,
+            profile,
+            params,
+            service_claim,
+        )?;
         let current_depth = self
             .reservations
             .get(&reservation)
@@ -1092,6 +1117,7 @@ impl PropagationTracker {
             ActiveRequest {
                 request_id,
                 reservation,
+                admission_id,
                 owner,
                 profile,
                 params,
@@ -1107,6 +1133,7 @@ impl PropagationTracker {
             tracker_id: request_id.tracker_id,
             request_id,
             reservation,
+            admission_id,
             owner,
             profile,
             params,
@@ -1205,6 +1232,7 @@ impl PropagationTracker {
             tracker_id: ctx.tracker_id,
             request_id: active.request_id,
             reservation: active.reservation,
+            admission_id: active.admission_id,
             owner: active.owner,
             pinned_cpu: active.profile.cpu(),
             hop: active.hops.current(),
@@ -1313,6 +1341,7 @@ impl PropagationTracker {
         Self::verify_admission(
             admissions,
             reservation,
+            entry.admission_id,
             entry.profile,
             entry.params,
             entry.service_claim,
@@ -1446,6 +1475,7 @@ impl PropagationTracker {
     fn verify_admission(
         admissions: &CpuAdmissions,
         reservation: ReservationId,
+        expected_admission_id: NonZeroU64,
         expected_profile: ReservationProfile,
         expected_params: ReservationParams,
         expected_claim: ServiceClaim,
@@ -1457,10 +1487,11 @@ impl PropagationTracker {
                 requested_cpu: admissions.cpu(),
             });
         }
-        let admitted = admissions
-            .get(reservation)
+        let (admission_id, admitted) = admissions
+            .get_admitted(reservation)
             .ok_or(PropagationError::NotAdmitted(reservation))?;
-        if admitted.profile() != expected_profile
+        if admission_id != expected_admission_id
+            || admitted.profile() != expected_profile
             || admitted.params() != expected_params
             || admitted.service_claim() != expected_claim
         {
@@ -1515,7 +1546,10 @@ impl PropagationTracker {
             return PropagationError::UnknownRequest(ctx.request_id);
         }
         if let Some(record) = self.settled_history.get(&ctx.request_id) {
-            if record.receipt.reservation != ctx.reservation || record.receipt.owner != ctx.owner {
+            if record.receipt.reservation != ctx.reservation
+                || record.admission_id != ctx.admission_id
+                || record.receipt.owner != ctx.owner
+            {
                 return PropagationError::UnknownRequest(ctx.request_id);
             }
             if as_late_reply {
@@ -1542,6 +1576,7 @@ impl PropagationTracker {
         }
         if let Some(record) = self.settled_history.get(&token.request_id) {
             if record.receipt.reservation != token.reservation
+                || record.admission_id != token.admission_id
                 || record.receipt.owner != token.owner
             {
                 return PropagationError::UnknownRequest(token.request_id);
@@ -1598,6 +1633,7 @@ impl PropagationTracker {
             .get(&token.request_id)
             .ok_or_else(|| self.classify_inactive_reply_token(token))?;
         if active.reservation != token.reservation
+            || active.admission_id != token.admission_id
             || active.owner != token.owner
             || active.profile.cpu() != token.pinned_cpu
         {
@@ -1622,13 +1658,14 @@ impl PropagationTracker {
         admissions: &mut CpuAdmissions,
         charge: HopCharge,
     ) -> Result<(), PropagationError> {
-        let (reservation, profile, params, service_claim) = {
+        let (reservation, admission_id, profile, params, service_claim) = {
             let active = self
                 .active_requests
                 .get(&charge.request_id)
                 .ok_or(PropagationError::UnknownRequest(charge.request_id))?;
             (
                 active.reservation,
+                active.admission_id,
                 active.profile,
                 active.params,
                 active.service_claim,
@@ -1641,7 +1678,14 @@ impl PropagationTracker {
                 requested_cpu: charge.cpu,
             });
         }
-        Self::verify_admission(admissions, reservation, profile, params, service_claim)?;
+        Self::verify_admission(
+            admissions,
+            reservation,
+            admission_id,
+            profile,
+            params,
+            service_claim,
+        )?;
         if !charge.elapsed.is_zero() {
             let mut handle = admissions
                 .get_mut(reservation)
@@ -1690,8 +1734,13 @@ impl PropagationTracker {
                 .nested_accounting
                 .merge(receipt.total_accounting());
         }
-        self.settled_history
-            .insert(request_id, SettledRecord { receipt });
+        self.settled_history.insert(
+            request_id,
+            SettledRecord {
+                admission_id: active.admission_id,
+                receipt,
+            },
+        );
         self.settled_order.push_back(request_id);
         while self.settled_history.len() > MAX_SETTLED_HISTORY {
             if let Some(oldest_settled) = self.settled_order.pop_front() {
@@ -3425,6 +3474,359 @@ mod tests {
         assert_eq!(
             tracker.request_lifecycle(last_child_id),
             Some(RequestLifecycle::Settled(Some(SettlementReason::Completed)))
+        );
+    }
+
+    #[test]
+    fn regression_revoked_and_identically_readmitted_reservation_rejects_stale_handles() {
+        let cpu0 = cpu(0);
+        let r1 = res_id(1);
+        let o1 = owner(10);
+        let o2 = owner(20);
+        let (mut admissions, mut tracker) = setup_running_reservation(0, r1, 200, 1_000, o1);
+
+        let stale_ctx = tracker.acquire(&admissions, r1, o1, cpu0).unwrap();
+        tracker
+            .enter_hop(&stale_ctx, PropagationHop::Scheme)
+            .unwrap();
+        let stale_token = tracker.issue_reply_token(&stale_ctx).unwrap();
+        tracker
+            .charge(
+                &mut admissions,
+                &stale_ctx,
+                cpu0,
+                40_000,
+                Duration::from_micros(40),
+            )
+            .unwrap();
+
+        // Revoke r1 and immediately re-admit the same ID with identical CPU,
+        // parameters, service claim and profile.
+        admissions.remove(r1).unwrap();
+        admissions
+            .admit(r1, params_us(200, 1_000), ServiceClaim::Firm, profile(0))
+            .unwrap();
+        {
+            let mut handle = admissions.get_mut(r1).unwrap();
+            handle.wake(0);
+            handle.dispatch(0).unwrap();
+        }
+
+        // Stale ReservationContext and ReplyToken must be rejected everywhere
+        // against the replacement admission without charging or settling.
+        assert_eq!(
+            tracker.charge(
+                &mut admissions,
+                &stale_ctx,
+                cpu0,
+                65_000,
+                Duration::from_micros(25),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.charge(&mut admissions, &stale_ctx, cpu0, 65_000, Duration::ZERO),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.acquire_nested(
+                &admissions,
+                &stale_ctx,
+                r1,
+                o1,
+                cpu0,
+                PropagationHop::DownstreamDriver,
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.complete_reply(
+                &mut admissions,
+                &stale_ctx,
+                cpu0,
+                80_000,
+                Duration::from_micros(20),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.complete_reply(&mut admissions, &stale_ctx, cpu0, 80_000, Duration::ZERO),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.deliver_reply(
+                &mut admissions,
+                &stale_token,
+                cpu0,
+                90_000,
+                Duration::from_micros(20),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.deliver_reply(&mut admissions, &stale_token, cpu0, 90_000, Duration::ZERO),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+
+        // Replacement reservation budget and counters must remain untouched.
+        let replacement = admissions.get(r1).unwrap();
+        assert_eq!(replacement.state(), crate::ReservationState::Running);
+        assert_eq!(replacement.stats().consumed(), Duration::ZERO);
+        assert_eq!(replacement.remaining(), Duration::from_micros(200));
+        assert_eq!(replacement.deadline(), Some(1_000_000));
+        assert_eq!(tracker.active_holder(r1), Some(stale_ctx.request_id()));
+        assert_eq!(
+            tracker.reservation_accounting(r1).unwrap().total(),
+            Duration::from_micros(40)
+        );
+
+        // Terminal cleanup after revocation/replacement must still succeed so
+        // the caller can release the old lease and register the replacement.
+        let receipt = tracker
+            .settle(&stale_ctx, SettlementReason::Cancelled)
+            .unwrap();
+        assert_eq!(receipt.reason(), SettlementReason::Cancelled);
+        assert_eq!(receipt.accounting().scheme(), Duration::from_micros(40));
+        tracker.unregister(r1).unwrap();
+
+        tracker.register(&admissions, r1, o2).unwrap();
+        let new_ctx = tracker.acquire(&admissions, r1, o2, cpu0).unwrap();
+        tracker
+            .charge(
+                &mut admissions,
+                &new_ctx,
+                cpu0,
+                30_000,
+                Duration::from_micros(30),
+            )
+            .unwrap();
+
+        // Settled stale handles remain permanently rejected after re-registration.
+        assert_eq!(
+            tracker.deliver_reply(
+                &mut admissions,
+                &stale_token,
+                cpu0,
+                100_000,
+                Duration::from_micros(10),
+            ),
+            Err(PropagationError::LateReply {
+                request: stale_ctx.request_id(),
+                settled_by: Some(SettlementReason::Cancelled),
+            })
+        );
+        assert_eq!(
+            tracker.charge(
+                &mut admissions,
+                &stale_ctx,
+                cpu0,
+                100_000,
+                Duration::from_micros(10),
+            ),
+            Err(PropagationError::AlreadySettled {
+                request: stale_ctx.request_id(),
+                settled_by: Some(SettlementReason::Cancelled),
+            })
+        );
+        assert_eq!(
+            admissions.get(r1).unwrap().stats().consumed(),
+            Duration::from_micros(30)
+        );
+        assert_eq!(
+            admissions.get(r1).unwrap().remaining(),
+            Duration::from_micros(170)
+        );
+        tracker
+            .settle(&new_ctx, SettlementReason::Completed)
+            .unwrap();
+    }
+
+    #[test]
+    fn regression_stale_registration_cannot_acquire_or_replenish_identical_replacement() {
+        let cpu0 = cpu(0);
+        let r1 = res_id(1);
+        let o1 = owner(10);
+        let o2 = owner(20);
+        let (mut admissions, mut tracker) = setup_running_reservation(0, r1, 200, 1_000, o1);
+
+        // Complete one request under the original admission so the registration
+        // remains idle when r1 is revoked and identically re-admitted.
+        let initial = tracker.acquire(&admissions, r1, o1, cpu0).unwrap();
+        tracker
+            .settle(&initial, SettlementReason::Completed)
+            .unwrap();
+
+        admissions.remove(r1).unwrap();
+        admissions
+            .admit(r1, params_us(200, 1_000), ServiceClaim::Firm, profile(0))
+            .unwrap();
+        {
+            let mut handle = admissions.get_mut(r1).unwrap();
+            handle.wake(0);
+            handle.dispatch(0).unwrap();
+            handle.account(200_000, Duration::from_micros(200)).unwrap();
+        }
+        assert_eq!(
+            admissions.get(r1).unwrap().state(),
+            crate::ReservationState::Throttled
+        );
+        assert_eq!(admissions.get(r1).unwrap().remaining(), Duration::ZERO);
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(1_000_000));
+
+        // The stale registration must not let the old owner acquire or replenish
+        // the replacement reservation.
+        assert_eq!(
+            tracker.acquire(&admissions, r1, o1, cpu0),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker.replenish(&mut admissions, r1, o1, 1_000_000),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            admissions.get(r1).unwrap().state(),
+            crate::ReservationState::Throttled
+        );
+        assert_eq!(admissions.get(r1).unwrap().remaining(), Duration::ZERO);
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(1_000_000));
+        assert_eq!(tracker.active_holder(r1), None);
+
+        // Replacing the registration lets the new owner replenish and acquire,
+        // while continuing to reject the old owner.
+        tracker.unregister(r1).unwrap();
+        tracker.register(&admissions, r1, o2).unwrap();
+        assert_eq!(
+            tracker.replenish(&mut admissions, r1, o1, 1_000_000),
+            Err(PropagationError::NotReservationOwner {
+                reservation: r1,
+                expected: o2,
+                actual: o1,
+            })
+        );
+        tracker
+            .replenish(&mut admissions, r1, o2, 1_000_000)
+            .unwrap();
+        assert_eq!(
+            admissions.get(r1).unwrap().remaining(),
+            Duration::from_micros(200)
+        );
+        assert_eq!(admissions.get(r1).unwrap().deadline(), Some(2_000_000));
+        let ctx = tracker.acquire(&admissions, r1, o2, cpu0).unwrap();
+        tracker.settle(&ctx, SettlementReason::Completed).unwrap();
+    }
+
+    #[test]
+    fn regression_second_cpu_admissions_with_identical_settings_rejects_first_trackers_handles() {
+        let cpu0 = cpu(0);
+        let r1 = res_id(1);
+        let o1 = owner(10);
+        let (mut admissions_a, mut tracker_a) = setup_running_reservation(0, r1, 200, 1_000, o1);
+
+        // Create a second independent CpuAdmissions table on the same CPU with
+        // identical reservation ID, parameters, service claim and profile.
+        let mut admissions_b = CpuAdmissions::new(cpu0);
+        admissions_b
+            .admit(r1, params_us(200, 1_000), ServiceClaim::Firm, profile(0))
+            .unwrap();
+        {
+            let mut handle = admissions_b.get_mut(r1).unwrap();
+            handle.wake(0);
+            handle.dispatch(0).unwrap();
+        }
+
+        let ctx_a = tracker_a.acquire(&admissions_a, r1, o1, cpu0).unwrap();
+        tracker_a.enter_hop(&ctx_a, PropagationHop::Scheme).unwrap();
+        let token_a = tracker_a.issue_reply_token(&ctx_a).unwrap();
+
+        // None of tracker_a's handles may charge, nest or settle against admissions_b.
+        assert_eq!(
+            tracker_a.charge(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                50_000,
+                Duration::from_micros(25),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker_a.acquire_nested(
+                &admissions_b,
+                &ctx_a,
+                r1,
+                o1,
+                cpu0,
+                PropagationHop::DownstreamDriver,
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker_a.complete_reply(
+                &mut admissions_b,
+                &ctx_a,
+                cpu0,
+                60_000,
+                Duration::from_micros(20),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            tracker_a.deliver_reply(
+                &mut admissions_b,
+                &token_a,
+                cpu0,
+                70_000,
+                Duration::from_micros(20),
+            ),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            admissions_b.get(r1).unwrap().stats().consumed(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            admissions_b.get(r1).unwrap().remaining(),
+            Duration::from_micros(200)
+        );
+        assert_eq!(tracker_a.active_holder(r1), Some(ctx_a.request_id()));
+
+        // Exhaust admissions_b and verify tracker_a's stale registration cannot
+        // replenish or acquire against admissions_b either.
+        admissions_b
+            .get_mut(r1)
+            .unwrap()
+            .account(200_000, Duration::from_micros(200))
+            .unwrap();
+        assert_eq!(
+            tracker_a.replenish(&mut admissions_b, r1, o1, 1_000_000),
+            Err(PropagationError::AdmissionChanged(r1))
+        );
+        assert_eq!(
+            admissions_b.get(r1).unwrap().state(),
+            crate::ReservationState::Throttled
+        );
+        assert_eq!(admissions_b.get(r1).unwrap().remaining(), Duration::ZERO);
+        assert_eq!(admissions_b.get(r1).unwrap().deadline(), Some(1_000_000));
+
+        // tracker_a still operates normally on its own admissions_a, and after
+        // settling ctx_a still cannot acquire against admissions_b.
+        let receipt = tracker_a
+            .deliver_reply(
+                &mut admissions_a,
+                &token_a,
+                cpu0,
+                40_000,
+                Duration::from_micros(40),
+            )
+            .unwrap();
+        assert_eq!(receipt.accounting().scheme(), Duration::from_micros(40));
+        assert_eq!(
+            admissions_a.get(r1).unwrap().stats().consumed(),
+            Duration::from_micros(40)
+        );
+        assert_eq!(
+            tracker_a.acquire(&admissions_b, r1, o1, cpu0),
+            Err(PropagationError::AdmissionChanged(r1))
         );
     }
 }

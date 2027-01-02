@@ -92,7 +92,26 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+// Monotonic per-admission identity shared across all `CpuAdmissions` tables.
+// Exhaustion is permanent so removed/re-admitted entries and separate tables
+// can never collide.
+static NEXT_ADMISSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_admission_id() -> Result<NonZeroU64, ReservationError> {
+    let raw = NEXT_ADMISSION_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .map_err(|_| ReservationError::ParameterOverflow)?;
+    NonZeroU64::new(raw).ok_or(ReservationError::ParameterOverflow)
+}
 
 use crate::topology::{CoreClass, LogicalCpuId, TopologyEpoch};
 
@@ -1317,11 +1336,17 @@ impl Reservation {
     }
 }
 
+#[derive(Debug)]
+struct AdmittedReservation {
+    admission_id: NonZeroU64,
+    reservation: Reservation,
+}
+
 /// Per-CPU admission table and EDF selection over pinned reservations.
 #[derive(Debug)]
 pub struct CpuAdmissions {
     cpu: LogicalCpuId,
-    reservations: BTreeMap<ReservationId, Reservation>,
+    reservations: BTreeMap<ReservationId, AdmittedReservation>,
 }
 
 impl CpuAdmissions {
@@ -1346,15 +1371,18 @@ impl CpuAdmissions {
     /// exactly with arbitrary-precision integer arithmetic, so ordinary
     /// pairwise-coprime periods do not overflow an intermediate denominator.
     /// The ceiling leaves explicit room for kernel/IRQ work and best-effort
-    /// progress.
+    /// progress. Each successful admission allocates a fresh monotonic instance
+    /// identifier that is never reused across removal and re-admission or
+    /// across separate admission tables.
     ///
     /// # Errors
     ///
     /// Returns [`ReservationError::WrongCpu`],
     /// [`ReservationError::DuplicateReservation`],
     /// [`ReservationError::TableFull`],
-    /// [`ReservationError::SoftClaimNotAdmitted`] or
-    /// [`ReservationError::Oversubscribed`].
+    /// [`ReservationError::SoftClaimNotAdmitted`],
+    /// [`ReservationError::Oversubscribed`] or
+    /// [`ReservationError::ParameterOverflow`].
     pub fn admit(
         &mut self,
         id: ReservationId,
@@ -1378,13 +1406,25 @@ impl CpuAdmissions {
         let mut ratios: Vec<(u64, u64)> = self
             .reservations
             .values()
-            .map(|existing| (existing.params.budget_nanos, existing.params.period_nanos))
+            .map(|existing| {
+                (
+                    existing.reservation.params.budget_nanos,
+                    existing.reservation.params.period_nanos,
+                )
+            })
             .collect();
         ratios.push((params.budget_nanos, params.period_nanos));
         if !utilization_within_ceiling(&ratios) {
             return Err(ReservationError::Oversubscribed);
         }
-        self.reservations.insert(id, reservation);
+        let admission_id = next_admission_id()?;
+        self.reservations.insert(
+            id,
+            AdmittedReservation {
+                admission_id,
+                reservation,
+            },
+        );
         Ok(())
     }
 
@@ -1396,12 +1436,20 @@ impl CpuAdmissions {
     pub fn remove(&mut self, id: ReservationId) -> Result<Reservation, ReservationError> {
         self.reservations
             .remove(&id)
+            .map(|entry| entry.reservation)
             .ok_or(ReservationError::UnknownReservation(id))
     }
 
     /// Returns the admitted reservation with `id`.
     pub fn get(&self, id: ReservationId) -> Option<&Reservation> {
-        self.reservations.get(&id)
+        self.reservations.get(&id).map(|entry| &entry.reservation)
+    }
+
+    /// Returns the monotonic admission instance identifier and reservation for `id`.
+    pub(crate) fn get_admitted(&self, id: ReservationId) -> Option<(NonZeroU64, &Reservation)> {
+        self.reservations
+            .get(&id)
+            .map(|entry| (entry.admission_id, &entry.reservation))
     }
 
     /// Returns a restricted handle to the admitted reservation with `id` for
@@ -1415,7 +1463,9 @@ impl CpuAdmissions {
     pub fn get_mut(&mut self, id: ReservationId) -> Option<ReservationHandle<'_>> {
         self.reservations
             .get_mut(&id)
-            .map(|reservation| ReservationHandle { reservation })
+            .map(|entry| ReservationHandle {
+                reservation: &mut entry.reservation,
+            })
     }
 
     /// Returns the number of admitted reservations.
@@ -1436,8 +1486,8 @@ impl CpuAdmissions {
     pub fn select(&self) -> Option<ReservationId> {
         self.reservations
             .iter()
-            .filter(|(_, reservation)| reservation.is_eligible())
-            .min_by_key(|(id, reservation)| (reservation.deadline().unwrap_or(u128::MAX), id.get()))
+            .filter(|(_, entry)| entry.reservation.is_eligible())
+            .min_by_key(|(id, entry)| (entry.reservation.deadline().unwrap_or(u128::MAX), id.get()))
             .map(|(id, _)| *id)
     }
 }
@@ -3035,5 +3085,46 @@ mod tests {
             admissions.admit(id(99), nanos(8, 10), ServiceClaim::Firm, p),
             Err(ReservationError::Oversubscribed)
         );
+    }
+
+    #[test]
+    fn admission_instance_ids_are_monotonic_across_readmit_and_tables() {
+        let p = profile(0);
+        let params = nanos(2, 10);
+        let mut admissions_a = CpuAdmissions::new(LogicalCpuId::new(0));
+        assert!(admissions_a.get_admitted(id(1)).is_none());
+
+        admissions_a
+            .admit(id(1), params, ServiceClaim::Firm, p)
+            .unwrap();
+        let (first_id, _) = admissions_a.get_admitted(id(1)).unwrap();
+
+        // Failed admissions leave the existing instance identifier intact.
+        assert_eq!(
+            admissions_a.admit(id(1), params, ServiceClaim::Firm, p),
+            Err(ReservationError::DuplicateReservation(id(1)))
+        );
+        assert_eq!(
+            admissions_a.admit(id(2), params, ServiceClaim::Soft, p),
+            Err(ReservationError::SoftClaimNotAdmitted)
+        );
+        assert_eq!(admissions_a.get_admitted(id(1)).unwrap().0, first_id);
+
+        // Removal clears the entry; identical re-admission gets a fresh ID.
+        admissions_a.remove(id(1)).unwrap();
+        assert!(admissions_a.get_admitted(id(1)).is_none());
+        admissions_a
+            .admit(id(1), params, ServiceClaim::Firm, p)
+            .unwrap();
+        let (second_id, _) = admissions_a.get_admitted(id(1)).unwrap();
+        assert!(second_id > first_id);
+
+        // A separate table with identical settings gets another distinct ID.
+        let mut admissions_b = CpuAdmissions::new(LogicalCpuId::new(0));
+        admissions_b
+            .admit(id(1), params, ServiceClaim::Firm, p)
+            .unwrap();
+        let (third_id, _) = admissions_b.get_admitted(id(1)).unwrap();
+        assert!(third_id > second_id);
     }
 }
