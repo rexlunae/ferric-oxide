@@ -79,6 +79,7 @@ mod task;
 pub mod exec;
 #[cfg(all(test, feature = "alloc"))]
 mod exec_tests;
+pub mod worker;
 
 pub use clock::{Clock, FakeClock};
 pub use task::{Step, TaskCtx, TaskId};
@@ -87,4 +88,14 @@ pub use task::{Step, TaskCtx, TaskId};
 pub use exec::{
     AdmissionError, CancelError, Config, ConfigError, Executor, JoinOutcome, Notify, PollOutcome,
     Stats, TaskState, TransitionError, WakeState, Waker, WakerVTable,
+};
+pub use worker::{
+    CpuId, DEFAULT_REMOTE_QUEUE_CAPACITY, EnterSleepOutcome, RemoteWakeEntry, SleepDecision,
+    TeardownError, TeardownOutcome, WakeError, WakeKind, WakeOutcome, WakeRoute, WorkerConfig,
+    WorkerConfigError, WorkerError, WorkerId, WorkerState, WorkerStats, WorkerTaskId,
+};
+#[cfg(feature = "alloc")]
+pub use worker::{
+    DrainOutcome, FakeCpuSnapshot, IrqWaker, LifecycleTracker, RemoteWakeQueue, WorkerCycleOutcome,
+    WorkerPollOutcome, WorkerPool, WorkerSim,
 };
