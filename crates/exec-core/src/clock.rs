@@ -61,6 +61,13 @@ impl Clock for FakeClock {
     }
 }
 
+#[cfg(feature = "deadline")]
+impl ferric_sched_core::ClockSource for FakeClock {
+    fn now(&self) -> u64 {
+        Clock::now(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
