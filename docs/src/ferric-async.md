@@ -278,6 +278,38 @@ validated to return to baseline after acknowledged teardown ([#183],
   waiting-ring scale runs of [#179]/[#185]; microbench speed alone is not an
   adoption gate.
 
+### Validation
+
+- **Host-validated (`crates/exec-core`)**: deterministic host unit tests and
+  the fault-injection integration suite
+  (`crates/exec-core/tests/fault_injection.rs`, no wall-clock sleeps) cover the
+  host-testable slice of [#184]:
+  - **Fault isolation**: panicking task bodies, panicking task destructors on
+    completion or cancellation, and peer-worker crashes settle the faulting
+    slot without leaving it wedged in `Running`, invalidate its wakers, and
+    leave sibling tasks and pool capacity intact while still propagating the
+    panic to the caller.
+  - **Teardown**: dropping the executor or cancelling tasks across every state
+    (`Ready`, `Waiting`, `Sleeping`, `Completed`, `Cancelled`, detached)
+    disarms the sleep latch and invalidates all wakers before running task
+    destructors, drops live bodies exactly once, and returns pool capacity and
+    deadline state to baseline across repeated create/cancel/reap cycles.
+  - **Races**: wake-after-drop (task or executor teardown never notifies an
+    armed worker), double-wake coalescing, wake-before-poll, wake-during-poll,
+    concurrent local (`TaskCtx::wake`) and remote (`Waker`) routing, and
+    seeded interleaving tests checked against a reference oracle.
+  - **Capacity**: zero-bound configurations and saturated pools (including
+    multi-word hint-bitmap boundaries) return typed `ConfigError` /
+    `AdmissionError::PoolFull` errors without panicking or blocking, and
+    recover cleanly as slots are reaped.
+- **Remaining on-target / kernel validation**: interrupt and timer storms,
+  cross-CPU wake bursts, kernel-worker preemption, scheme/ring cancellation and
+  exactly-once CQEs, delayed DMA/grant revocation, multi-vCPU boot matrices
+  (KPTI, CET, IOMMU, tracing), and RT/topology soak runs remain open on [#184];
+  beyond the bounded tickless-idle slice ([#488]), they remain gated on
+  full tickless scheduler/deadline integration ([#187]) and the kernel async
+  binding ([#181], [#182], [#183]).
+
 ## Deferrals
 
 Explicitly out of the first implementation: task migration and work
@@ -301,4 +333,5 @@ automatic page migration, cluster-wide placement, per-executor heartbeats.
 [#191]: https://github.com/rexlunae/ferric-oxide/issues/191
 [#192]: https://github.com/rexlunae/ferric-oxide/issues/192
 [#475]: https://github.com/rexlunae/ferric-oxide/pull/475
+[#488]: https://github.com/rexlunae/ferric-oxide/pull/488
 [#501]: https://github.com/rexlunae/ferric-oxide/pull/501

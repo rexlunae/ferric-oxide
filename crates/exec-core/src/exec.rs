@@ -386,6 +386,21 @@ impl Channel {
         bits
     }
 
+    fn requeue(&self, word: usize, bits: u64) {
+        let count = bits.count_ones() as usize;
+        if count == 0 {
+            return;
+        }
+        // Reserve the count before publishing the bits so `hints` never
+        // undercounts live pending bits while racing with concurrent `push`es.
+        self.hints.fetch_add(count, Ordering::SeqCst);
+        let prev = self.pending[word].fetch_or(bits, Ordering::SeqCst);
+        let already_set = (prev & bits).count_ones() as usize;
+        if already_set != 0 {
+            self.hints.fetch_sub(already_set, Ordering::SeqCst);
+        }
+    }
+
     fn has_pending(&self) -> bool {
         self.writers.load(Ordering::SeqCst) != 0 || self.hints.load(Ordering::SeqCst) != 0
     }
@@ -485,7 +500,11 @@ impl WakeState {
         self.channel.writers.fetch_add(1, Ordering::SeqCst);
         let mut now = self.flags.load(Ordering::SeqCst);
         loop {
-            if (now & GEN_MASK) >> GEN_SHIFT != u64::from(self.id.generation()) || now & flag != 0 {
+            if (now & GEN_MASK) >> GEN_SHIFT != u64::from(self.id.generation()) {
+                self.channel.writers.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            if now & flag != 0 {
                 self.channel.writers.fetch_sub(1, Ordering::SeqCst);
                 self.channel.signal();
                 return;
@@ -819,7 +838,6 @@ impl Executor {
             // changing the slot state. Settle it before dispatching the body,
             // so a Done step cannot clear the request.
             if slot.flags().load(Ordering::SeqCst) & CANCEL != 0 {
-                drop(body);
                 slot.transition(TaskState::Cancelled);
                 slot.deadline = None;
                 slot.flags().store(0, Ordering::SeqCst);
@@ -830,18 +848,27 @@ impl Executor {
                 }
                 outcome.cancelled += 1;
                 budget -= 1;
+                drop(body);
                 self.drain(&mut outcome);
                 continue;
             }
+            let wake = slot.wake.take().expect("a live task keeps its wake state");
             let step = {
-                let flags = slot.flags();
-                let mut ctx = TaskCtx { flags };
-                body(&mut ctx)
+                let mut guard = PollGuard {
+                    exec: self,
+                    id,
+                    wake: &wake,
+                    active: true,
+                };
+                let mut ctx = TaskCtx { flags: &wake.flags };
+                let step = body(&mut ctx);
+                guard.active = false;
+                step
             };
+            self.slots[id.index()].wake = Some(wake);
             let slot = &mut self.slots[id.index()];
             match step {
                 Step::Done { result } => {
-                    drop(body);
                     slot.transition(TaskState::Completed);
                     slot.result = Some(result);
                     slot.deadline = None;
@@ -853,9 +880,9 @@ impl Executor {
                     }
                     outcome.ran += 1;
                     budget -= 1;
+                    drop(body);
                 }
                 Step::Cancelled => {
-                    drop(body);
                     slot.transition(TaskState::Cancelled);
                     slot.deadline = None;
                     slot.flags().store(0, Ordering::SeqCst);
@@ -867,13 +894,13 @@ impl Executor {
                     outcome.ran += 1;
                     outcome.cancelled += 1;
                     budget -= 1;
+                    drop(body);
                 }
                 Step::Wait | Step::WaitDeadline { .. } | Step::Yield => {
                     let flags = slot.flags().load(Ordering::SeqCst);
                     let woken_early = flags & WAKE != 0;
                     let cancel_requested = flags & CANCEL != 0;
                     if cancel_requested {
-                        drop(body);
                         slot.transition(TaskState::Cancelled);
                         slot.deadline = None;
                         slot.flags().store(0, Ordering::SeqCst);
@@ -883,6 +910,7 @@ impl Executor {
                             self.reap(id);
                         }
                         outcome.cancelled += 1;
+                        drop(body);
                     } else {
                         match step {
                             Step::Wait => {
@@ -1027,12 +1055,20 @@ impl Executor {
             // Snapshot each word once: repeated low-index wakes cannot starve
             // the other bits, and each drain applies at most capacity hints.
             for word in 0..self.channel.pending.len() {
-                let mut bits = self.channel.take(word);
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    self.stats.notifications += 1;
-                    self.apply(word * 64 + bit, outcome);
+                let bits = self.channel.take(word);
+                if bits == 0 {
+                    continue;
+                }
+                let mut guard = DrainWordGuard {
+                    exec: self,
+                    word,
+                    bits,
+                };
+                while guard.bits != 0 {
+                    let bit = guard.bits.trailing_zeros() as usize;
+                    guard.bits &= guard.bits - 1;
+                    guard.exec.stats.notifications += 1;
+                    guard.exec.apply(word * 64 + bit, outcome);
                 }
             }
         }
@@ -1092,7 +1128,7 @@ impl Executor {
     /// Returns whether the task was ready and whether it held a deadline, or
     /// `None` when it did not settle.
     fn settle_cancel(&mut self, id: TaskId) -> Option<(bool, Option<u64>)> {
-        let (was_ready, deadline, detached) = {
+        let (was_ready, deadline, detached, body) = {
             let slot = self.slots.get_mut(id.index())?;
             if slot.generation != id.generation() {
                 return None;
@@ -1107,11 +1143,11 @@ impl Executor {
             let deadline = slot.deadline.take();
             let detached = !slot.join_interest;
             slot.transition(TaskState::Cancelled);
-            slot.body.take();
+            let body = slot.body.take();
             if let Some(wake) = &slot.wake {
                 wake.flags.store(0, Ordering::SeqCst);
             }
-            (was_ready, deadline, detached)
+            (was_ready, deadline, detached, body)
         };
         if was_ready {
             self.remove_ready(id);
@@ -1123,6 +1159,7 @@ impl Executor {
         if detached {
             self.reap(id);
         }
+        drop(body);
         Some((was_ready, deadline))
     }
 
@@ -1295,17 +1332,64 @@ impl Executor {
     }
 }
 
+/// Settles a `Running` slot as `Cancelled` if its poll body unwinds, keeping
+/// the executor consistent for remaining tasks and callers catching panics.
+struct PollGuard<'a> {
+    exec: &'a mut Executor,
+    id: TaskId,
+    wake: &'a WakeState,
+    active: bool,
+}
+
+impl Drop for PollGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.wake.flags.store(0, Ordering::SeqCst);
+        let slot = &mut self.exec.slots[self.id.index()];
+        slot.transition(TaskState::Cancelled);
+        slot.deadline = None;
+        self.exec.stats.cancelled += 1;
+        if !slot.join_interest {
+            self.exec.reap(self.id);
+        }
+    }
+}
+
+/// Restores unconsumed hint bits to the channel if draining a word unwinds,
+/// keeping later siblings in the same 64-slot word observable.
+struct DrainWordGuard<'a> {
+    exec: &'a mut Executor,
+    word: usize,
+    bits: u64,
+}
+
+impl Drop for DrainWordGuard<'_> {
+    fn drop(&mut self) {
+        if self.bits != 0 {
+            self.exec.channel.requeue(self.word, self.bits);
+        }
+    }
+}
+
 impl Drop for Executor {
     fn drop(&mut self) {
-        // Every live task body is dropped exactly once here. Held wakers see a
-        // zeroed generation and become stale, so they cannot touch a dead pool.
-        // Handles that were not handed back through `release_waker` keep their
+        // Disarm the sleep latch and invalidate every slot before running any
+        // task body destructor, so a destructor holding another task's waker
+        // cannot mutate a live slot or signal a torn-down notifier. Handles
+        // that were not handed back through `release_waker` still keep their
         // wake state, the channel and the notifier alive past this teardown.
+        self.channel.armed.store(false, Ordering::SeqCst);
         for slot in &mut self.slots {
             if let Some(wake) = &slot.wake {
                 wake.flags.store(0, Ordering::SeqCst);
             }
             slot.wake = None;
+        }
+        self.ready.clear();
+        self.sleepers.clear();
+        for slot in &mut self.slots {
             slot.body.take();
         }
     }
