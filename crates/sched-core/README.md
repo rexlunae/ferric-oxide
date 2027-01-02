@@ -45,6 +45,24 @@ node and shared last-level cache, keeping SMT siblings together. Errors are
 typed `PlacementError` values. The policy keeps no global state and is not yet
 wired into the kernel scheduler.
 
+The same `alloc` feature also enables the `reservation` module, a host-testable
+partitioned EDF constant bandwidth server (CBS) reservation state machine
+(`Reservation`) and per-CPU admission table (`CpuAdmissions`). It validates
+`ReservationParams` (`0 < Q <= D = P`) and `ServiceClaim` (`Soft` is rejected,
+`Firm` is admitted, `Hard` downgrades to `Firm` without
+`HardClaimSupport::Established`), enforces the exact per-CPU
+`sum(Q/P) <= 0.80` ceiling with arbitrary-precision integer arithmetic, and
+exposes a restricted `ReservationHandle` for state-machine events. `Reservation`
+tracks `Inactive`, `Active`, `Running` and `Throttled` transitions, preserves
+remaining budget within an open period with the CBS density check on resume,
+charges measured execution in the cycles where it ran (including after budget
+expiry until switch-out), carries overrun deficits into later replenishments,
+tracks the unfinished job's deadline separately for lateness and dispatch-delay
+accounting (starting throttled eligibility at the first replenished boundary
+with positive remaining budget), and selects the eligible reservation with the
+earliest absolute deadline. Errors are typed `ReservationError` values. The
+module is host-tested and not yet wired into the kernel scheduler.
+
 Only `ScheduleReason::Yield` forfeits unconsumed service. Wakeups, preemption,
 blocking and internal reconsideration do not infer a yield from elapsed time.
 Charge a blocked owner before deactivating it. Direct scheme execution remains
@@ -89,8 +107,8 @@ distinct online target, and `drain_remote` moves a CPU's cross-CPU list into its
 local list as the schedule fallback when an IPI was suppressed or not yet
 handled. Kernel priority writes are not wired to the reweight event yet. This
 crate does not suppress periodic interrupts, implement a unified deadline/rearm
-protocol, make the scheduler IRQ-safe, bind async workers or provide
-reservations. Those remain Phase S work.
+protocol, make the scheduler IRQ-safe, bind async workers or wire reservations
+into the kernel scheduler. Those remain Phase S work.
 
 ```sh
 cargo test --locked -p ferric-sched-core
@@ -124,7 +142,12 @@ double release), wake/resume outcome observation before and after release, and
 an acceptance test for #182's exactly-once completion and late-reply cleanup.
 They exercise the shared state machine; the kernel wrapper's blocked-call,
 cancellation-reply, single-release and stale-wake transitions are host-tested
-under `crates/kernel/tests/scheme_completion.rs`. The
+under `crates/kernel/tests/scheme_completion.rs`. The `reservation` tests cover
+parameter validation, CBS budget expiry and replenishment, CBS density checks on
+idle and blocked resume, yield/block/finish semantics, overrun deficit repayment
+(including multi-boundary eligibility timing), deferred exact-boundary ticks,
+unfinished-job deadline tracking, service-claim handling, exact per-CPU
+admission ceilings and EDF selection. The
 competing-task model selects independently of the kernel: it does not validate
 `select_next_context`, queue-key maintenance, direct physical handoffs or native
 fairness. Kernel priority writes still need wiring to the reweight event under

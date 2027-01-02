@@ -1263,6 +1263,7 @@ impl Reservation {
         self.add_requested(count);
         let was_running = self.state == ReservationState::Running;
         let previously_eligible = self.remaining > 0 && self.state != ReservationState::Throttled;
+        let deficit_before = u128::from(self.deficit);
         self.replenish_budget(count);
         self.boundary_deferred = false;
         self.deadline = next_deadline;
@@ -1285,9 +1286,14 @@ impl Reservation {
                 self.state = ReservationState::Active;
                 // Preserve a continuously eligible reservation's timestamp;
                 // a throttled reservation's eligibility starts at the first
-                // due boundary, not the last skipped one.
+                // boundary with remaining > 0 after deficit repayment, not an
+                // earlier throttled boundary or the last skipped one.
                 if !previously_eligible || self.eligible_since.is_none() {
-                    self.eligible_since = Some(first_deadline);
+                    let budget = u128::from(self.params.budget_nanos);
+                    let eligible_offset = deficit_before / budget;
+                    let first_eligible =
+                        first_deadline.saturating_add(eligible_offset.saturating_mul(period));
+                    self.eligible_since = Some(first_eligible);
                 }
             }
         }
@@ -2708,6 +2714,71 @@ mod tests {
         assert_eq!(
             throttled.stats().max_dispatch_delay(),
             Duration::from_nanos(15)
+        );
+    }
+
+    #[test]
+    fn throttled_multi_boundary_replenishment_with_deficit_sets_eligible_since_to_first_positive_boundary()
+     {
+        // Budget 3, period 10, 7ns charge => 4ns overrun deficit.
+        // Boundary 10 repays 3ns (remaining 0, still throttled); boundary 20
+        // repays the final 1ns (remaining 2, first eligible boundary).
+        let mut multi = reservation(3, 10);
+        multi.wake(0);
+        multi.dispatch(0).unwrap();
+        multi.account(7, Duration::from_nanos(7)).unwrap();
+        multi.yield_now(7).unwrap();
+        assert_eq!(multi.state(), ReservationState::Throttled);
+        multi.tick(25);
+        assert_eq!(multi.state(), ReservationState::Active);
+        assert_eq!(multi.remaining(), Duration::from_nanos(2));
+        multi.dispatch(25).unwrap();
+        assert_eq!(multi.stats().max_dispatch_delay(), Duration::from_nanos(5));
+
+        // Step-by-step ticks across the same boundaries match the dispatch delay.
+        let mut step = reservation(3, 10);
+        step.wake(0);
+        step.dispatch(0).unwrap();
+        step.account(7, Duration::from_nanos(7)).unwrap();
+        step.yield_now(7).unwrap();
+        step.tick(10);
+        assert_eq!(step.state(), ReservationState::Throttled);
+        step.tick(20);
+        assert_eq!(step.state(), ReservationState::Active);
+        step.dispatch(25).unwrap();
+        assert_eq!(
+            multi.stats().max_dispatch_delay(),
+            step.stats().max_dispatch_delay()
+        );
+
+        // Skipping past additional boundaries after eligibility starts keeps
+        // the first remaining > 0 boundary (20), neither 10 nor 30.
+        let mut later = reservation(3, 10);
+        later.wake(0);
+        later.dispatch(0).unwrap();
+        later.account(7, Duration::from_nanos(7)).unwrap();
+        later.yield_now(7).unwrap();
+        later.tick(35);
+        assert_eq!(later.state(), ReservationState::Active);
+        assert_eq!(later.remaining(), Duration::from_nanos(3));
+        later.dispatch(35).unwrap();
+        assert_eq!(later.stats().max_dispatch_delay(), Duration::from_nanos(15));
+
+        // Exact-multiple deficit (3ns == Q): boundary 10 repays all 3ns and
+        // leaves remaining 0 (still throttled); boundary 20 is the first
+        // boundary with remaining > 0.
+        let mut exact_multiple = reservation(3, 10);
+        exact_multiple.wake(0);
+        exact_multiple.dispatch(0).unwrap();
+        exact_multiple.account(6, Duration::from_nanos(6)).unwrap();
+        exact_multiple.yield_now(6).unwrap();
+        exact_multiple.tick(25);
+        assert_eq!(exact_multiple.state(), ReservationState::Active);
+        assert_eq!(exact_multiple.remaining(), Duration::from_nanos(3));
+        exact_multiple.dispatch(25).unwrap();
+        assert_eq!(
+            exact_multiple.stats().max_dispatch_delay(),
+            Duration::from_nanos(5)
         );
     }
 
