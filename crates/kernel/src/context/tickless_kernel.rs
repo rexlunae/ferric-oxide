@@ -27,7 +27,9 @@ use crate::{
     arch,
     context::{
         self,
-        tickless::{busy_preemption, BusyPreemption, RawDeadlines, TicklessState, TimerPlan},
+        tickless::{
+            busy_preemption, BusyPreemption, RawDeadlines, SwitchKind, TicklessState, TimerPlan,
+        },
         timeout, ScheduleReason,
     },
     cpu_set::LogicalCpuId,
@@ -211,11 +213,14 @@ pub(crate) fn on_wake() {
 /// completion, after all context and address-space locks have been released.
 ///
 /// Called from `context::switch::switch_finish_hook` with interrupts disabled
-/// and a clean lock token. Handles both busy-to-busy preemption handoffs
-/// (without leaving rearming on the outgoing thread's stack) and idle-to-busy
-/// exits (clearing cached suppression and arming from a post-collection clock
-/// reading).
-pub(crate) fn on_switch_finish(token: &mut CleanLockToken) {
+/// and a clean lock token. `switch_kind` distinguishes a scheduled switch
+/// (from `schedule()`) from a direct handoff (`direct_switch_to` or
+/// `try_direct_switch_back`), so a reached or already-fired fairness deadline
+/// on a direct handoff arms the short retry lead instead of starting a fresh
+/// preemption interval. Handles both busy-to-busy handoffs (without leaving
+/// rearming on the outgoing thread's stack) and idle-to-busy exits (clearing
+/// cached suppression and arming from a post-collection clock reading).
+pub(crate) fn on_switch_finish(token: &mut CleanLockToken, switch_kind: SwitchKind) {
     let percpu = PercpuBlock::current();
     let mut state = percpu.one_shot.tickless.get();
     if !state.is_enabled() {
@@ -234,6 +239,7 @@ pub(crate) fn on_switch_finish(token: &mut CleanLockToken) {
             },
             &clock,
             &mut event,
+            switch_kind,
         )
         .is_some()
     {
